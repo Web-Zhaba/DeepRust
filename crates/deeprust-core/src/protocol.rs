@@ -51,6 +51,21 @@ pub fn convert_temp(temp_c: f32, unit: TempUnit) -> f32 {
     }
 }
 
+/// Sanitize a Celsius temperature and convert to `unit`, mapping non-finite and `<= 0.0`
+/// values to `0.0` and clamping positive readings to `999.0`.
+#[inline]
+fn sanitize_temp(c: f32, unit: TempUnit) -> f32 {
+    if !c.is_finite() || c <= 0.0 {
+        return 0.0;
+    }
+    let t = convert_temp(c.min(999.0), unit);
+    if !t.is_finite() || t <= 0.0 {
+        0.0
+    } else {
+        t.min(999.0)
+    }
+}
+
 /// Clamp and round a percentage to `0..=100`.
 #[inline]
 fn clamp_pct(v: f32) -> u8 {
@@ -167,23 +182,33 @@ pub fn build_ch_digital_06_report(
     };
 
     let cpu_power = clamp_u16(snap.cpu_power_w).to_be_bytes();
-    let cpu_temp = convert_temp(snap.cpu_temp_c.max(0.0), unit).to_be_bytes();
+    let cpu_temp = sanitize_temp(snap.cpu_temp_c, unit).to_be_bytes();
     let cpu_usage = clamp_pct(snap.cpu_usage_pct);
     let cpu_clock = clamp_u16(snap.cpu_clock_mhz).to_be_bytes();
     let fan_rpm = selected_fan_rpm.to_be_bytes();
 
     let gpu_power = clamp_u16(snap.gpu_power_w).to_be_bytes();
-    let gpu_temp = convert_temp(snap.gpu_temp_c.max(0.0), unit).to_be_bytes();
+    let gpu_temp = sanitize_temp(snap.gpu_temp_c, unit).to_be_bytes();
     let gpu_usage = clamp_pct(snap.gpu_usage_pct);
     let gpu_clock = clamp_u16(snap.gpu_clock_mhz).to_be_bytes();
 
-    let psu_w = if snap.psu_power_w > 0.0 {
+    let psu_w = if snap.psu_power_w.is_finite() && snap.psu_power_w > 0.0 {
         snap.psu_power_w
     } else {
-        snap.cpu_power_w + snap.gpu_power_w
+        let cpu = if snap.cpu_power_w.is_finite() && snap.cpu_power_w > 0.0 {
+            snap.cpu_power_w
+        } else {
+            0.0
+        };
+        let gpu = if snap.gpu_power_w.is_finite() && snap.gpu_power_w > 0.0 {
+            snap.gpu_power_w
+        } else {
+            0.0
+        };
+        cpu + gpu
     };
     let psu_power = clamp_u16(psu_w).to_be_bytes();
-    let psu_temp = convert_temp(snap.psu_temp_c.max(0.0), unit).to_be_bytes();
+    let psu_temp = sanitize_temp(snap.psu_temp_c, unit).to_be_bytes();
     let psu_usage = clamp_pct(snap.psu_usage_pct);
     let psu_fan = snap.psu_fan_rpm.min(u16::MAX as u32) as u16;
     let psu_fan = psu_fan.to_be_bytes();
@@ -246,8 +271,12 @@ pub fn build_ak_pro_short_report(
     out[7] = submode;
     let power = clamp_u16(snap.cpu_power_w).to_be_bytes();
     out[8..10].copy_from_slice(&power);
-    out[10] = if unit == TempUnit::Fahrenheit { 0x01 } else { 0x00 };
-    let temp = convert_temp(snap.cpu_temp_c.max(0.0), unit).to_be_bytes();
+    out[10] = if unit == TempUnit::Fahrenheit {
+        0x01
+    } else {
+        0x00
+    };
+    let temp = sanitize_temp(snap.cpu_temp_c, unit).to_be_bytes();
     out[11..15].copy_from_slice(&temp);
     out[15] = clamp_pct(snap.cpu_usage_pct);
     finish_68_frame(&mut out, 18);
@@ -272,8 +301,12 @@ pub fn build_ak_pro_freq_report(
     out[7] = submode;
     let power = clamp_u16(snap.cpu_power_w).to_be_bytes();
     out[8..10].copy_from_slice(&power);
-    out[10] = if unit == TempUnit::Fahrenheit { 0x01 } else { 0x00 };
-    let temp = convert_temp(snap.cpu_temp_c.max(0.0), unit).to_be_bytes();
+    out[10] = if unit == TempUnit::Fahrenheit {
+        0x01
+    } else {
+        0x00
+    };
+    let temp = sanitize_temp(snap.cpu_temp_c, unit).to_be_bytes();
     out[11..15].copy_from_slice(&temp);
     out[15] = clamp_pct(snap.cpu_usage_pct);
     let clock = clamp_u16(snap.cpu_clock_mhz).to_be_bytes();
@@ -299,8 +332,12 @@ pub fn build_lq_report(
     out[6] = if display_on { 0x02 } else { 0x00 };
     let power = clamp_u16(snap.cpu_power_w).to_be_bytes();
     out[7..9].copy_from_slice(&power);
-    out[9] = if unit == TempUnit::Fahrenheit { 0x01 } else { 0x00 };
-    let temp = convert_temp(snap.cpu_temp_c.max(0.0), unit).to_be_bytes();
+    out[9] = if unit == TempUnit::Fahrenheit {
+        0x01
+    } else {
+        0x00
+    };
+    let temp = sanitize_temp(snap.cpu_temp_c, unit).to_be_bytes();
     out[10..14].copy_from_slice(&temp);
     out[14] = clamp_pct(snap.cpu_usage_pct);
     let clock = clamp_u16(snap.cpu_clock_mhz).to_be_bytes();
@@ -330,11 +367,12 @@ pub fn build_ak_classic_report(
     out[3] = ((clamped / 100) % 10) as u8;
     out[4] = ((clamped / 10) % 10) as u8;
     out[5] = (clamped % 10) as u8;
-    out[6] = if temp_alert || (!is_usage && unit == TempUnit::Celsius && value >= 90) {
-        1
-    } else {
-        0
-    };
+    let over_floor = !is_usage
+        && match unit {
+            TempUnit::Celsius => value >= 90,
+            TempUnit::Fahrenheit => value >= 194,
+        };
+    out[6] = u8::from(temp_alert || over_floor);
     out
 }
 
@@ -399,7 +437,7 @@ pub fn build_update_report_with_alert(
                     alert,
                 )
             } else {
-                let t = convert_temp(snap.cpu_temp_c, unit).max(0.0).round() as u32;
+                let t = sanitize_temp(snap.cpu_temp_c, unit).round() as u32;
                 build_ak_classic_report(t, snap.cpu_usage_pct, false, unit, alert)
             };
             // Honor custom crit_temp_c directly instead of build_ak_classic_report's hardcoded 90°C floor.
@@ -418,7 +456,15 @@ pub fn build_update_report(
     alt_phase: bool,
     selected_fan_rpm: u16,
 ) -> [u8; HID_REPORT_SIZE] {
-    build_update_report_with_alert(protocol, snap, mode, unit, alt_phase, selected_fan_rpm, 90.0)
+    build_update_report_with_alert(
+        protocol,
+        snap,
+        mode,
+        unit,
+        alt_phase,
+        selected_fan_rpm,
+        90.0,
+    )
 }
 
 /// Build a display-off (blank screen) report for any supported device family.
@@ -684,5 +730,82 @@ mod tests {
         );
         assert_eq!(above_custom[1], 0x4c);
         assert_eq!(above_custom[6], 1);
+    }
+
+    #[test]
+    fn sanitize_temp_handles_non_finite_negative_and_clamp() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -12.5] {
+            assert_eq!(sanitize_temp(bad, TempUnit::Celsius), 0.0);
+            assert_eq!(sanitize_temp(bad, TempUnit::Fahrenheit), 0.0);
+        }
+        assert_eq!(sanitize_temp(1200.0, TempUnit::Celsius), 999.0);
+        assert_eq!(sanitize_temp(600.0, TempUnit::Fahrenheit), 999.0);
+        assert_eq!(sanitize_temp(f32::MAX, TempUnit::Fahrenheit), 999.0);
+
+        let snap = TelemetrySnapshot {
+            cpu_temp_c: f32::NAN,
+            gpu_temp_c: f32::INFINITY,
+            psu_temp_c: -5.0,
+            ..Default::default()
+        };
+        let ch =
+            build_ch_digital_06_report(&snap, DisplayMode::Cpu, TempUnit::Fahrenheit, false, 0);
+        assert_eq!(f32::from_be_bytes([ch[10], ch[11], ch[12], ch[13]]), 0.0);
+        assert_eq!(f32::from_be_bytes([ch[21], ch[22], ch[23], ch[24]]), 0.0);
+        assert_eq!(f32::from_be_bytes([ch[30], ch[31], ch[32], ch[33]]), 0.0);
+
+        let pro_s = build_ak_pro_short_report(0x01, &snap, TempUnit::Celsius, 0x05);
+        assert_eq!(
+            f32::from_be_bytes([pro_s[11], pro_s[12], pro_s[13], pro_s[14]]),
+            0.0
+        );
+
+        let pro_f = build_ak_pro_freq_report(0x04, &snap, TempUnit::Fahrenheit, 0x08);
+        assert_eq!(
+            f32::from_be_bytes([pro_f[11], pro_f[12], pro_f[13], pro_f[14]]),
+            0.0
+        );
+
+        let lq = build_lq_report(0x08, &snap, TempUnit::Celsius, true);
+        assert_eq!(f32::from_be_bytes([lq[10], lq[11], lq[12], lq[13]]), 0.0);
+    }
+
+    #[test]
+    fn psu_power_fallback_guards_nan_and_negative() {
+        let snap_nan = TelemetrySnapshot {
+            psu_power_w: 0.0,
+            cpu_power_w: f32::NAN,
+            gpu_power_w: 180.0,
+            ..Default::default()
+        };
+        let p =
+            build_ch_digital_06_report(&snap_nan, DisplayMode::Psu, TempUnit::Celsius, false, 0);
+        assert_eq!(u16::from_be_bytes([p[28], p[29]]), 180);
+
+        let snap_neg = TelemetrySnapshot {
+            psu_power_w: f32::INFINITY,
+            cpu_power_w: -25.0,
+            gpu_power_w: 200.0,
+            ..Default::default()
+        };
+        let p2 =
+            build_ch_digital_06_report(&snap_neg, DisplayMode::Psu, TempUnit::Celsius, false, 0);
+        assert_eq!(u16::from_be_bytes([p2[28], p2[29]]), 200);
+    }
+
+    #[test]
+    fn ak_classic_fahrenheit_alert_floor() {
+        assert_eq!(
+            build_ak_classic_report(193, 50.0, false, TempUnit::Fahrenheit, false)[6],
+            0
+        );
+        assert_eq!(
+            build_ak_classic_report(194, 50.0, false, TempUnit::Fahrenheit, false)[6],
+            1
+        );
+        assert_eq!(
+            build_ak_classic_report(200, 50.0, true, TempUnit::Fahrenheit, false)[6],
+            0
+        );
     }
 }

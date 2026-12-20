@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,23 +19,54 @@ use crate::telemetry::TelemetrySnapshot;
 /// Maximum size of the active log file before rotating to `.1` (512 KiB).
 pub const MAX_LOG_BYTES: u64 = 512 * 1024;
 
+/// Initial tail read window (64 KiB) to respect daemon memory limits.
+const TAIL_INITIAL_BYTES: u64 = 64 * 1024;
+
+/// Upper bound on bytes read by [`read_tail_from`] (512 KiB).
+const TAIL_MAX_BYTES: u64 = 512 * 1024;
+
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Resolve the default per-user log file path (`deeprust.log`).
 pub fn log_path() -> PathBuf {
+    log_path_from_env(
+        std::env::var_os("APPDATA"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn log_path_from_env(
+    appdata: Option<std::ffi::OsString>,
+    xdg_config_home: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
+        let _ = (xdg_config_home, xdg_state_home, home);
+        if let Some(appdata) = appdata.filter(|v| !v.is_empty()) {
             return PathBuf::from(appdata).join("DeepRust").join("deeprust.log");
         }
         PathBuf::from("deeprust.log")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(xdg).join("deeprust").join("deeprust.log");
+        let _ = appdata;
+        if let Some(xdg) = xdg_config_home
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        {
+            return xdg.join("deeprust").join("deeprust.log");
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(state) = xdg_state_home
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        {
+            return state.join("deeprust").join("deeprust.log");
+        }
+        if let Some(home) = home.filter(|v| !v.is_empty()) {
             return PathBuf::from(home)
                 .join(".config")
                 .join("deeprust")
@@ -82,8 +113,9 @@ pub fn log_to_path(path: &Path, level: &str, msg: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let sanitized = msg.trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " ");
-    let line = format!("[{ts}] [{level}] {sanitized}\n");
+    let level_clean = sanitize_log_field(level);
+    let msg_clean = sanitize_log_field(msg);
+    let line = format!("[{ts}] [{level_clean}] {msg_clean}\n");
 
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
@@ -95,15 +127,68 @@ pub fn read_tail(max_lines: usize) -> String {
     read_tail_from(&log_path(), max_lines)
 }
 
-/// Read up to the last `max_lines` lines from `path`.
+/// Read up to the last `max_lines` lines from `path` using a bounded tail window.
 /// Returns an empty string if the file does not exist or cannot be read.
 pub fn read_tail_from(path: &Path, max_lines: usize) -> String {
     if max_lines == 0 {
         return String::new();
     }
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return String::new();
     };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    if file_len == 0 {
+        return String::new();
+    }
+
+    let mut window = TAIL_INITIAL_BYTES.min(file_len).min(TAIL_MAX_BYTES);
+    let (truncated, raw) = loop {
+        let seek_res = if window >= file_len {
+            file.seek(SeekFrom::Start(0))
+        } else {
+            file.seek(SeekFrom::End(-(window as i64)))
+        };
+        if seek_res.is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::with_capacity(window as usize);
+        if Read::by_ref(&mut file)
+            .take(window)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return String::new();
+        }
+        let truncated = window < file_len;
+        let body = if truncated {
+            buf.iter()
+                .position(|&b| b == b'\n')
+                .map(|idx| &buf[idx + 1..])
+                .unwrap_or(&[])
+        } else {
+            &buf[..]
+        };
+        let line_count = body
+            .split(|&b| b == b'\n')
+            .filter(|s| !s.is_empty())
+            .count();
+        if line_count >= max_lines || !truncated || window >= TAIL_MAX_BYTES {
+            break (truncated, buf);
+        }
+        window = (window * 2).min(file_len).min(TAIL_MAX_BYTES);
+    };
+
+    let slice = if truncated {
+        raw.iter()
+            .position(|&b| b == b'\n')
+            .map(|idx| &raw[idx + 1..])
+            .unwrap_or(&raw[..])
+    } else {
+        &raw[..]
+    };
+    let content = String::from_utf8_lossy(slice);
     let mut lines: Vec<&str> = content.lines().rev().take(max_lines).collect();
     lines.reverse();
     lines.join("\n")
@@ -118,12 +203,42 @@ pub fn format_diagnostic_report(
     last_packet_hex: &str,
     tail_lines: usize,
 ) -> String {
+    format_diagnostic_report_with_log(
+        version,
+        cfg,
+        devices,
+        snap,
+        last_packet_hex,
+        tail_lines,
+        &log_path(),
+    )
+}
+
+/// Build a diagnostic report reading the log tail from `log_file`.
+pub fn format_diagnostic_report_with_log(
+    version: &str,
+    cfg: &Config,
+    devices: &[DeviceInfo],
+    snap: &TelemetrySnapshot,
+    last_packet_hex: &str,
+    tail_lines: usize,
+    log_file: &Path,
+) -> String {
     let mut out = String::with_capacity(2048);
 
     let _ = writeln!(out, "=== DeepRust Diagnostic Report ===");
-    let _ = writeln!(out, "Version: {version}");
-    let _ = writeln!(out, "OS/Arch: {}/{}", std::env::consts::OS, std::env::consts::ARCH);
-    let _ = writeln!(out, "Log Path: {}", log_path().display());
+    let _ = writeln!(out, "Version: {}", sanitize_log_field(version));
+    let _ = writeln!(
+        out,
+        "OS/Arch: {}/{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(
+        out,
+        "Log Path: {}",
+        sanitize_log_field(&log_file.display().to_string())
+    );
 
     let _ = writeln!(out, "\n[Config]");
     let _ = writeln!(
@@ -153,8 +268,8 @@ pub fn format_diagnostic_report(
     let _ = writeln!(
         out,
         "fan_sensor=\"{}\" device_serial=\"{}\" hide_to_tray={} high_priority={} compact_mode={} always_on_top={} theme={} language={}",
-        cfg.fan_sensor,
-        cfg.device_serial,
+        sanitize_log_field(&cfg.fan_sensor),
+        sanitize_log_field(&cfg.device_serial),
         cfg.hide_to_tray,
         cfg.high_priority,
         cfg.compact_mode,
@@ -176,12 +291,12 @@ pub fn format_diagnostic_report(
             let _ = writeln!(
                 out,
                 "  {} VID={:04x} PID={:04x} serial={} protocol={} path={}",
-                dev.display_name(),
+                sanitize_log_field(dev.display_name()),
                 dev.vid,
                 dev.pid,
-                serial,
+                sanitize_log_field(serial),
                 dev.protocol.as_str(),
-                dev.path
+                sanitize_log_field(&dev.path)
             );
         }
     }
@@ -197,7 +312,13 @@ pub fn format_diagnostic_report(
     } else {
         snap.psu_source
     };
-    let _ = writeln!(out, "source={source} psu_source={psu_src} needs_admin={}", snap.needs_admin);
+    let _ = writeln!(
+        out,
+        "source={} psu_source={} needs_admin={}",
+        sanitize_log_field(source),
+        sanitize_log_field(psu_src),
+        snap.needs_admin
+    );
     let _ = writeln!(
         out,
         "CPU: temp={:.1}C usage={:.1}% power={:.1}W clock={:.0}MHz",
@@ -222,24 +343,57 @@ pub fn format_diagnostic_report(
         snap.fans.len()
     );
     for fan in &snap.fans {
-        let _ = writeln!(out, "  fan {} ({}): {} RPM", fan.id, fan.label, fan.rpm);
+        let _ = writeln!(
+            out,
+            "  fan {} ({}): {} RPM",
+            sanitize_log_field(&fan.id),
+            sanitize_log_field(&fan.label),
+            fan.rpm
+        );
     }
 
     let _ = writeln!(out, "\n[Last TX Packet]");
     if last_packet_hex.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
-        let _ = writeln!(out, "  {last_packet_hex}");
+        let _ = writeln!(out, "  {}", sanitize_log_field(last_packet_hex));
     }
 
     let _ = writeln!(out, "\n[Log Tail (last {tail_lines} lines)]");
-    let tail = read_tail(tail_lines);
+    let tail = read_tail_from(log_file, tail_lines);
     if tail.is_empty() {
         let _ = writeln!(out, "  (empty)");
     } else {
-        let _ = writeln!(out, "{tail}");
+        let _ = writeln!(out, "{}", sanitize_multiline_field(&tail));
     }
 
+    out
+}
+
+fn sanitize_log_field(s: &str) -> String {
+    let trimmed = s.trim_end_matches(['\r', '\n']);
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_ascii_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_multiline_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\n' {
+            out.push('\n');
+        } else if ch.is_ascii_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
     out
 }
 
@@ -250,11 +404,21 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 
 fn rotate_file(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < MAX_LOG_BYTES {
+        return;
+    }
     let backup = backup_path(path);
-    // Remove old backup first so rename succeeds on Windows as well as POSIX.
+    if fs::rename(path, &backup).is_ok() {
+        return;
+    }
     let _ = fs::remove_file(&backup);
-    if fs::rename(path, &backup).is_err() {
-        let _ = fs::copy(path, &backup);
+    if fs::rename(path, &backup).is_ok() {
+        return;
+    }
+    if fs::copy(path, &backup).is_ok() {
         let _ = fs::remove_file(path);
     }
 }
@@ -324,9 +488,14 @@ mod tests {
 
     #[test]
     fn diagnostic_report_contains_all_sections() {
+        let dir = unique_temp_dir("diag");
+        let log = dir.join("deeprust.log");
+        log_to_path(&log, "INFO\x1b[31m", "isolated\x1b[0m\nentry");
+
         let cfg = Config {
             warn_temp_c: 72,
             crit_temp_c: 86,
+            fan_sensor: "fan\x1b[33m\n1".to_string(),
             ..Config::default()
         };
         let devices = vec![DeviceInfo {
@@ -365,14 +534,130 @@ mod tests {
             ..Default::default()
         };
 
-        let report = format_diagnostic_report("1.2.3", &cfg, &devices, &snap, "10 68 01 06", 10);
+        let report = format_diagnostic_report_with_log(
+            "1.2.3",
+            &cfg,
+            &devices,
+            &snap,
+            "10 68 01 06",
+            10,
+            &log,
+        );
         assert!(report.contains("Version: 1.2.3"));
         assert!(report.contains(std::env::consts::OS));
         assert!(report.contains(std::env::consts::ARCH));
         assert!(report.contains("warn_temp_c=72 crit_temp_c=86"));
-        assert!(report.contains("CH270-DIGITAL VID=3633 PID=0016 serial=ABC123 protocol=ch-digital-06"));
+        assert!(
+            report.contains("CH270-DIGITAL VID=3633 PID=0016 serial=ABC123 protocol=ch-digital-06")
+        );
         assert!(report.contains("source=hwmon+nvml psu_source=estimated"));
         assert!(report.contains("10 68 01 06"));
         assert!(report.contains("[Log Tail (last 10 lines)]"));
+        assert!(report.contains("isolated [0m entry"));
+        assert!(!report.contains('\x1b'));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_preserves_active_log_when_backup_cannot_be_replaced() {
+        let dir = unique_temp_dir("rotate-fail");
+        let log = dir.join("deeprust.log");
+        let bak = backup_path(&log);
+
+        // Create a directory at the backup path so rename/remove_file/copy all fail.
+        fs::create_dir_all(&bak).unwrap();
+        let big = vec![b'z'; MAX_LOG_BYTES as usize + 16];
+        fs::write(&log, &big).unwrap();
+
+        rotate_file(&log);
+
+        assert!(log.exists());
+        assert_eq!(fs::metadata(&log).unwrap().len(), big.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_rechecks_file_size_before_rotating() {
+        let dir = unique_temp_dir("rotate-small");
+        let log = dir.join("deeprust.log");
+        let bak = backup_path(&log);
+        fs::write(&log, b"small log").unwrap();
+
+        rotate_file(&log);
+
+        assert!(log.exists());
+        assert!(!bak.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_is_bounded_and_handles_invalid_utf8() {
+        let dir = unique_temp_dir("bounded-tail");
+        let log = dir.join("deeprust.log");
+        let mut data = Vec::with_capacity(200 * 1024);
+        for i in 0..4000u32 {
+            let _ = std::io::Write::write_fmt(
+                &mut data,
+                format_args!("line-{i:04}-payload-0123456789abcdef\n"),
+            );
+        }
+        data.extend_from_slice(b"bad-utf8-\xff\xfe-final\n");
+        fs::write(&log, &data).unwrap();
+
+        let tail = read_tail_from(&log, 3);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("line-3998-"));
+        assert!(lines[1].starts_with("line-3999-"));
+        assert!(lines[2].contains("bad-utf8-"));
+        assert!(lines[2].contains('\u{FFFD}'));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_path_ignores_empty_and_relative_env() {
+        let empty = Some(std::ffi::OsString::from(""));
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                log_path_from_env(empty, None, None, None),
+                PathBuf::from("deeprust.log")
+            );
+            assert_eq!(
+                log_path_from_env(Some(std::ffi::OsString::from(r"C:\App")), None, None, None),
+                PathBuf::from(r"C:\App")
+                    .join("DeepRust")
+                    .join("deeprust.log")
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(
+                log_path_from_env(
+                    None,
+                    Some(std::ffi::OsString::from("rel/cfg")),
+                    Some(std::ffi::OsString::from("rel/state")),
+                    Some(std::ffi::OsString::from("/home/alice")),
+                ),
+                PathBuf::from("/home/alice/.config/deeprust/deeprust.log")
+            );
+            assert_eq!(
+                log_path_from_env(
+                    None,
+                    empty.clone(),
+                    Some(std::ffi::OsString::from("/xdg/state")),
+                    Some(std::ffi::OsString::from("/home/alice")),
+                ),
+                PathBuf::from("/xdg/state/deeprust/deeprust.log")
+            );
+            assert_eq!(
+                log_path_from_env(None, empty.clone(), empty.clone(), empty),
+                PathBuf::from("deeprust.log")
+            );
+        }
     }
 }
