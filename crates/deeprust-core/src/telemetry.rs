@@ -6,8 +6,11 @@
 //!   `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq`, and `/sys/class/drm/card*/device/*`.
 //!   Optional lazy `nvidia-smi` fallback runs only if an NVIDIA GPU is detected via PCI vendor
 //!   ID `0x10de` and `nvidia-smi` exists in `PATH`.
-//! - **Windows**: direct Win32 `GetSystemTimes`, `GlobalMemoryStatusEx`, and
-//!   `CallNtPowerInformation` (no WMI, no PowerShell spawns).
+//! - **Windows** (`telemetry_win.rs`): Win32 `GetSystemTimes`, `GlobalMemoryStatusEx`,
+//!   `CallNtPowerInformation`, PDH English counters (`PdhAddEnglishCounterW` for live boost
+//!   CPU MHz and fallback GPU 3D usage), runtime `amdadlx64.dll` (AMD ADLX) / `nvml.dll`
+//!   (NVIDIA NVML), optional `PawnIOLib.dll` + user-installed CPU module, and optional
+//!   `Global\HWiNFO_SENS_SM2` shared memory.
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use std::time::Instant;
@@ -118,9 +121,9 @@ pub struct TelemetryCollector {
     demo: bool,
     tick: u64,
     #[cfg(target_os = "linux")]
-    inner: linux::LinuxCollector,
+    inner: Option<linux::LinuxCollector>,
     #[cfg(target_os = "windows")]
-    inner: windows::WindowsCollector,
+    inner: Option<windows::WindowsCollector>,
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     _last: Instant,
 }
@@ -131,9 +134,9 @@ impl TelemetryCollector {
             demo,
             tick: 0,
             #[cfg(target_os = "linux")]
-            inner: linux::LinuxCollector::new(),
+            inner: (!demo).then(linux::LinuxCollector::new),
             #[cfg(target_os = "windows")]
-            inner: windows::WindowsCollector::new(),
+            inner: (!demo).then(windows::WindowsCollector::new),
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             _last: Instant::now(),
         }
@@ -147,11 +150,17 @@ impl TelemetryCollector {
         }
         #[cfg(target_os = "linux")]
         {
-            self.inner.sample()
+            self.inner
+                .as_mut()
+                .map(linux::LinuxCollector::sample)
+                .unwrap_or_default()
         }
         #[cfg(target_os = "windows")]
         {
-            self.inner.sample()
+            self.inner
+                .as_mut()
+                .map(windows::WindowsCollector::sample)
+                .unwrap_or_default()
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
@@ -169,11 +178,14 @@ impl TelemetryCollector {
                 ("demo/case_fan".to_string(), "Case Fan".to_string()),
             ];
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            self.inner.fan_descriptors()
+            self.inner
+                .as_ref()
+                .map(|c| c.fan_descriptors())
+                .unwrap_or_default()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             Vec::new()
         }
@@ -720,166 +732,5 @@ mod linux {
 }
 
 #[cfg(target_os = "windows")]
-mod windows {
-    use super::TelemetrySnapshot;
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    impl FileTime {
-        fn to_u64(self) -> u64 {
-            ((self.high as u64) << 32) | (self.low as u64)
-        }
-    }
-
-    #[repr(C)]
-    struct MemoryStatusEx {
-        dw_length: u32,
-        dw_memory_load: u32,
-        ull_total_phys: u64,
-        ull_avail_phys: u64,
-        ull_total_page_file: u64,
-        ull_avail_page_file: u64,
-        ull_total_virtual: u64,
-        ull_avail_virtual: u64,
-        ull_avail_extended_virtual: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct ProcessorPowerInformation {
-        number: u32,
-        max_mhz: u32,
-        current_mhz: u32,
-        mhz_limit: u32,
-        max_idle_state: u32,
-        current_idle_state: u32,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetSystemTimes(
-            idle: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
-        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-    }
-
-    #[link(name = "powrprof")]
-    extern "system" {
-        fn CallNtPowerInformation(
-            information_level: u32,
-            input_buffer: *const c_void,
-            input_buffer_length: u32,
-            output_buffer: *mut c_void,
-            output_buffer_length: u32,
-        ) -> i32;
-    }
-
-    pub struct WindowsCollector {
-        prev_idle: u64,
-        prev_total: u64,
-        ppi_buf: Vec<ProcessorPowerInformation>,
-    }
-
-    impl WindowsCollector {
-        pub fn new() -> Self {
-            let ncpu = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            let mut c = Self {
-                prev_idle: 0,
-                prev_total: 0,
-                ppi_buf: vec![ProcessorPowerInformation::default(); ncpu],
-            };
-            let _ = c.read_cpu_usage();
-            c
-        }
-
-        pub fn sample(&mut self) -> TelemetrySnapshot {
-            let cpu_usage_pct = self.read_cpu_usage();
-            let (ram_usage_pct, ram_used_mb, ram_total_mb) = read_memory();
-            let cpu_clock_mhz = self.read_cpu_mhz();
-            TelemetrySnapshot {
-                cpu_usage_pct,
-                cpu_clock_mhz,
-                psu_power_w: 0.0,
-                psu_source: "est(cpu+gpu)",
-                ram_usage_pct,
-                ram_used_mb,
-                ram_total_mb,
-                source_note: "win32-basic",
-                ..Default::default()
-            }
-        }
-
-        fn read_cpu_usage(&mut self) -> f32 {
-            let (mut idle, mut kernel, mut user) =
-                (FileTime::default(), FileTime::default(), FileTime::default());
-            let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
-            if ok == 0 {
-                return 0.0;
-            }
-            let idle_v = idle.to_u64();
-            let total_v = kernel.to_u64().saturating_add(user.to_u64());
-            let dt = total_v.saturating_sub(self.prev_total);
-            let di = idle_v.saturating_sub(self.prev_idle);
-            self.prev_idle = idle_v;
-            self.prev_total = total_v;
-            if dt == 0 {
-                return 0.0;
-            }
-            (((dt.saturating_sub(di)) as f32) / (dt as f32) * 100.0).clamp(0.0, 100.0)
-        }
-
-        fn read_cpu_mhz(&mut self) -> f32 {
-            const PROCESSOR_INFORMATION: u32 = 11;
-            let bytes = (self.ppi_buf.len()
-                * std::mem::size_of::<ProcessorPowerInformation>()) as u32;
-            let status = unsafe {
-                CallNtPowerInformation(
-                    PROCESSOR_INFORMATION,
-                    std::ptr::null(),
-                    0,
-                    self.ppi_buf.as_mut_ptr() as *mut c_void,
-                    bytes,
-                )
-            };
-            if status != 0 {
-                return 0.0;
-            }
-            self.ppi_buf
-                .iter()
-                .map(|p| p.current_mhz)
-                .max()
-                .unwrap_or(0) as f32
-        }
-    }
-
-    fn read_memory() -> (f32, u64, u64) {
-        let mut st = MemoryStatusEx {
-            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-            dw_memory_load: 0,
-            ull_total_phys: 0,
-            ull_avail_phys: 0,
-            ull_total_page_file: 0,
-            ull_avail_page_file: 0,
-            ull_total_virtual: 0,
-            ull_avail_virtual: 0,
-            ull_avail_extended_virtual: 0,
-        };
-        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
-        if ok == 0 || st.ull_total_phys == 0 {
-            return (0.0, 0, 0);
-        }
-        let used = st.ull_total_phys.saturating_sub(st.ull_avail_phys);
-        let pct = ((used as f32) / (st.ull_total_phys as f32) * 100.0).clamp(0.0, 100.0);
-        (pct, used / (1024 * 1024), st.ull_total_phys / (1024 * 1024))
-    }
-}
+#[path = "telemetry_win.rs"]
+mod windows;

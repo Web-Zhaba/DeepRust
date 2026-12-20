@@ -485,8 +485,13 @@ fn main() {
             .map(|d| d.info.protocol)
             .unwrap_or(deeprust_core::ProtocolFamily::ChDigital06);
 
+        let effective_alt = if cur_cfg.mode == DisplayMode::Cpu && fan_rpm == 0 {
+            false
+        } else {
+            alt_phase
+        };
         let pkt = if cur_cfg.screen_on {
-            build_update_report(proto, &snap, cur_cfg.mode, cur_cfg.unit, alt_phase, fan_rpm)
+            build_update_report(proto, &snap, cur_cfg.mode, cur_cfg.unit, effective_alt, fan_rpm)
         } else {
             build_close_report(proto)
         };

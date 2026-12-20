@@ -169,13 +169,18 @@ impl App {
     fn push_packet(&mut self) {
         let proto = self.current_protocol();
         let fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
+        let effective_alt = if self.cfg.mode == DisplayMode::Cpu && fan_rpm == 0 {
+            false
+        } else {
+            self.alt_phase
+        };
         let pkt = if self.cfg.screen_on {
             build_update_report(
                 proto,
                 &self.snap,
                 self.cfg.mode,
                 self.cfg.unit,
-                self.alt_phase,
+                effective_alt,
                 fan_rpm,
             )
         } else {
@@ -282,7 +287,9 @@ impl App {
                 if self.demo_mode {
                     let _ = self.collector.sample();
                 }
-                self.snap = self.collector.sample();
+                let mut s = self.collector.sample();
+                s.apply_psu_rating(self.cfg.psu_rated_w);
+                self.snap = s;
                 if !self.demo_mode {
                     self.devices = list_devices();
                     let (c, _) = connect_backend(&self.cfg, &self.devices);
@@ -563,7 +570,8 @@ impl App {
         } else {
             self.snap.fan_rpm(&self.cfg.fan_sensor)
         };
-        if self.alt_phase || self.cfg.mode == DisplayMode::Psu {
+        let show_fan = (self.alt_phase && fan_rpm > 0) || self.cfg.mode == DisplayMode::Psu;
+        if show_fan {
             fb.draw_7seg_number(
                 ox + s(72),
                 oy + s(280),

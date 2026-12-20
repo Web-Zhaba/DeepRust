@@ -36,7 +36,7 @@ Classic series (experimental, mapped from `WorkerService` constructor/dispatch o
 
 Run `deeprustd --list-supported` to print the full catalog.
 
-> **PSU mode note:** CH270-DIGITAL PSU mode (`0x05`/`0x06`, bytes `[28..38]`) works with **any** PSU — it does not require a DeepCool PSU. On Linux, DeepRust reads `/sys/class/hwmon/*` for digital PSU sensors (`corsairpsu`, `dr_power`, `power_supply`, etc.: power, temp, fan RPM), falls back to `cpu_power + gpu_power` when none is exposed, and computes PSU load `%` if you pass `--psu-watts <W>` (or set `psu_rated_w` in config).
+> **PSU mode note:** CH270-DIGITAL PSU mode (`0x05`/`0x06`, bytes `[28..38]`) works with **any** PSU — it does not require a DeepCool PSU. On Linux, DeepRust reads `/sys/class/hwmon/*` for digital PSU sensors (`corsairpsu`, `dr_power`, `power_supply`, etc.: power, temp, fan RPM); on Windows, it reads digital PSU sensors from HWiNFO64 Shared Memory when active. When no digital PSU sensor is exposed, it falls back to `cpu_power + gpu_power` and computes PSU load `%` if you pass `--psu-watts <W>` (or set `psu_rated_w` in config).
 
 > **Keepalive note:** CH270-DIGITAL auto-blanks if no HID report arrives for several seconds. Keep `deeprustd` (or `deeprust-gui`) running — `deeprustd` sends a lightweight keepalive every `2s` even when sensor values are unchanged.
 
@@ -116,4 +116,18 @@ DeepRust is licensed under the **MIT License** ([LICENSE](LICENSE)). All code is
 
 ## Windows Notes
 
-Both `deeprustd` and `deeprust-gui` compile and run on Windows using native Win32 (`hid.dll`, `setupapi.dll`, `kernel32.dll`, `powrprof.dll`). Because Windows does not expose standardized user-space CPU/GPU temperature/wattage APIs without kernel drivers, native temperature/power/fan sensors are full-featured on **Linux** (via `hwmon`/`RAPL`/`drm`), while Windows reports CPU usage, CPU frequency, RAM usage, and full USB HID communication (plus `--demo` mode).
+Both `deeprustd` and `deeprust-gui` run natively on Windows with **zero external crates** and **zero DeepCool service dependencies** using dynamic Win32 FFI (`hid.dll`, `setupapi.dll`, `kernel32.dll`, `powrprof.dll`, `pdh.dll`):
+
+- **Out of the box (no extra drivers or files):**
+  - **CPU**: live usage (`GetSystemTimes`) and live boost frequency (`pdh.dll` via `PdhAddEnglishCounterW`, works on all locales).
+  - **RAM**: live usage %, used/total MB (`GlobalMemoryStatusEx`).
+  - **AMD GPUs (`amdadlx64.dll` / ADLX)**: prefers discrete GPUs (tested on RX 9070 XT) — live temperature, usage %, total board power (W), clock (MHz), and fan RPM.
+  - **NVIDIA GPUs (`nvml.dll` / NVML)**: live temperature, usage %, power (W), and clock (MHz).
+  - **Other GPUs**: fallback 3D utilization % via PDH (`\GPU Engine(*)\Utilization Percentage`).
+  - **PSU estimate**: `cpu_power + gpu_power` and load `%` with `--psu-watts <W>`.
+- **Optional CPU temperature, CPU package power, motherboard fans & digital PSU on Windows:**
+  - **PawnIO** (optional, not bundled in DeepRust): if [PawnIO](https://pawnio.eu) is installed (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), place the official signed CPU module from [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT) or `IntelMSR.bin` (Intel DTS + RAPL) — into `%ProgramData%\deeprust\pawnio\`, `%APPDATA%\DeepRust\pawnio\`, `%ProgramFiles%\PawnIO\modules\`, or `<exe_dir>\pawnio\`.
+  - **HWiNFO64 Shared Memory** (optional): enable *Shared Memory Support* in HWiNFO64 to expose CPU temp/power, motherboard/case fan RPMs, and digital PSU sensors (`Global\HWiNFO_SENS_SM2`).
+  - Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.
+
+On **Linux**, all CPU/GPU/motherboard/PSU sensors work natively out of the box through `hwmon`/`RAPL`/`drm` with no extra setup.
