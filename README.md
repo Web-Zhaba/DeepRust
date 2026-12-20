@@ -36,7 +36,9 @@ Classic series (experimental, mapped from `WorkerService` constructor/dispatch o
 
 Run `deeprustd --list-supported` to print the full catalog.
 
-> **PSU mode note:** CH270-DIGITAL PSU mode does not require a DeepCool PSU. On Linux, DeepRust checks `/sys/class/hwmon/*` for digital PSU sensors (such as `corsairpsu`) and falls back to `cpu_power + gpu_power` when no PSU sensor is exposed.
+> **PSU mode note:** CH270-DIGITAL PSU mode (`0x05`/`0x06`, bytes `[28..38]`) works with **any** PSU — it does not require a DeepCool PSU. On Linux, DeepRust reads `/sys/class/hwmon/*` for digital PSU sensors (`corsairpsu`, `dr_power`, `power_supply`, etc.: power, temp, fan RPM), falls back to `cpu_power + gpu_power` when none is exposed, and computes PSU load `%` if you pass `--psu-watts <W>` (or set `psu_rated_w` in config).
+
+> **Keepalive note:** CH270-DIGITAL auto-blanks if no HID report arrives for several seconds. Keep `deeprustd` (or `deeprust-gui`) running — `deeprustd` sends a lightweight keepalive every `2s` even when sensor values are unchanged.
 
 See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire-protocol details.
 
@@ -78,6 +80,7 @@ deeprustd --list                           # List connected DeepCool devices
 deeprustd --list-supported                 # Print full supported PID catalog
 deeprustd --status                         # Inspect live sensors, PSU & hwmon fans
 deeprustd --mode cpu --unit c --interval 3 # Run in CPU mode, °C, 3s clock/fan rotation
+deeprustd --mode psu --psu-watts 750       # PSU mode with rated wattage for load %
 deeprustd --demo --dry-run --once --packet-hex # Inspect packets without writing HID
 deeprustd --off                            # Blank the display and exit
 ```
@@ -104,6 +107,7 @@ poll_ms = 1000
 fan_sensor = ""
 blank_on_exit = false
 device_serial = ""
+psu_rated_w = 0
 ```
 
 ## Note on Clean-Room & Licensing

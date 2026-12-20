@@ -77,6 +77,14 @@ pub fn apply_set_command(cfg: &mut Config, args: &str) -> bool {
                     changed = true;
                 }
             }
+            "psu_rated_w" => {
+                if let Ok(w) = v.parse::<u16>() {
+                    if cfg.psu_rated_w != w {
+                        cfg.psu_rated_w = w;
+                        changed = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -86,13 +94,14 @@ pub fn apply_set_command(cfg: &mut Config, args: &str) -> bool {
 /// Format config state for a `GET` IPC reply.
 pub fn format_state_reply(cfg: &Config) -> String {
     format!(
-        "OK screen_on={} mode={} unit={} rotate_secs={} poll_ms={} fan_sensor={}\n",
+        "OK screen_on={} mode={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={}\n",
         if cfg.screen_on { 1 } else { 0 },
         cfg.mode.as_str(),
         cfg.unit.as_str(),
         cfg.rotate_interval.secs(),
         cfg.poll_ms,
         cfg.fan_sensor.replace(' ', "%20"),
+        cfg.psu_rated_w,
     )
 }
 

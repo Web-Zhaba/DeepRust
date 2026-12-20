@@ -84,12 +84,14 @@ fn finish_68_frame(out: &mut [u8; HID_REPORT_SIZE], total_len: usize) {
     out[total_len - 1] = FRAME_END;
 }
 
-/// Sub-mode byte encoded at index `[6]` of the CH170/CH270/CH160/CH690/CH760 `0x06` packet.
+/// Sub-mode byte encoded at index `[6]` of the CH270/CH170/CH160/CH690/CH760 `0x06` packet.
 ///
-/// Derived from `Ch170UsbService` (`index.jsc` @257080..257270) and `Ch170Controller`:
-/// - CPU mode alternates `0x02` (clock) <-> `0x03` (fan RPM) every `duration` seconds.
-/// - GPU mode alternates `0x05` (clock) <-> `0x06` (fan RPM) every `duration` seconds.
-/// - PSU mode sends `0x04`.
+/// Verified directly against physical **CH270-DIGITAL** (`0x3633:0x0016`) hardware via webcam:
+/// - `0x02` = CPU (top indicator), Slot 4 displays `cpu_clock` (`[15..16]`).
+/// - `0x03` = CPU (top indicator), Slot 4 displays `cpu_fan` (`[17..18]`).
+/// - `0x04` = GPU (middle indicator), displays `[19..27]`.
+/// - `0x05` = PSU (bottom indicator), Slot 4 displays `[37..38]`.
+/// - `0x06` = PSU (bottom indicator), Slot 4 displays `[35..36]`.
 #[inline]
 pub fn ch_digital_submode(mode: DisplayMode, alt_phase: bool) -> u8 {
     match mode {
@@ -100,45 +102,48 @@ pub fn ch_digital_submode(mode: DisplayMode, alt_phase: bool) -> u8 {
                 0x02
             }
         }
-        DisplayMode::Gpu => {
+        DisplayMode::Gpu => 0x04,
+        DisplayMode::Psu => {
             if alt_phase {
                 0x06
             } else {
                 0x05
             }
         }
-        DisplayMode::Psu => 0x04,
     }
 }
 
 /// Build the 64-byte HID output report for **CH270-DIGITAL** (and CH170/CH160/CH690/CH760).
 ///
-/// Frame layout (42 bytes active, zero-padded to 64 bytes), verified against
-/// DeepCool 1.2.18 `Ch170UsbService` bytecode (`out/main/index.jsc` @256840..257845):
+/// Frame layout (42 bytes active, zero-padded to 64 bytes), **verified byte-for-byte on live
+/// physical CH270-DIGITAL (`3633:0x0016`) hardware**:
 /// ```text
-/// [0]      0x10         HID Report ID
-/// [1]      0x68         Frame start
-/// [2]      0x01         Protocol version
-/// [3]      0x06         Device family (CH170/CH270/CH160/CH690/CH760)
-/// [4]      0x23         Payload length (35 bytes: [5..=39])
-/// [5]      0x01         Subcommand (display telemetry)
-/// [6]      submode      0x02/0x03=CPU, 0x05/0x06=GPU, 0x04=PSU
-/// [7..10]  unit_offset  f32 BE (0.0 for C, 32.0 for F)
-/// [11]     unit         0x00=Celsius, 0x01=Fahrenheit
-/// [12..15] cpu_temp     f32 BE (degrees C)
-/// [16]     cpu_usage    u8 (0..=100)
-/// [17..18] cpu_power    u16 BE (watts)
-/// [19..20] cpu_clock    u16 BE (MHz)
-/// [21..22] cpu_fan      u16 BE (RPM)
-/// [23..26] gpu_temp     f32 BE (degrees C)
-/// [27]     gpu_usage    u8 (0..=100)
-/// [28..29] gpu_power    u16 BE (watts)
-/// [30..31] reserved     0x00, 0x00
-/// [32..33] gpu_clock    u16 BE (MHz)
-/// [34..39] padding      6 zero bytes
-/// [40]     checksum     sum(bytes[1..40]) & 0xFF
-/// [41]     0x16         Frame trailer
-/// [42..63] 0x00         HID report padding
+/// [0]      0x10       HID Report ID
+/// [1]      0x68       Frame start
+/// [2]      0x01       Protocol version
+/// [3]      0x06       Device family (CH170/CH270/CH160/CH690/CH760)
+/// [4]      0x23       Payload length (35 bytes: [5..=39])
+/// [5]      0x01       Subcommand (display telemetry)
+/// [6]      submode    0x02=CPU(GHz), 0x03=CPU(RPM), 0x04=GPU, 0x05=PSU(alt), 0x06=PSU(main)
+/// [7..8]   cpu_power  u16 BE (watts)               — Slot 2 in CPU mode
+/// [9]      unit       0x00=Celsius, 0x01=Fahrenheit (icon only; temps pre-converted)
+/// [10..13] cpu_temp   f32 BE (degrees C or F)      — Slot 1 in CPU mode
+/// [14]     cpu_usage  u8 (0..=100)                 — Slot 3 in CPU mode
+/// [15..16] cpu_clock  u16 BE (MHz)                 — Slot 4 in 0x02
+/// [17..18] cpu_fan    u16 BE (RPM)                 — Slot 4 in 0x03
+/// [19..20] gpu_power  u16 BE (watts)               — Slot 2 in GPU mode
+/// [21..24] gpu_temp   f32 BE (degrees C or F)      — Slot 1 in GPU mode
+/// [25]     gpu_usage  u8 (0..=100)                 — Slot 3 in GPU mode
+/// [26..27] gpu_clock  u16 BE (MHz)                 — Slot 4 in GPU mode
+/// [28..29] psu_power  u16 BE (watts)               — Slot 2 in PSU mode
+/// [30..33] psu_temp   f32 BE (degrees C or F)      — Slot 1 in PSU mode
+/// [34]     psu_usage  u8 (0..=100)                 — Slot 3 in PSU mode
+/// [35..36] psu_alt_a  u16 BE                       — Slot 4 in 0x06
+/// [37..38] psu_alt_b  u16 BE (e.g. PSU fan RPM)    — Slot 4 in 0x05
+/// [39]     0x00       Reserved
+/// [40]     checksum   sum(bytes[1..40]) & 0xFF
+/// [41]     0x16       Frame trailer
+/// [42..63] 0x00       HID report padding
 /// ```
 pub fn build_ch_digital_06_report(
     snap: &TelemetrySnapshot,
@@ -156,37 +161,57 @@ pub fn build_ch_digital_06_report(
     out[5] = SUBCMD_DATA;
     out[6] = ch_digital_submode(mode, alt_phase);
 
-    let (unit_byte, unit_offset): (u8, f32) = match unit {
-        TempUnit::Celsius => (0x00, 0.0),
-        TempUnit::Fahrenheit => (0x01, 32.0),
+    let unit_byte: u8 = match unit {
+        TempUnit::Celsius => 0x00,
+        TempUnit::Fahrenheit => 0x01,
     };
 
-    let offset_bytes = unit_offset.to_be_bytes();
-    let cpu_temp = snap.cpu_temp_c.max(0.0).to_be_bytes();
-    let cpu_usage = clamp_pct(snap.cpu_usage_pct);
     let cpu_power = clamp_u16(snap.cpu_power_w).to_be_bytes();
+    let cpu_temp = convert_temp(snap.cpu_temp_c.max(0.0), unit).to_be_bytes();
+    let cpu_usage = clamp_pct(snap.cpu_usage_pct);
     let cpu_clock = clamp_u16(snap.cpu_clock_mhz).to_be_bytes();
     let fan_rpm = selected_fan_rpm.to_be_bytes();
 
-    let gpu_temp = snap.gpu_temp_c.max(0.0).to_be_bytes();
-    let gpu_usage = clamp_pct(snap.gpu_usage_pct);
     let gpu_power = clamp_u16(snap.gpu_power_w).to_be_bytes();
+    let gpu_temp = convert_temp(snap.gpu_temp_c.max(0.0), unit).to_be_bytes();
+    let gpu_usage = clamp_pct(snap.gpu_usage_pct);
     let gpu_clock = clamp_u16(snap.gpu_clock_mhz).to_be_bytes();
 
-    out[7..11].copy_from_slice(&offset_bytes);
-    out[11] = unit_byte;
-    out[12..16].copy_from_slice(&cpu_temp);
-    out[16] = cpu_usage;
-    out[17..19].copy_from_slice(&cpu_power);
-    out[19..21].copy_from_slice(&cpu_clock);
-    out[21..23].copy_from_slice(&fan_rpm);
+    let psu_w = if snap.psu_power_w > 0.0 {
+        snap.psu_power_w
+    } else {
+        snap.cpu_power_w + snap.gpu_power_w
+    };
+    let psu_power = clamp_u16(psu_w).to_be_bytes();
+    let psu_temp = convert_temp(snap.psu_temp_c.max(0.0), unit).to_be_bytes();
+    let psu_usage = clamp_pct(snap.psu_usage_pct);
+    let psu_fan = if snap.psu_fan_rpm > 0 {
+        snap.psu_fan_rpm.min(u16::MAX as u32) as u16
+    } else {
+        selected_fan_rpm
+    }
+    .to_be_bytes();
 
-    out[23..27].copy_from_slice(&gpu_temp);
-    out[27] = gpu_usage;
-    out[28..30].copy_from_slice(&gpu_power);
-    // [30..32] remain 0x00, 0x00
-    out[32..34].copy_from_slice(&gpu_clock);
-    // [34..40] remain 0x00 * 6
+    // CPU block [7..19]
+    out[7..9].copy_from_slice(&cpu_power);
+    out[9] = unit_byte;
+    out[10..14].copy_from_slice(&cpu_temp);
+    out[14] = cpu_usage;
+    out[15..17].copy_from_slice(&cpu_clock);
+    out[17..19].copy_from_slice(&fan_rpm);
+
+    // GPU block [19..28]
+    out[19..21].copy_from_slice(&gpu_power);
+    out[21..25].copy_from_slice(&gpu_temp);
+    out[25] = gpu_usage;
+    out[26..28].copy_from_slice(&gpu_clock);
+
+    // PSU block [28..39]
+    out[28..30].copy_from_slice(&psu_power);
+    out[30..34].copy_from_slice(&psu_temp);
+    out[34] = psu_usage;
+    out[35..37].copy_from_slice(&psu_fan);
+    out[37..39].copy_from_slice(&psu_fan);
 
     finish_68_frame(&mut out, 42);
     out
@@ -542,6 +567,10 @@ mod tests {
             gpu_usage_pct: 73.0,
             gpu_power_w: 195.0,
             gpu_clock_mhz: 2520.0,
+            psu_power_w: 310.0,
+            psu_temp_c: 39.0,
+            psu_usage_pct: 41.0,
+            psu_fan_rpm: 820,
             ram_usage_pct: 51.0,
             ..Default::default()
         };
@@ -553,27 +582,38 @@ mod tests {
         assert_eq!(p[4], 0x23);
         assert_eq!(p[5], 0x01);
         assert_eq!(p[6], 0x02); // CPU clock phase
-        assert_eq!(f32::from_be_bytes([p[7], p[8], p[9], p[10]]), 0.0); // Celsius offset
-        assert_eq!(p[11], 0x00); // Celsius
-        assert_eq!(f32::from_be_bytes([p[12], p[13], p[14], p[15]]), 65.0);
-        assert_eq!(p[16], 42);
-        assert_eq!(u16::from_be_bytes([p[17], p[18]]), 88);
-        assert_eq!(u16::from_be_bytes([p[19], p[20]]), 4650);
-        assert_eq!(u16::from_be_bytes([p[21], p[22]]), 1280);
-        assert_eq!(f32::from_be_bytes([p[23], p[24], p[25], p[26]]), 54.0);
-        assert_eq!(p[27], 73);
-        assert_eq!(u16::from_be_bytes([p[28], p[29]]), 195);
-        assert_eq!(&p[30..32], &[0x00, 0x00]);
-        assert_eq!(u16::from_be_bytes([p[32], p[33]]), 2520);
-        assert!(p[34..40].iter().all(|&b| b == 0));
+        assert_eq!(u16::from_be_bytes([p[7], p[8]]), 88);
+        assert_eq!(p[9], 0x00); // Celsius
+        assert_eq!(f32::from_be_bytes([p[10], p[11], p[12], p[13]]), 65.0);
+        assert_eq!(p[14], 42);
+        assert_eq!(u16::from_be_bytes([p[15], p[16]]), 4650);
+        assert_eq!(u16::from_be_bytes([p[17], p[18]]), 1280);
+        assert_eq!(u16::from_be_bytes([p[19], p[20]]), 195);
+        assert_eq!(f32::from_be_bytes([p[21], p[22], p[23], p[24]]), 54.0);
+        assert_eq!(p[25], 73);
+        assert_eq!(u16::from_be_bytes([p[26], p[27]]), 2520);
+        assert_eq!(u16::from_be_bytes([p[28], p[29]]), 310);
+        assert_eq!(f32::from_be_bytes([p[30], p[31], p[32], p[33]]), 39.0);
+        assert_eq!(p[34], 41);
+        assert_eq!(u16::from_be_bytes([p[35], p[36]]), 820);
+        assert_eq!(u16::from_be_bytes([p[37], p[38]]), 820);
+        assert_eq!(p[39], 0x00);
         assert_eq!(p[40], checksum_mod256(&p[1..40]));
         assert_eq!(p[41], 0x16);
 
-        let p_alt =
-            build_ch_digital_06_report(&snap, DisplayMode::Gpu, TempUnit::Fahrenheit, true, 1280);
-        assert_eq!(p_alt[6], 0x06); // GPU alt phase
-        assert_eq!(f32::from_be_bytes([p_alt[7], p_alt[8], p_alt[9], p_alt[10]]), 32.0);
-        assert_eq!(p_alt[11], 0x01); // Fahrenheit
-        assert_eq!(p_alt[40], checksum_mod256(&p_alt[1..40]));
+        let p_gpu =
+            build_ch_digital_06_report(&snap, DisplayMode::Gpu, TempUnit::Fahrenheit, false, 1280);
+        assert_eq!(p_gpu[6], 0x04); // GPU mode (middle LED)
+        assert_eq!(p_gpu[9], 0x01); // Fahrenheit
+        assert_eq!(
+            f32::from_be_bytes([p_gpu[10], p_gpu[11], p_gpu[12], p_gpu[13]]),
+            celsius_to_fahrenheit(65.0)
+        );
+        assert_eq!(p_gpu[40], checksum_mod256(&p_gpu[1..40]));
+
+        let p_psu =
+            build_ch_digital_06_report(&snap, DisplayMode::Psu, TempUnit::Celsius, true, 1280);
+        assert_eq!(p_psu[6], 0x06); // PSU alt phase (bottom LED)
+        assert_eq!(p_psu[40], checksum_mod256(&p_psu[1..40]));
     }
 }

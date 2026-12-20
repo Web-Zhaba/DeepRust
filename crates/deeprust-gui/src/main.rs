@@ -124,7 +124,8 @@ impl App {
             connect_backend(&cfg, &devices)
         };
         let mut collector = TelemetryCollector::new(demo_mode);
-        let snap = collector.sample();
+        let mut snap = collector.sample();
+        snap.apply_psu_rating(cfg.psu_rated_w);
         let now = Instant::now();
 
         let mut app = Self {
@@ -195,13 +196,14 @@ impl App {
     fn notify_daemon_if_active(&mut self) {
         if matches!(self.conn, ConnectionMode::Daemon) {
             let cmd = format!(
-                "SET screen_on={} mode={} unit={} rotate_secs={} poll_ms={} fan_sensor={}",
+                "SET screen_on={} mode={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={}",
                 if self.cfg.screen_on { 1 } else { 0 },
                 self.cfg.mode.as_str(),
                 self.cfg.unit.as_str(),
                 self.cfg.rotate_interval.secs(),
                 self.cfg.poll_ms,
                 self.cfg.fan_sensor.replace(' ', "%20"),
+                self.cfg.psu_rated_w,
             );
             if ipc::send_command(&cmd).is_none() {
                 let (c, _) = connect_backend(&self.cfg, &self.devices);
@@ -216,7 +218,9 @@ impl App {
             self.alt_phase = !self.alt_phase;
             self.last_rotate = now;
         }
-        self.snap = self.collector.sample();
+        let mut next = self.collector.sample();
+        next.apply_psu_rating(self.cfg.psu_rated_w);
+        self.snap = next;
         self.push_packet();
         self.next_tick = now + Duration::from_millis(self.cfg.poll_ms.clamp(250, 10_000));
         if let Some(until) = self.saved_until {
@@ -403,8 +407,8 @@ impl App {
                 self.snap.gpu_clock_mhz,
             ),
             DisplayMode::Psu => (
-                0.0,
-                0.0,
+                self.snap.psu_temp_c,
+                self.snap.psu_usage_pct,
                 if self.snap.psu_power_w > 0.0 {
                     self.snap.psu_power_w
                 } else {
@@ -457,7 +461,7 @@ impl App {
             s(28),
             s(52),
             s(9),
-            if on && self.cfg.mode != DisplayMode::Psu {
+            if on && (self.cfg.mode != DisplayMode::Psu || temp_c > 0.0) {
                 Some(disp_temp)
             } else {
                 None
@@ -526,7 +530,7 @@ impl App {
             s(15),
             s(28),
             s(5),
-            if on && self.cfg.mode != DisplayMode::Psu {
+            if on && (self.cfg.mode != DisplayMode::Psu || usage_pct > 0.0) {
                 Some(usage_pct.clamp(0.0, 100.0).round() as u32)
             } else {
                 None
@@ -554,8 +558,12 @@ impl App {
         // Rotating bottom slot: GHz <-> RPM
         let rot_rect = r(58, 270, 230, 54);
         fb.fill_rounded_rect(rot_rect, sf(8.0), 0x10151a, Some(0x1b232b));
-        let fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
-        if self.alt_phase {
+        let fan_rpm = if self.cfg.mode == DisplayMode::Psu && self.snap.psu_fan_rpm > 0 {
+            self.snap.psu_fan_rpm.min(u16::MAX as u32) as u16
+        } else {
+            self.snap.fan_rpm(&self.cfg.fan_sensor)
+        };
+        if self.alt_phase || self.cfg.mode == DisplayMode::Psu {
             fb.draw_7seg_number(
                 ox + s(72),
                 oy + s(280),

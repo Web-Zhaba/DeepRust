@@ -111,6 +111,7 @@ pub struct Config {
     pub fan_sensor: String,
     pub blank_on_exit: bool,
     pub device_serial: String,
+    pub psu_rated_w: u16,
 }
 
 impl Default for Config {
@@ -124,6 +125,7 @@ impl Default for Config {
             fan_sensor: String::new(),
             blank_on_exit: false,
             device_serial: String::new(),
+            psu_rated_w: 0,
         }
     }
 }
@@ -199,6 +201,11 @@ impl Config {
                 "fan_sensor" => cfg.fan_sensor = val.to_string(),
                 "blank_on_exit" => cfg.blank_on_exit = parse_bool(val, cfg.blank_on_exit),
                 "device_serial" => cfg.device_serial = val.to_string(),
+                "psu_rated_w" => {
+                    if let Ok(w) = val.parse::<u16>() {
+                        cfg.psu_rated_w = w;
+                    }
+                }
                 _ => {}
             }
         }
@@ -216,7 +223,8 @@ impl Config {
              poll_ms = {}\n\
              fan_sensor = \"{}\"\n\
              blank_on_exit = {}\n\
-             device_serial = \"{}\"\n",
+             device_serial = \"{}\"\n\
+             psu_rated_w = {}\n",
             self.screen_on,
             self.mode.as_str(),
             self.unit.as_str(),
@@ -225,6 +233,7 @@ impl Config {
             escape_toml(&self.fan_sensor),
             self.blank_on_exit,
             escape_toml(&self.device_serial),
+            self.psu_rated_w,
         )
     }
 
@@ -266,6 +275,7 @@ mod tests {
             fan_sensor: "nct6799/fan1".to_string(),
             blank_on_exit: true,
             device_serial: "1F88F14005A6".to_string(),
+            psu_rated_w: 750,
         };
         let text = orig.to_toml();
         let parsed = Config::parse_toml(&text);

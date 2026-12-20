@@ -55,34 +55,54 @@ Every frame is sent as a 64-byte HID Output Report starting with Report ID `0x10
 [len..63]   0x00        Zero padding to 64 bytes
 ```
 
-## CH270-DIGITAL (`0x06`, 42-byte active frame)
+## CH270-DIGITAL (`0x06`, 42-byte active frame — Hardware Verified)
+
+Verified byte-for-byte directly against a live **CH270-DIGITAL** (`0x3633:0x0016`) display via webcam pixel-diff sweeps across every single field and submode:
+
+### Submodes (`byte[6]`)
+
+| Submode | Bezel Indicator | Active Block | Slot 4 (Rightmost) |
+|---|---|---|---|
+| `0x02` | Top (`CPU`) | CPU (`[7..18]`) | `cpu_clock` (`[15..16]`, GHz) |
+| `0x03` | Top (`CPU`) | CPU (`[7..18]`) | `cpu_fan` (`[17..18]`, RPM) |
+| `0x04` | Middle (`GPU`) | GPU (`[19..27]`) | `gpu_clock` (`[26..27]`, GHz/MHz) |
+| `0x05` | Bottom (`PSU`) | PSU (`[28..38]`) | `psu_alt_b` (`[37..38]`, e.g. PSU fan RPM) |
+| `0x06` | Bottom (`PSU`) | PSU (`[28..38]`) | `psu_alt_a` (`[35..36]`) |
 
 ### Telemetry Update
 
-| Offset | Size | Field | Encoding |
-|---|---|---|---|
-| `0` | 1 | Report ID | `0x10` |
-| `1` | 1 | Start | `0x68` |
-| `2` | 1 | Version | `0x01` |
-| `3` | 1 | Device type | `0x06` |
-| `4` | 1 | Payload length | `0x23` (35 bytes: `[5..=39]`) |
-| `5` | 1 | Subcommand | `0x01` |
-| `6` | 1 | Submode | `0x02`/`0x03` CPU, `0x05`/`0x06` GPU, `0x04` PSU |
-| `7..10` | 4 | Unit offset | `f32` BE (`0.0` for °C, `32.0` for °F) |
-| `11` | 1 | Unit | `0x00` = °C, `0x01` = °F |
-| `12..15` | 4 | CPU Temp | `f32` BE (IEEE 754) |
-| `16` | 1 | CPU Usage | `u8` (0–100) |
-| `17..18` | 2 | CPU Power | `u16` BE (Watts) |
-| `19..20` | 2 | CPU Clock | `u16` BE (MHz) |
-| `21..22` | 2 | CPU Fan RPM | `u16` BE |
-| `23..26` | 4 | GPU Temp | `f32` BE (IEEE 754) |
-| `27` | 1 | GPU Usage | `u8` (0–100) |
-| `28..29` | 2 | GPU Power | `u16` BE (Watts) |
-| `30..31` | 2 | Reserved | `0x00, 0x00` |
-| `32..33` | 2 | GPU Clock | `u16` BE (MHz) |
-| `34..39` | 6 | Padding | `0x00 * 6` |
-| `40` | 1 | Checksum | `sum(bytes[1..40]) & 0xFF` |
-| `41` | 1 | Trailer | `0x16` |
+| Offset | Size | Field | Encoding | Physical Slot |
+|---|---|---|---|---|
+| `0` | 1 | Report ID | `0x10` | — |
+| `1` | 1 | Start | `0x68` | — |
+| `2` | 1 | Version | `0x01` | — |
+| `3` | 1 | Device type | `0x06` | — |
+| `4` | 1 | Payload length | `0x23` (35 bytes: `[5..=39]`) | — |
+| `5` | 1 | Subcommand | `0x01` | — |
+| `6` | 1 | Submode | `0x02..=0x06` | Left mode LED |
+| `7..8` | 2 | CPU Power | `u16` BE (Watts) | Slot 2 (CPU) |
+| `9` | 1 | Unit | `0x00` = °C, `0x01` = °F (icon only!) | Unit icon |
+| `10..13` | 4 | CPU Temp | `f32` BE (pre-converted °C or °F) | Slot 1 (CPU) |
+| `14` | 1 | CPU Usage | `u8` (0–100) | Slot 3 (CPU) |
+| `15..16` | 2 | CPU Clock | `u16` BE (MHz) | Slot 4 (`0x02`) |
+| `17..18` | 2 | CPU Fan RPM | `u16` BE | Slot 4 (`0x03`) |
+| `19..20` | 2 | GPU Power | `u16` BE (Watts) | Slot 2 (GPU) |
+| `21..24` | 4 | GPU Temp | `f32` BE (pre-converted °C or °F) | Slot 1 (GPU) |
+| `25` | 1 | GPU Usage | `u8` (0–100) | Slot 3 (GPU) |
+| `26..27` | 2 | GPU Clock | `u16` BE (MHz) | Slot 4 (`0x04`) |
+| `28..29` | 2 | PSU Power | `u16` BE (Watts) | Slot 2 (PSU) |
+| `30..33` | 4 | PSU Temp | `f32` BE (pre-converted °C or °F) | Slot 1 (PSU) |
+| `34` | 1 | PSU Usage | `u8` (0–100) | Slot 3 (PSU) |
+| `35..36` | 2 | PSU Alt A | `u16` BE | Slot 4 (`0x06`) |
+| `37..38` | 2 | PSU Alt B | `u16` BE (e.g. PSU Fan RPM) | Slot 4 (`0x05`) |
+| `39` | 1 | Reserved | `0x00` | — |
+| `40` | 1 | Checksum | `sum(bytes[1..40]) & 0xFF` | — |
+| `41` | 1 | Trailer | `0x16` | — |
+
+### Hardware Keepalive & Unit Behavior
+
+- **Auto-sleep timeout:** CH270-DIGITAL automatically blanks its digits (leaving only the teal DeepCool accent LED lit) if no HID report arrives for several seconds. `deeprustd` sends a keepalive report every `2s` even when telemetry is unchanged.
+- **Temperature unit (`[9]`):** `byte[9]` only toggles the `°C`/`°F` indicator icon — the firmware renders the raw `f32` value supplied in `[10..13]`, `[21..24]`, and `[30..33]`, so DeepRust pre-converts °C to °F before encoding.
 
 ### Display Off (Blank)
 
@@ -90,7 +110,7 @@ Every frame is sent as a 64-byte HID Output Report starting with Report ID `0x10
 10 68 01 06 23 01 [34 zero bytes] 93 16 [22 zero bytes]
 ```
 
-Checksum verification: `(0x68 + 0x01 + 0x06 + 0x23 + 0x01) & 0xFF == 0x93`.
+Checksum verification: `(0x68 + 0x01 + 0x06 + 0x23 + 0x01) & 0xFF == 0x93`. Verified on physical hardware (turns all numeric segments off).
 
 ## Classic `0x10 0x13` / `0x10 0x4c` Bar-Graph Rule
 
@@ -102,7 +122,7 @@ Verified from DeepCool 1.2.18 `tests/ak400-003b.test.cjs`:
 
 ## Verification Status
 
-- Checksum math and framing match DeepCool 1.2.18 static bytecode for `0x01`, `0x04`, `0x06` (exact byte order corrected from `@256840..257845`), `0x07`, and `0x08` (`LQ-Series`), plus classic `0x13`/`0x4c` (`tests/ak400-003b.test.cjs`).
-- **PSU mode (`0x04`)**: CH270-DIGITAL PSU mode does not require a DeepCool PSU; DeepCool 1.2.18 carries only `cpu`/`gpu` telemetry fields in `0x06` (no proprietary PSU protocol). DeepRust additionally reads Linux `hwmon` PSU wattage (`corsairpsu`, etc.) if present, otherwise estimates `cpu_power_w + gpu_power_w`.
+- **CH270-DIGITAL (`0x06`)**: verified live on physical `3633:0016` hardware across `CPU` (`0x02`/`0x03`), `GPU` (`0x04`), `PSU` (`0x05`/`0x06`), `°C`/`°F`, keepalive, and display-off (`0x93`).
+- **PSU block (`[28..38]`)**: CH270-DIGITAL supports PSU power (`[28..29]`), temp (`[30..33]`), load % (`[34]`), and two secondary slots (`[35..36]`, `[37..38]`) for **any** PSU. DeepRust populates these from Linux `hwmon` PSU drivers (`corsairpsu`, `dr_power`, etc.) when available, and otherwise estimates watts from `cpu_power + gpu_power` plus load % from configured `psu_rated_w`.
+- Checksum math and framing match DeepCool 1.2.18 static bytecode for `0x01`, `0x04`, `0x07`, and `0x08` (`LQ-Series`), plus classic `0x13`/`0x4c` (`tests/ak400-003b.test.cjs`).
 - **Classic PIDs `0x0002..0x000a`**: mapped from `WorkerService` constructor/dispatch order and marked experimental until visually verified on physical hardware.
-- **Open live check**: confirm `unit_offset` (`0.0`/`32.0`) and `cpu_temp`/`gpu_temp` °F conversion visually on physical `CH270-DIGITAL` hardware.

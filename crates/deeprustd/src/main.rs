@@ -69,6 +69,7 @@ struct CliOptions {
     poll_ms: Option<u64>,
     fan_sensor: Option<String>,
     device_serial: Option<String>,
+    psu_rated_w: Option<u16>,
     blank_on_exit: Option<bool>,
 }
 
@@ -91,6 +92,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         poll_ms: None,
         fan_sensor: None,
         device_serial: None,
+        psu_rated_w: None,
         blank_on_exit: None,
     };
 
@@ -145,6 +147,11 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 let v = args.next().ok_or("missing serial after --device-sn")?;
                 opts.device_serial = Some(v);
             }
+            "--psu-watts" => {
+                let v = args.next().ok_or("missing wattage after --psu-watts")?;
+                let w = v.parse::<u16>().map_err(|_| "invalid --psu-watts value (expected e.g. 750)")?;
+                opts.psu_rated_w = Some(w);
+            }
             "--pid" => {
                 let v = args.next().ok_or("missing hex PID after --pid")?;
                 let trimmed = v.trim_start_matches("0x").trim_start_matches("0X");
@@ -174,6 +181,7 @@ fn print_help() {
          \t--interval <3|5|7>     Secondary metric rotation interval in seconds\n\
          \t--poll-ms <ms>         Polling interval in milliseconds (default 1000, min 250)\n\
          \t--fan <sensor-id>      Select hwmon fan header for RPM display\n\
+         \t--psu-watts <W>        Rated PSU wattage (computes PSU load % in PSU mode)\n\
          \t--pid <hex>            Filter USB PID (e.g. 0x0016 for CH270-DIGITAL)\n\
          \t--device-sn <serial>   Filter device by USB serial number\n\
          \t--off                  Turn off (blank) the digital display and exit\n\
@@ -309,6 +317,9 @@ fn main() {
     if let Some(sn) = opts.device_serial {
         cfg.device_serial = sn;
     }
+    if let Some(w) = opts.psu_rated_w {
+        cfg.psu_rated_w = w;
+    }
     if let Some(b) = opts.blank_on_exit {
         cfg.blank_on_exit = b;
     }
@@ -324,9 +335,10 @@ fn main() {
         // Take a second sample after 250ms so CPU usage delta is non-zero.
         let _ = collector.sample();
         thread::sleep(Duration::from_millis(250));
-        let s = collector.sample();
+        let mut s = collector.sample();
+        s.apply_psu_rating(cfg.psu_rated_w);
         println!(
-            "source={} | CPU {:.0}C {:.0}% {:.0}W {:.0}MHz | GPU {:.0}C {:.0}% {:.0}W {:.0}MHz | PSU {:.0}W ({}) | RAM {:.0}% ({}/{} MB)",
+            "source={} | CPU {:.0}C {:.0}% {:.0}W {:.0}MHz | GPU {:.0}C {:.0}% {:.0}W {:.0}MHz | PSU {:.0}C {:.0}% {:.0}W {}RPM ({}) | RAM {:.0}% ({}/{} MB)",
             s.source_note,
             s.cpu_temp_c,
             s.cpu_usage_pct,
@@ -336,7 +348,10 @@ fn main() {
             s.gpu_usage_pct,
             s.gpu_power_w,
             s.gpu_clock_mhz,
+            s.psu_temp_c,
+            s.psu_usage_pct,
             s.psu_power_w,
+            s.psu_fan_rpm,
             if s.psu_source.is_empty() { "est" } else { s.psu_source },
             s.ram_usage_pct,
             s.ram_used_mb,
@@ -441,6 +456,9 @@ fn main() {
 
     let mut last_packet = [0u8; deeprust_core::HID_REPORT_SIZE];
     let mut has_sent = false;
+    let mut last_send = Instant::now();
+    // CH270-DIGITAL auto-blanks if it receives no reports for several seconds.
+    const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
     let mut alt_phase = false;
     let mut last_rotate = Instant::now();
     let mut reconnect_at = Instant::now();
@@ -459,7 +477,8 @@ fn main() {
             last_rotate = Instant::now();
         }
 
-        let snap = collector.sample();
+        let mut snap = collector.sample();
+        snap.apply_psu_rating(cur_cfg.psu_rated_w);
         let fan_rpm = snap.fan_rpm(&cur_cfg.fan_sensor);
         let proto = device
             .as_ref()
@@ -483,11 +502,12 @@ fn main() {
         }
 
         if let Some(ref mut dev) = device {
-            if !has_sent || pkt != last_packet {
+            if !has_sent || pkt != last_packet || last_send.elapsed() >= KEEPALIVE_INTERVAL {
                 match dev.write_report(&pkt) {
                     Ok(()) => {
                         last_packet = pkt;
                         has_sent = true;
+                        last_send = Instant::now();
                     }
                     Err(e) => {
                         eprintln!("HID write failed ({e}), will retry reconnect");

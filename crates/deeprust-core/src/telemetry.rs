@@ -34,6 +34,9 @@ pub struct TelemetrySnapshot {
     pub gpu_power_w: f32,
     pub gpu_clock_mhz: f32,
     pub psu_power_w: f32,
+    pub psu_temp_c: f32,
+    pub psu_usage_pct: f32,
+    pub psu_fan_rpm: u32,
     pub psu_source: &'static str,
     pub ram_usage_pct: f32,
     pub ram_used_mb: u64,
@@ -61,6 +64,16 @@ impl TelemetrySnapshot {
             .unwrap_or(0)
     }
 
+    /// Populate `psu_usage_pct` from `psu_power_w` when the user configured a rated PSU wattage.
+    pub fn apply_psu_rating(&mut self, rated_w: u16) {
+        if self.psu_power_w <= 0.0 && (self.cpu_power_w > 0.0 || self.gpu_power_w > 0.0) {
+            self.psu_power_w = (self.cpu_power_w + self.gpu_power_w).max(0.0);
+        }
+        if rated_w > 0 && self.psu_power_w > 0.0 {
+            self.psu_usage_pct = ((self.psu_power_w / rated_w as f32) * 100.0).clamp(0.0, 100.0);
+        }
+    }
+
     /// Generate a realistic animated snapshot for `--demo` mode (testing without sensors).
     pub fn demo(tick: u64) -> Self {
         let phase = (tick as f32) * 0.15;
@@ -76,6 +89,9 @@ impl TelemetrySnapshot {
             gpu_power_w: (145.0 + 55.0 * c.abs()).round(),
             gpu_clock_mhz: (2420.0 + 180.0 * c).round(),
             psu_power_w: (245.0 + 75.0 * s.abs()).round(),
+            psu_temp_c: (38.0 + 4.0 * c).round(),
+            psu_usage_pct: (36.0 + 12.0 * s.abs()).round(),
+            psu_fan_rpm: (720.0 + 180.0 * s.abs()) as u32,
             psu_source: "demo",
             ram_usage_pct: (46.0 + 6.0 * s).round(),
             ram_used_mb: 14_800,
@@ -195,6 +211,8 @@ mod linux {
         gpu_freq_path: Option<PathBuf>,
         gpu_sclk_path: Option<PathBuf>,
         psu_power_path: Option<PathBuf>,
+        psu_temp_path: Option<PathBuf>,
+        psu_fan_path: Option<PathBuf>,
         has_nvidia: bool,
         fans: Vec<FanSource>,
         buf: [u8; 4096],
@@ -211,6 +229,8 @@ mod linux {
             let mut gpu_power_path = None;
             let mut gpu_freq_path = None;
             let mut psu_power_path = None;
+            let mut psu_temp_path = None;
+            let mut psu_fan_path = None;
             let mut fans = Vec::new();
 
             if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
@@ -260,11 +280,13 @@ mod linux {
                         }
                     }
 
-                    // Optional digital PSU hwmon (e.g. corsairpsu, gigabyte/nzxt PSU drivers)
+                    // Optional digital PSU hwmon (e.g. corsairpsu, gigabyte/nzxt/dr_power PSU drivers)
                     if psu_power_path.is_none()
                         && (name_lc.contains("corsairpsu")
                             || name_lc.contains("corsair-psu")
-                            || name_lc.contains("psu"))
+                            || name_lc.contains("psu")
+                            || name_lc.contains("dr_power")
+                            || name_lc.contains("power_supply"))
                     {
                         let p1 = dir.join("power1_input");
                         let p_avg = dir.join("power1_average");
@@ -272,6 +294,14 @@ mod linux {
                             psu_power_path = Some(p1);
                         } else if p_avg.exists() {
                             psu_power_path = Some(p_avg);
+                        }
+                        let pt = dir.join("temp1_input");
+                        if pt.exists() {
+                            psu_temp_path = Some(pt);
+                        }
+                        let pf = dir.join("fan1_input");
+                        if pf.exists() {
+                            psu_fan_path = Some(pf);
                         }
                     }
 
@@ -379,6 +409,8 @@ mod linux {
                 gpu_freq_path,
                 gpu_sclk_path,
                 psu_power_path,
+                psu_temp_path,
+                psu_fan_path,
                 has_nvidia,
                 fans,
                 buf: [0u8; 4096],
@@ -461,6 +493,17 @@ mod linux {
                 Some(uw) if uw > 0 => ((uw as f32) / 1_000_000.0, "hwmon-psu"),
                 _ => ((cpu_power_w + gpu_power_w).max(0.0), "est(cpu+gpu)"),
             };
+            let psu_temp_c = self
+                .psu_temp_path
+                .as_deref()
+                .and_then(read_u64_simple)
+                .map(|milli| (milli as f32) / 1000.0)
+                .unwrap_or(0.0);
+            let psu_fan_rpm = self
+                .psu_fan_path
+                .as_deref()
+                .and_then(read_u64_simple)
+                .unwrap_or(0) as u32;
 
             TelemetrySnapshot {
                 cpu_temp_c,
@@ -472,6 +515,9 @@ mod linux {
                 gpu_power_w,
                 gpu_clock_mhz,
                 psu_power_w,
+                psu_temp_c,
+                psu_usage_pct: 0.0,
+                psu_fan_rpm,
                 psu_source,
                 ram_usage_pct,
                 ram_used_mb,
