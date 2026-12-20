@@ -7,6 +7,7 @@
 use deeprust_core::config::DisplayMode;
 
 /// Actions sent from the system tray menu / icon click to the main `winit` loop.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Show,
@@ -628,6 +629,6 @@ mod imp {
     }
 }
 
-pub use imp::{
-    apply_priority, is_autostart_enabled, relaunch_elevated, set_autostart, TrayHandle,
-};
+pub use imp::{apply_priority, is_autostart_enabled, set_autostart, TrayHandle};
+#[cfg(target_os = "windows")]
+pub use imp::relaunch_elevated;
