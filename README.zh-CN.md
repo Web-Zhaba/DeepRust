@@ -80,18 +80,19 @@ Windows 套件 (v0.3.0)    [█████████████████�
 
 ### 实测资源占用（Windows x86_64 — v0.3.0）
 
-以下数据测自 **`v0.3.0`** Release 构建（`target/release/`）：**320 KB**（`deeprustd.exe`，327,680 B）和 **805 KB**（`deeprust-gui.exe`，824,320 B）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
+以下数据测自 **`v0.3.0`** Release 构建（`target/release/`）：**320 KB**（`deeprustd.exe`，327,680 B）和 **804 KB**（`deeprust-gui.exe`，822,784 B）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
 
-| 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（前 4.5 秒） |
+| 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（启动） |
 |---|---:|---:|---:|---:|
 | `deeprustd.exe --demo --dry-run` | 320 KB | 7.1 MB | 1.3 MB | 0.016 s |
 | `deeprustd.exe --dry-run` *（实时遥测）* | 320 KB | **21.5 MB** | **9.1 MB** | 0.250 s |
-| `deeprust-gui.exe --demo --minimized` | 805 KB | 206.5 MB | 196.0 MB | 0.359 s |
-| `deeprust-gui.exe --demo` *（窗口打开）* | 805 KB | 214.2 MB | 202.9 MB | 0.453 s |
-| `deeprust-gui.exe --minimized` *（实时）* | 805 KB | **217.6 MB** | **203.3 MB** | 0.516 s |
-| `deeprust-gui.exe` *（实时，窗口打开）* | 805 KB | **225.0 MB** | **210.2 MB** | 0.625 s |
+| `deeprust-gui.exe --demo --minimized` *（EN）* | 804 KB | **29.2 MB** | **15.7 MB** | 0.047 s |
+| `deeprust-gui.exe --demo` *（EN，监控面板）* | 804 KB | **36.9 MB** | **22.5 MB** | 0.172 s |
+| `deeprust-gui.exe --demo --page settings --lang ru` | 804 KB | **36.4 MB** | **22.3 MB** | 0.094 s |
+| `deeprust-gui.exe --minimized` *（实时，EN）* | 804 KB | **28.7 MB** | **16.0 MB** | 0.047 s |
+| `deeprust-gui.exe --demo --lang zh` *（按需加载 CJK）* | 804 KB | 181.7 MB | 169.6 MB | 0.406 s |
 
-> 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 仅占用 **~9.1 MB private / ~21.5 MB working set**。`deeprust-gui` 相比 `v0.1.1`（~36–41 MB）的内存上升是因为启动时预加载了系统中文字体（`msyh.ttc`）以即时渲染简体中文（后续版本计划改为按需懒加载）—— 但仍比官方套件**轻量 3 倍以上**。
+> 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 占用 **~9.1 MB private / ~21.5 MB working set**，`deeprust-gui` 仅占用 **~16–22.5 MB private / ~29–37 MB working set**（**轻量约 20 倍！**）。系统中文字体（`msyh.ttc`）现已改为按需懒加载，仅在启用简体中文（`ZH`）时载入。
 
 ## 支持设备列表
 

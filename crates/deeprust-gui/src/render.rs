@@ -88,16 +88,36 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// System-font text renderer with ordered fallback chain (Latin -> Cyrillic -> CJK)
-/// and per-`(char, size)` glyph caching.
+/// Returns `true` for CJK ideograph / punctuation / fullwidth code points that
+/// require loading the optional system CJK fallback font (`msyh.ttc`,
+/// `NotoSansCJK`, etc.).
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
+/// System-font text renderer with ordered fallback chain (Latin -> Cyrillic ->
+/// lazily loaded CJK) and per-`(char, size)` glyph caching.
 pub struct TextRenderer {
     fonts: Vec<Font>,
+    cjk_paths: &'static [&'static str],
+    cjk_loaded: bool,
+    settings: FontSettings,
     cache: HashMap<(char, u16), CachedGlyph>,
 }
 
 impl TextRenderer {
     pub fn load_system_font() -> Self {
-        let tiers: &[&[&str]] = if cfg!(target_os = "windows") {
+        let eager_tiers: &[&[&str]] = if cfg!(target_os = "windows") {
             &[
                 // Tier 1: Primary Latin (Barlow per docs/DESIGN.md)
                 &[
@@ -111,13 +131,6 @@ impl TextRenderer {
                     r"C:\Windows\Fonts\arial.ttf",
                     r"C:\Windows\Fonts\calibri.ttf",
                     r"C:\Windows\Fonts\consola.ttf",
-                ],
-                // Tier 3: System CJK (Simplified Chinese)
-                &[
-                    r"C:\Windows\Fonts\msyh.ttc",
-                    r"C:\Windows\Fonts\msyh.ttf",
-                    r"C:\Windows\Fonts\simsun.ttc",
-                    r"C:\Windows\Fonts\simhei.ttf",
                 ],
             ]
         } else {
@@ -138,23 +151,37 @@ impl TextRenderer {
                     "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
                     "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
                 ],
-                // Tier 3: System CJK (Simplified Chinese)
-                &[
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-                    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                ],
             ]
         };
 
+        // Tier 3: System CJK (Simplified Chinese) — loaded lazily on first CJK glyph
+        // because fontdue eagerly parses every glyph outline (~170 MB RAM for msyh.ttc).
+        let cjk_paths: &'static [&'static str] = if cfg!(target_os = "windows") {
+            &[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyh.ttf",
+                r"C:\Windows\Fonts\simsun.ttc",
+                r"C:\Windows\Fonts\simhei.ttf",
+            ]
+        } else {
+            &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ]
+        };
+
+        // Disable unused GSUB substitution loading and tune outline subdivision scale
+        // for our 11-24 px UI typography to reduce heap usage.
         let settings = FontSettings {
             collection_index: 0,
-            ..FontSettings::default()
+            scale: 20.0,
+            load_substitutions: false,
         };
         let mut fonts = Vec::with_capacity(3);
         let mut seen = HashSet::new();
-        for tier in tiers {
+        for tier in eager_tiers {
             for &path in *tier {
                 if seen.contains(path) {
                     continue;
@@ -170,22 +197,48 @@ impl TextRenderer {
         }
         Self {
             fonts,
+            cjk_paths,
+            cjk_loaded: false,
+            settings,
             cache: HashMap::with_capacity(192),
         }
     }
 
-    fn glyph_font(&self, ch: char) -> Option<&Font> {
-        self.fonts
-            .iter()
-            .find(|f| f.lookup_glyph_index(ch) != 0)
-            .or_else(|| self.fonts.first())
+    fn ensure_cjk_loaded(&mut self) {
+        if self.cjk_loaded {
+            return;
+        }
+        self.cjk_loaded = true;
+        for &path in self.cjk_paths {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(f) = Font::from_bytes(bytes, self.settings) {
+                    self.fonts.push(f);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn glyph_font(&mut self, ch: char) -> Option<&Font> {
+        if let Some(idx) = self.fonts.iter().position(|f| f.lookup_glyph_index(ch) != 0) {
+            return self.fonts.get(idx);
+        }
+        if !self.cjk_loaded && is_cjk_char(ch) {
+            self.ensure_cjk_loaded();
+            if let Some(idx) = self.fonts.iter().position(|f| f.lookup_glyph_index(ch) != 0) {
+                return self.fonts.get(idx);
+            }
+        }
+        self.fonts.first()
     }
 
     fn cached_glyph(&mut self, ch: char, key_sz: u16) -> Option<&CachedGlyph> {
         let key = (ch, key_sz);
         if !self.cache.contains_key(&key) {
-            let font = self.glyph_font(ch)?;
-            let (metrics, bitmap) = font.rasterize(ch, key_sz as f32);
+            let (metrics, bitmap) = {
+                let font = self.glyph_font(ch)?;
+                font.rasterize(ch, key_sz as f32)
+            };
             self.cache.insert(
                 key,
                 CachedGlyph {
@@ -1372,7 +1425,15 @@ mod tests {
         let mut tr = TextRenderer::load_system_font();
         assert!(tr.measure("DeepRust", 14.0) > 0.0);
         assert!(tr.measure("Настройки", 14.0) > 0.0);
+        assert!(
+            !tr.cjk_loaded,
+            "CJK fallback font must stay lazily unloaded for Latin/Cyrillic text"
+        );
         assert!(tr.measure("设置", 14.0) > 0.0);
+        assert!(
+            tr.cjk_loaded,
+            "CJK fallback font should load lazily once a CJK glyph is requested"
+        );
 
         #[cfg(target_os = "windows")]
         {

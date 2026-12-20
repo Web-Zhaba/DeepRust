@@ -365,7 +365,7 @@ const EN: Strings = Strings {
     lang_auto: "Auto",
     lang_en: "EN",
     lang_ru: "RU",
-    lang_zh: "中文",
+    lang_zh: "ZH",
 
     row_backend: "Backend",
     row_device: "Device",
@@ -413,7 +413,7 @@ const EN: Strings = Strings {
     hint_tray: "Closing the window hides it to the system tray.",
     hint_priority: "Use Fast only if display stutters under heavy load.",
     hint_theme: "Auto follows OS theme, or force Dark / Light.",
-    hint_language: "Auto follows OS language, or pick EN / RU / 中文.",
+    hint_language: "Auto follows OS language, or pick EN / RU / ZH.",
     hint_demo: "Switch between real hardware (Live) and fake data (Demo).",
     hint_hex: "Inspect raw 64-byte USB HID packet hex and checksum.",
     hint_copy_log: "Copy diagnostic report and log tail to clipboard.",
@@ -514,7 +514,7 @@ const EN: Strings = Strings {
     set_diag_title: "Diagnostics",
     set_lang_name_en: "English",
     set_lang_name_ru: "Русский",
-    set_lang_name_zh: "简体中文",
+    set_lang_name_zh: "Chinese (ZH)",
 };
 
 const RU: Strings = Strings {
@@ -589,7 +589,7 @@ const RU: Strings = Strings {
     lang_auto: "Авто",
     lang_en: "EN",
     lang_ru: "RU",
-    lang_zh: "中文",
+    lang_zh: "ZH",
 
     row_backend: "Бэкенд",
     row_device: "Устройство",
@@ -637,7 +637,7 @@ const RU: Strings = Strings {
     hint_tray: "Сворачивать окно в системный трей при закрытии.",
     hint_priority: "Высок. нужен только при лагах экрана в играх.",
     hint_theme: "Авто следует теме ОС; либо Тёмная / Светлая.",
-    hint_language: "Авто следует языку ОС; либо EN / RU / 中文.",
+    hint_language: "Авто следует языку ОС; либо EN / RU / ZH.",
     hint_demo: "Переключить реальные датчики (Живой) и демо-данные.",
     hint_hex: "Просмотр сырых 64 байт USB HID пакета и контрольной суммы.",
     hint_copy_log: "Скопировать отчёт диагностики и хвост лога в буфер.",
@@ -738,7 +738,7 @@ const RU: Strings = Strings {
     set_diag_title: "Диагностика",
     set_lang_name_en: "English",
     set_lang_name_ru: "Русский",
-    set_lang_name_zh: "简体中文",
+    set_lang_name_zh: "Китайский (ZH)",
 };
 
 const ZH: Strings = Strings {
