@@ -624,11 +624,10 @@ mod linux {
             let label = read_trimmed(&dir.join(format!("temp{idx}_label")))
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if (name_lc.contains("k10temp") || name_lc.contains("zenpower"))
-                && (label.contains("tctl") || label.contains("tdie"))
+            if ((name_lc.contains("k10temp") || name_lc.contains("zenpower"))
+                && (label.contains("tctl") || label.contains("tdie")))
+                || (name_lc.contains("coretemp") && label.contains("package"))
             {
-                return Some(e.path());
-            } else if name_lc.contains("coretemp") && label.contains("package") {
                 return Some(e.path());
             }
             if fallback.is_none() {
