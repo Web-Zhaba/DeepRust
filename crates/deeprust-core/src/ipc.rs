@@ -310,7 +310,7 @@ pub fn send_command(cmd: &str) -> Option<String> {
     use std::time::Duration;
 
     let mut stream = UnixStream::connect(socket_path()).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     stream.write_all(cmd.as_bytes()).ok()?;
     if !cmd.ends_with('\n') {

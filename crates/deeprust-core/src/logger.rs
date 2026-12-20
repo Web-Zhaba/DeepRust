@@ -32,7 +32,6 @@ pub fn log_path() -> PathBuf {
     log_path_from_env(
         std::env::var_os("APPDATA"),
         std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("XDG_STATE_HOME"),
         std::env::var_os("HOME"),
     )
 }
@@ -40,12 +39,11 @@ pub fn log_path() -> PathBuf {
 fn log_path_from_env(
     appdata: Option<std::ffi::OsString>,
     xdg_config_home: Option<std::ffi::OsString>,
-    xdg_state_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
 ) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        let _ = (xdg_config_home, xdg_state_home, home);
+        let _ = (xdg_config_home, home);
         if let Some(appdata) = appdata.filter(|v| !v.is_empty()) {
             return PathBuf::from(appdata).join("DeepRust").join("deeprust.log");
         }
@@ -59,12 +57,6 @@ fn log_path_from_env(
             .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
         {
             return xdg.join("deeprust").join("deeprust.log");
-        }
-        if let Some(state) = xdg_state_home
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-        {
-            return state.join("deeprust").join("deeprust.log");
         }
         if let Some(home) = home.filter(|v| !v.is_empty()) {
             return PathBuf::from(home)
@@ -624,11 +616,11 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             assert_eq!(
-                log_path_from_env(empty, None, None, None),
+                log_path_from_env(empty, None, None),
                 PathBuf::from("deeprust.log")
             );
             assert_eq!(
-                log_path_from_env(Some(std::ffi::OsString::from(r"C:\App")), None, None, None),
+                log_path_from_env(Some(std::ffi::OsString::from(r"C:\App")), None, None),
                 PathBuf::from(r"C:\App")
                     .join("DeepRust")
                     .join("deeprust.log")
@@ -640,7 +632,6 @@ mod tests {
                 log_path_from_env(
                     None,
                     Some(std::ffi::OsString::from("rel/cfg")),
-                    Some(std::ffi::OsString::from("rel/state")),
                     Some(std::ffi::OsString::from("/home/alice")),
                 ),
                 PathBuf::from("/home/alice/.config/deeprust/deeprust.log")
@@ -648,14 +639,13 @@ mod tests {
             assert_eq!(
                 log_path_from_env(
                     None,
-                    empty.clone(),
-                    Some(std::ffi::OsString::from("/xdg/state")),
+                    Some(std::ffi::OsString::from("/xdg/cfg")),
                     Some(std::ffi::OsString::from("/home/alice")),
                 ),
-                PathBuf::from("/xdg/state/deeprust/deeprust.log")
+                PathBuf::from("/xdg/cfg/deeprust/deeprust.log")
             );
             assert_eq!(
-                log_path_from_env(None, empty.clone(), empty.clone(), empty),
+                log_path_from_env(None, empty.clone(), empty),
                 PathBuf::from("deeprust.log")
             );
         }
