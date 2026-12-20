@@ -22,7 +22,7 @@
 //!   temp/power, GPU metrics, motherboard/case fan RPMs, and digital PSU readings when
 //!   HWiNFO is running with Shared Memory enabled.
 
-use super::{FanReading, TelemetrySnapshot};
+use super::{DiskReading, FanReading, GpuReading, TelemetrySnapshot};
 use std::ffi::{c_char, c_void};
 use std::fs;
 use std::mem::{self, MaybeUninit};
@@ -119,6 +119,60 @@ extern "system" {
     fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
     fn ReleaseMutex(handle: *mut c_void) -> i32;
     fn CloseHandle(handle: isize) -> i32;
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root_path: *const u16) -> u32;
+    fn GetDiskFreeSpaceExW(
+        dir_name: *const u16,
+        free_bytes_available: *mut u64,
+        total_number_of_bytes: *mut u64,
+        total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+    fn GetSystemFirmwareTable(
+        provider: u32,
+        id: u32,
+        buf: *mut c_void,
+        buf_size: u32,
+    ) -> u32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        hkey: isize,
+        sub_key: *const u16,
+        options: u32,
+        sam_desired: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: *mut u32,
+        val_type: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+}
+
+#[repr(C)]
+struct DisplayDeviceW {
+    cb: u32,
+    device_name: [u16; 32],
+    device_string: [u16; 128],
+    state_flags: u32,
+    device_id: [u16; 128],
+    device_key: [u16; 128],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumDisplayDevicesW(
+        device: *const u16,
+        dev_num: u32,
+        display_device: *mut DisplayDeviceW,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "powrprof")]
@@ -209,11 +263,20 @@ struct PdhReader {
     perf_counter: *mut c_void,
     freq_counter: *mut c_void,
     gpu_counter: *mut c_void,
+    disk_read_counter: *mut c_void,
+    disk_write_counter: *mut c_void,
     collect: PdhCollectQueryDataFn,
     get_val: PdhGetFormattedCounterValueFn,
     get_arr: Option<PdhGetFormattedCounterArrayWFn>,
     close: PdhCloseQueryFn,
     arr_buf: Vec<u8>,
+}
+
+struct PdhSample {
+    cpu_mhz: Option<f32>,
+    gpu_usage: Option<f32>,
+    disk_read_mb_s: f32,
+    disk_write_mb_s: f32,
 }
 
 impl PdhReader {
@@ -262,7 +325,24 @@ impl PdhReader {
                 }
             }
 
-            if perf_counter.is_null() && freq_counter.is_null() && gpu_counter.is_null() {
+            let mut disk_read_counter: *mut c_void = ptr::null_mut();
+            let dr_path = wide_z(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
+            if add(query, dr_path.as_ptr(), 0, &mut disk_read_counter) != 0 {
+                disk_read_counter = ptr::null_mut();
+            }
+
+            let mut disk_write_counter: *mut c_void = ptr::null_mut();
+            let dw_path = wide_z(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec");
+            if add(query, dw_path.as_ptr(), 0, &mut disk_write_counter) != 0 {
+                disk_write_counter = ptr::null_mut();
+            }
+
+            if perf_counter.is_null()
+                && freq_counter.is_null()
+                && gpu_counter.is_null()
+                && disk_read_counter.is_null()
+                && disk_write_counter.is_null()
+            {
                 close(query);
                 FreeLibrary(lib);
                 return None;
@@ -277,6 +357,8 @@ impl PdhReader {
                 perf_counter,
                 freq_counter,
                 gpu_counter,
+                disk_read_counter,
+                disk_write_counter,
                 collect,
                 get_val,
                 get_arr,
@@ -286,13 +368,20 @@ impl PdhReader {
         }
     }
 
-    fn sample(&mut self, fallback_base_mhz: f32) -> (Option<f32>, Option<f32>) {
+    fn sample(&mut self, fallback_base_mhz: f32) -> PdhSample {
         unsafe {
             if (self.collect)(self.query) != 0 {
-                return (None, None);
+                return PdhSample {
+                    cpu_mhz: None,
+                    gpu_usage: None,
+                    disk_read_mb_s: 0.0,
+                    disk_write_mb_s: 0.0,
+                };
             }
 
-            let freq = self.read_scalar(self.freq_counter).unwrap_or(fallback_base_mhz as f64);
+            let freq = self
+                .read_scalar(self.freq_counter)
+                .unwrap_or(fallback_base_mhz as f64);
             let perf = self.read_scalar(self.perf_counter);
             let cpu_mhz = match perf {
                 Some(p) if p > 0.0 && freq > 0.0 => {
@@ -302,7 +391,20 @@ impl PdhReader {
             };
 
             let gpu_usage = self.read_gpu_3d_usage();
-            (cpu_mhz, gpu_usage)
+            let disk_read_mb_s = self
+                .read_scalar(self.disk_read_counter)
+                .map(|b| (b.max(0.0) / (1024.0 * 1024.0)) as f32)
+                .unwrap_or(0.0);
+            let disk_write_mb_s = self
+                .read_scalar(self.disk_write_counter)
+                .map(|b| (b.max(0.0) / (1024.0 * 1024.0)) as f32)
+                .unwrap_or(0.0);
+            PdhSample {
+                cpu_mhz,
+                gpu_usage,
+                disk_read_mb_s,
+                disk_write_mb_s,
+            }
         }
     }
 
@@ -437,6 +539,8 @@ type AdlxGetPtrFn = unsafe extern "system" fn(*mut IAdlxBase, *mut *mut IAdlxBas
 type AdlxListSizeFn = unsafe extern "system" fn(*mut IAdlxBase) -> u32;
 type AdlxListAtGpuFn = unsafe extern "system" fn(*mut IAdlxBase, u32, *mut *mut IAdlxBase) -> i32;
 type AdlxGpuTypeFn = unsafe extern "system" fn(*mut IAdlxBase, *mut i32) -> i32;
+type AdlxGpuNameFn = unsafe extern "system" fn(*mut IAdlxBase, *mut *const c_char) -> i32;
+type AdlxGpuTotalVramFn = unsafe extern "system" fn(*mut IAdlxBase, *mut u32) -> i32;
 type AdlxGetCurGpuMetricsFn =
     unsafe extern "system" fn(*mut IAdlxBase, *mut IAdlxBase, *mut *mut IAdlxBase) -> i32;
 type AdlxMetricF64Fn = unsafe extern "system" fn(*mut IAdlxBase, *mut f64) -> i32;
@@ -447,6 +551,29 @@ unsafe fn adlx_slot<T: Copy>(obj: *mut IAdlxBase, idx: usize) -> T {
     mem::transmute_copy::<*const c_void, T>(&fptr)
 }
 
+unsafe fn adlx_slot_checked<T: Copy>(obj: *mut IAdlxBase, idx: usize) -> Option<T> {
+    if obj.is_null() || (*obj).vtbl.is_null() {
+        return None;
+    }
+    let fptr = *(*obj).vtbl.add(idx);
+    if fptr.is_null() {
+        return None;
+    }
+    Some(mem::transmute_copy::<*const c_void, T>(&fptr))
+}
+
+unsafe fn adlx_cstr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 256 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
 unsafe fn adlx_release(obj: *mut IAdlxBase) {
     if !obj.is_null() {
         let f: AdlxReleaseFn = adlx_slot(obj, 1);
@@ -454,19 +581,19 @@ unsafe fn adlx_release(obj: *mut IAdlxBase) {
     }
 }
 
-struct AdlxGpuSample {
-    temp_c: f32,
-    usage_pct: f32,
-    power_w: f32,
-    clock_mhz: f32,
-    fan_rpm: Option<u32>,
+struct AdlxGpuEntry {
+    gpu: *mut IAdlxBase,
+    name: String,
+    vram_total_mb: u64,
+    discrete: bool,
 }
 
 struct AdlxReader {
     lib: *mut c_void,
     terminate: AdlxTerminateFn,
     perf: *mut IAdlxBase,
-    gpu: *mut IAdlxBase,
+    gpus: Vec<AdlxGpuEntry>,
+    primary_idx: usize,
     is_discrete: bool,
 }
 
@@ -487,8 +614,9 @@ impl AdlxReader {
             // Prefer ADLXInitializeWithIncompatibleDriver directly: AMD's amdadlx64.dll
             // can return 0 GPUs on newer Adrenalin builds under strict ADLXInitialize and
             // crashes on re-init after ADLXTerminate in the same process.
-            let init_fn = load_sym::<AdlxInitializeFn>(lib, b"ADLXInitializeWithIncompatibleDriver\0")
-                .or_else(|| load_sym::<AdlxInitializeFn>(lib, b"ADLXInitialize\0"));
+            let init_fn =
+                load_sym::<AdlxInitializeFn>(lib, b"ADLXInitializeWithIncompatibleDriver\0")
+                    .or_else(|| load_sym::<AdlxInitializeFn>(lib, b"ADLXInitialize\0"));
             let Some(init_fn) = init_fn else {
                 FreeLibrary(lib);
                 return None;
@@ -530,43 +658,79 @@ impl AdlxReader {
         }
         let size_fn: AdlxListSizeFn = adlx_slot(gpu_list, 3);
         let at_fn: AdlxListAtGpuFn = adlx_slot(gpu_list, 11);
-        let count = size_fn(gpu_list);
+        let count = size_fn(gpu_list).min(16);
         if count == 0 {
             adlx_release(gpu_list);
             let _ = terminate();
             return None;
         }
 
-        let mut chosen: *mut IAdlxBase = ptr::null_mut();
-        let mut chosen_discrete = false;
+        let mut gpus: Vec<AdlxGpuEntry> = Vec::with_capacity(count as usize);
+        let mut primary_idx = 0usize;
+        let mut primary_discrete = false;
+
         for i in 0..count {
             let mut g: *mut IAdlxBase = ptr::null_mut();
             if at_fn(gpu_list, i, &mut g) != 0 || g.is_null() {
                 continue;
             }
-            // IADLXGPUVtbl: slot 5 = Type (1=Integrated, 2=Discrete)
-            let type_fn: AdlxGpuTypeFn = adlx_slot(g, 5);
+            // IADLXGPUVtbl:
+            //   slot 5  = Type (1=Integrated, 2=Discrete)
+            //   slot 7  = Name (const char**)
+            //   slot 11 = TotalVRAM (adlx_uint* MB)
             let mut gtype = 0i32;
-            let _ = type_fn(g, &mut gtype);
-            let discrete = gtype == 2;
-            if chosen.is_null() || (discrete && !chosen_discrete) {
-                adlx_release(chosen);
-                chosen = g;
-                chosen_discrete = discrete;
-            } else {
-                adlx_release(g);
+            if let Some(type_fn) = adlx_slot_checked::<AdlxGpuTypeFn>(g, 5) {
+                let _ = type_fn(g, &mut gtype);
             }
+            let discrete = gtype == 2;
+
+            let mut name = String::new();
+            if let Some(name_fn) = adlx_slot_checked::<AdlxGpuNameFn>(g, 7) {
+                let mut nptr: *const c_char = ptr::null();
+                if name_fn(g, &mut nptr) == 0 && !nptr.is_null() {
+                    name = adlx_cstr_to_string(nptr);
+                }
+            }
+            if name.is_empty() {
+                name = if discrete {
+                    "AMD Radeon GPU".to_string()
+                } else {
+                    "AMD Radeon Graphics".to_string()
+                };
+            }
+
+            let mut vram_total_mb = 0u64;
+            if let Some(vram_fn) = adlx_slot_checked::<AdlxGpuTotalVramFn>(g, 11) {
+                let mut mb = 0u32;
+                if vram_fn(g, &mut mb) == 0 && mb > 0 && mb < 1_000_000 {
+                    vram_total_mb = u64::from(mb);
+                }
+            }
+
+            let idx = gpus.len();
+            if idx == 0 || (discrete && !primary_discrete) {
+                primary_idx = idx;
+                primary_discrete = discrete;
+            }
+            gpus.push(AdlxGpuEntry {
+                gpu: g,
+                name,
+                vram_total_mb,
+                discrete,
+            });
         }
         adlx_release(gpu_list);
 
-        if chosen.is_null() {
+        if gpus.is_empty() {
             let _ = terminate();
             return None;
         }
 
         let mut perf: *mut IAdlxBase = ptr::null_mut();
         if get_perf(sys, &mut perf) != 0 || perf.is_null() {
-            adlx_release(chosen);
+            for entry in gpus {
+                adlx_release(entry.gpu);
+            }
             let _ = terminate();
             return None;
         }
@@ -575,70 +739,102 @@ impl AdlxReader {
             lib,
             terminate,
             perf,
-            gpu: chosen,
-            is_discrete: chosen_discrete,
+            gpus,
+            primary_idx,
+            is_discrete: primary_discrete,
         })
     }
 
-    fn sample(&self) -> Option<AdlxGpuSample> {
+    fn sample_all(&self) -> (Vec<GpuReading>, usize) {
+        let mut out = Vec::with_capacity(self.gpus.len());
         unsafe {
             // IADLXPerformanceMonitoringServicesVtbl: slot 18 = GetCurrentGPUMetrics
-            let get_metrics: AdlxGetCurGpuMetricsFn = adlx_slot(self.perf, 18);
-            let mut met: *mut IAdlxBase = ptr::null_mut();
-            if get_metrics(self.perf, self.gpu, &mut met) != 0 || met.is_null() {
-                return None;
+            let Some(get_metrics) =
+                adlx_slot_checked::<AdlxGetCurGpuMetricsFn>(self.perf, 18)
+            else {
+                return (out, 0);
+            };
+            for entry in &self.gpus {
+                let mut met: *mut IAdlxBase = ptr::null_mut();
+                if get_metrics(self.perf, entry.gpu, &mut met) != 0 || met.is_null() {
+                    out.push(GpuReading {
+                        name: entry.name.clone(),
+                        vram_total_mb: entry.vram_total_mb,
+                        discrete: entry.discrete,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+
+                // IADLXGPUMetricsVtbl:
+                // 4=GPUUsage(d), 5=GPUClockSpeed(i), 7=GPUTemperature(d), 8=GPUHotspotTemperature(d),
+                // 9=GPUPower(d), 10=GPUTotalBoardPower(d), 11=GPUFanSpeed(i), 12=GPUVRAM(i, MB)
+                let read_d = |slot: usize| -> Option<f64> {
+                    let f = adlx_slot_checked::<AdlxMetricF64Fn>(met, slot)?;
+                    let mut v = 0.0f64;
+                    if f(met, &mut v) == 0 && v.is_finite() {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                };
+                let read_i = |slot: usize| -> Option<i32> {
+                    let f = adlx_slot_checked::<AdlxMetricI32Fn>(met, slot)?;
+                    let mut v = 0i32;
+                    if f(met, &mut v) == 0 {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                };
+
+                let usage_pct = read_d(4).unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+                let clock_mhz = read_i(5).unwrap_or(0).max(0) as f32;
+                let temp_c = read_d(7)
+                    .filter(|&v| v > 0.0 && v < 150.0)
+                    .or_else(|| read_d(8).filter(|&v| v > 0.0 && v < 150.0))
+                    .unwrap_or(0.0) as f32;
+                let power_w = read_d(10)
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| read_d(9).filter(|&v| v > 0.0))
+                    .unwrap_or(0.0) as f32;
+                let fan_rpm = read_i(11).filter(|&v| v >= 0).unwrap_or(0) as u32;
+                let vram_used_mb = read_i(12)
+                    .filter(|&v| v >= 0 && (v as u64) < 1_000_000)
+                    .map(|v| {
+                        let mb = v as u64;
+                        if entry.vram_total_mb > 0 {
+                            mb.min(entry.vram_total_mb)
+                        } else {
+                            mb
+                        }
+                    })
+                    .unwrap_or(0);
+
+                adlx_release(met);
+                out.push(GpuReading {
+                    name: entry.name.clone(),
+                    temp_c,
+                    usage_pct,
+                    power_w,
+                    clock_mhz,
+                    vram_used_mb,
+                    vram_total_mb: entry.vram_total_mb,
+                    fan_rpm,
+                    discrete: entry.discrete,
+                });
             }
-
-            // IADLXGPUMetricsVtbl:
-            // 4=GPUUsage(d), 5=GPUClockSpeed(i), 7=GPUTemperature(d), 8=GPUHotspotTemperature(d),
-            // 9=GPUPower(d), 10=GPUTotalBoardPower(d), 11=GPUFanSpeed(i)
-            let read_d = |slot: usize| -> Option<f64> {
-                let f: AdlxMetricF64Fn = adlx_slot(met, slot);
-                let mut v = 0.0f64;
-                if f(met, &mut v) == 0 && v.is_finite() {
-                    Some(v)
-                } else {
-                    None
-                }
-            };
-            let read_i = |slot: usize| -> Option<i32> {
-                let f: AdlxMetricI32Fn = adlx_slot(met, slot);
-                let mut v = 0i32;
-                if f(met, &mut v) == 0 {
-                    Some(v)
-                } else {
-                    None
-                }
-            };
-
-            let usage_pct = read_d(4).unwrap_or(0.0).clamp(0.0, 100.0) as f32;
-            let clock_mhz = read_i(5).unwrap_or(0).max(0) as f32;
-            let temp_c = read_d(7)
-                .filter(|&v| v > 0.0 && v < 150.0)
-                .or_else(|| read_d(8).filter(|&v| v > 0.0 && v < 150.0))
-                .unwrap_or(0.0) as f32;
-            let power_w = read_d(10)
-                .filter(|&v| v > 0.0)
-                .or_else(|| read_d(9).filter(|&v| v > 0.0))
-                .unwrap_or(0.0) as f32;
-            let fan_rpm = read_i(11).filter(|&v| v >= 0).map(|v| v as u32);
-
-            adlx_release(met);
-            Some(AdlxGpuSample {
-                temp_c,
-                usage_pct,
-                power_w,
-                clock_mhz,
-                fan_rpm,
-            })
         }
+        (out, self.primary_idx)
     }
 }
 
 impl Drop for AdlxReader {
     fn drop(&mut self) {
         unsafe {
-            adlx_release(self.gpu);
+            for entry in &self.gpus {
+                adlx_release(entry.gpu);
+            }
             adlx_release(self.perf);
             let _ = (self.terminate)();
             if !self.lib.is_null() {
@@ -658,22 +854,38 @@ struct NvmlUtilization {
     memory: u32,
 }
 
+#[repr(C)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
 type NvmlInitFn = unsafe extern "C" fn() -> i32;
 type NvmlShutdownFn = unsafe extern "C" fn() -> i32;
+type NvmlGetCountFn = unsafe extern "C" fn(*mut u32) -> i32;
 type NvmlGetHandleFn = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+type NvmlGetNameFn = unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32;
+type NvmlGetMemInfoFn = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
 type NvmlGetTempFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type NvmlGetUtilFn = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
 type NvmlGetPowerFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type NvmlGetClockFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 
+struct NvmlDevice {
+    handle: *mut c_void,
+    name: String,
+}
+
 struct NvmlReader {
     lib: *mut c_void,
-    dev: *mut c_void,
+    devices: Vec<NvmlDevice>,
     shutdown: NvmlShutdownFn,
     get_temp: Option<NvmlGetTempFn>,
     get_util: Option<NvmlGetUtilFn>,
     get_power: Option<NvmlGetPowerFn>,
     get_clock: Option<NvmlGetClockFn>,
+    get_mem: Option<NvmlGetMemInfoFn>,
 }
 
 impl NvmlReader {
@@ -697,48 +909,109 @@ impl NvmlReader {
                 FreeLibrary(lib);
                 return None;
             }
-            let mut dev: *mut c_void = ptr::null_mut();
-            if get_handle(0, &mut dev) != 0 || dev.is_null() {
+            let get_count = load_sym::<NvmlGetCountFn>(lib, b"nvmlDeviceGetCount_v2\0")
+                .or_else(|| load_sym::<NvmlGetCountFn>(lib, b"nvmlDeviceGetCount\0"));
+            let get_name = load_sym::<NvmlGetNameFn>(lib, b"nvmlDeviceGetName\0");
+
+            let count = match get_count {
+                Some(f) => {
+                    let mut n = 0u32;
+                    if f(&mut n) == 0 { n.min(16) } else { 1 }
+                }
+                None => 1,
+            };
+
+            let mut devices = Vec::new();
+            for idx in 0..count {
+                let mut dev: *mut c_void = ptr::null_mut();
+                if get_handle(idx, &mut dev) != 0 || dev.is_null() {
+                    continue;
+                }
+                let mut name = String::new();
+                if let Some(f) = get_name {
+                    let mut buf = [0u8; 96];
+                    if f(dev, buf.as_mut_ptr().cast::<c_char>(), buf.len() as u32) == 0 {
+                        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                        name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+                    }
+                }
+                if name.is_empty() {
+                    name = format!("NVIDIA GPU #{idx}");
+                }
+                devices.push(NvmlDevice { handle: dev, name });
+            }
+
+            if devices.is_empty() {
                 let _ = shutdown();
                 FreeLibrary(lib);
                 return None;
             }
+
             Some(Self {
                 lib,
-                dev,
+                devices,
                 shutdown,
                 get_temp: load_sym(lib, b"nvmlDeviceGetTemperature\0"),
                 get_util: load_sym(lib, b"nvmlDeviceGetUtilizationRates\0"),
                 get_power: load_sym(lib, b"nvmlDeviceGetPowerUsage\0"),
                 get_clock: load_sym(lib, b"nvmlDeviceGetClockInfo\0"),
+                get_mem: load_sym(lib, b"nvmlDeviceGetMemoryInfo\0"),
             })
         }
     }
 
-    fn sample(&self) -> (f32, f32, f32, f32) {
+    fn sample_all(&self) -> Vec<GpuReading> {
+        let mut out = Vec::with_capacity(self.devices.len());
         unsafe {
-            let mut temp = 0u32;
-            let temp_c = match self.get_temp {
-                Some(f) if f(self.dev, 0, &mut temp) == 0 => temp as f32,
-                _ => 0.0,
-            };
-            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-            let usage_pct = match self.get_util {
-                Some(f) if f(self.dev, &mut util) == 0 => (util.gpu as f32).clamp(0.0, 100.0),
-                _ => 0.0,
-            };
-            let mut mw = 0u32;
-            let power_w = match self.get_power {
-                Some(f) if f(self.dev, &mut mw) == 0 => (mw as f32) / 1000.0,
-                _ => 0.0,
-            };
-            let mut mhz = 0u32;
-            let clock_mhz = match self.get_clock {
-                Some(f) if f(self.dev, 0, &mut mhz) == 0 => mhz as f32,
-                _ => 0.0,
-            };
-            (temp_c, usage_pct, power_w, clock_mhz)
+            for dev in &self.devices {
+                let mut temp = 0u32;
+                let temp_c = match self.get_temp {
+                    Some(f) if f(dev.handle, 0, &mut temp) == 0 => temp as f32,
+                    _ => 0.0,
+                };
+                let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+                let usage_pct = match self.get_util {
+                    Some(f) if f(dev.handle, &mut util) == 0 => {
+                        (util.gpu as f32).clamp(0.0, 100.0)
+                    }
+                    _ => 0.0,
+                };
+                let mut mw = 0u32;
+                let power_w = match self.get_power {
+                    Some(f) if f(dev.handle, &mut mw) == 0 => (mw as f32) / 1000.0,
+                    _ => 0.0,
+                };
+                let mut mhz = 0u32;
+                let clock_mhz = match self.get_clock {
+                    Some(f) if f(dev.handle, 0, &mut mhz) == 0 => mhz as f32,
+                    _ => 0.0,
+                };
+                let mut mem_info = NvmlMemory {
+                    total: 0,
+                    free: 0,
+                    used: 0,
+                };
+                let (vram_used_mb, vram_total_mb) = match self.get_mem {
+                    Some(f) if f(dev.handle, &mut mem_info) == 0 => (
+                        mem_info.used / (1024 * 1024),
+                        mem_info.total / (1024 * 1024),
+                    ),
+                    _ => (0, 0),
+                };
+                out.push(GpuReading {
+                    name: dev.name.clone(),
+                    temp_c,
+                    usage_pct,
+                    power_w,
+                    clock_mhz,
+                    vram_used_mb,
+                    vram_total_mb,
+                    fan_rpm: 0,
+                    discrete: true,
+                });
+            }
         }
+        out
     }
 }
 
@@ -1564,6 +1837,150 @@ unsafe fn parse_hwinfo_view(base: *const u8, region_len: usize) -> Option<HwInfo
 }
 
 // ---------------------------------------------------------------------------
+// Network I/O via dynamically loaded `iphlpapi.dll` `GetIfTable`
+// ---------------------------------------------------------------------------
+
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_OPER_STATUS_CONNECTED: u32 = 4;
+const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MibIfRow {
+    wsz_name: [u16; 256],
+    dw_index: u32,
+    dw_type: u32,
+    dw_mtu: u32,
+    dw_speed: u32,
+    dw_phys_addr_len: u32,
+    b_phys_addr: [u8; 8],
+    dw_admin_status: u32,
+    dw_oper_status: u32,
+    dw_last_change: u32,
+    dw_in_octets: u32,
+    dw_in_ucast_pkts: u32,
+    dw_in_nucast_pkts: u32,
+    dw_in_discards: u32,
+    dw_in_errors: u32,
+    dw_in_unknown_protos: u32,
+    dw_out_octets: u32,
+    dw_out_ucast_pkts: u32,
+    dw_out_nucast_pkts: u32,
+    dw_out_discards: u32,
+    dw_out_errors: u32,
+    dw_out_qlen: u32,
+    dw_descr_len: u32,
+    b_descr: [u8; 256],
+}
+
+type GetIfTableFn = unsafe extern "system" fn(*mut c_void, *mut u32, i32) -> u32;
+
+struct NetIoReader {
+    lib: *mut c_void,
+    get_if_table: GetIfTableFn,
+    buf: Vec<u8>,
+    prev_ifaces: Vec<(u32, u32, u32)>,
+    prev_time: Option<Instant>,
+}
+
+impl NetIoReader {
+    fn new() -> Option<Self> {
+        unsafe {
+            let lib = load_lib("iphlpapi.dll");
+            if lib.is_null() {
+                return None;
+            }
+            let Some(get_if_table) = load_sym::<GetIfTableFn>(lib, b"GetIfTable\0") else {
+                FreeLibrary(lib);
+                return None;
+            };
+            let mut reader = Self {
+                lib,
+                get_if_table,
+                buf: vec![0u8; 4096],
+                prev_ifaces: Vec::new(),
+                prev_time: None,
+            };
+            // Prime baseline so first displayed sample has realistic deltas.
+            let _ = reader.sample();
+            Some(reader)
+        }
+    }
+
+    fn sample(&mut self) -> (f32, f32) {
+        let mut size = self.buf.len() as u32;
+        let rc = unsafe { (self.get_if_table)(self.buf.as_mut_ptr().cast(), &mut size, 0) };
+        let rc = if rc == ERROR_INSUFFICIENT_BUFFER && size > 4 && size <= 16 * 1024 * 1024 {
+            self.buf.resize(size as usize, 0);
+            unsafe { (self.get_if_table)(self.buf.as_mut_ptr().cast(), &mut size, 0) }
+        } else {
+            rc
+        };
+        if rc != 0 || self.buf.len() < 4 {
+            return (0.0, 0.0);
+        }
+        let count = u32::from_ne_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let row_size = mem::size_of::<MibIfRow>();
+        if count > 4096 || 4usize.saturating_add(count.saturating_mul(row_size)) > self.buf.len() {
+            return (0.0, 0.0);
+        }
+
+        let mut cur_ifaces = Vec::with_capacity(count);
+        let mut rx_delta = 0u64;
+        let mut tx_delta = 0u64;
+
+        for i in 0..count {
+            let row = unsafe {
+                ptr::read_unaligned(self.buf.as_ptr().add(4 + i * row_size).cast::<MibIfRow>())
+            };
+            if row.dw_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            if row.dw_oper_status != IF_OPER_STATUS_OPERATIONAL
+                && row.dw_oper_status != IF_OPER_STATUS_CONNECTED
+            {
+                continue;
+            }
+            if let Some(&(_, prev_in, prev_out)) =
+                self.prev_ifaces.iter().find(|(idx, _, _)| *idx == row.dw_index)
+            {
+                rx_delta = rx_delta.saturating_add(u64::from(row.dw_in_octets.wrapping_sub(prev_in)));
+                tx_delta = tx_delta.saturating_add(u64::from(row.dw_out_octets.wrapping_sub(prev_out)));
+            }
+            cur_ifaces.push((row.dw_index, row.dw_in_octets, row.dw_out_octets));
+        }
+
+        let now = Instant::now();
+        let rates = if let Some(prev_t) = self.prev_time {
+            let dt = now.duration_since(prev_t).as_secs_f32();
+            if dt > 0.05 {
+                let up_kb_s = (tx_delta as f32) / 1024.0 / dt;
+                let down_kb_s = (rx_delta as f32) / 1024.0 / dt;
+                (up_kb_s, down_kb_s)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        self.prev_ifaces = cur_ifaces;
+        self.prev_time = Some(now);
+        rates
+    }
+}
+
+impl Drop for NetIoReader {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.lib.is_null() {
+                FreeLibrary(self.lib);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unified WindowsCollector
 // ---------------------------------------------------------------------------
 
@@ -1571,12 +1988,18 @@ pub struct WindowsCollector {
     prev_idle: u64,
     prev_total: u64,
     ppi_buf: Vec<ProcessorPowerInformation>,
+    cpu_name: String,
+    ram_speed_mhz: u32,
+    fallback_gpu_names: Vec<String>,
     adlx: Option<AdlxReader>,
     nvml: Option<NvmlReader>,
     pawnio: Option<PawnIoReader>,
     lpcio: Option<LpcIoReader>,
     pawnio_needs_admin: bool,
     pdh: Option<PdhReader>,
+    net_io: Option<NetIoReader>,
+    cached_disks: Vec<DiskReading>,
+    last_disk_refresh: Option<Instant>,
     last_hwinfo_probe: Option<Instant>,
     cached_fans: Vec<(String, String)>,
 }
@@ -1586,6 +2009,9 @@ impl WindowsCollector {
         let ncpu = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
+        let cpu_name = read_cpu_name();
+        let ram_speed_mhz = read_ram_speed_mhz();
+        let fallback_gpu_names = enum_fallback_gpu_names();
         let adlx = AdlxReader::new();
         let has_discrete_amd = adlx.as_ref().is_some_and(|a| a.is_discrete);
         let nvml = if has_discrete_amd {
@@ -1595,6 +2021,7 @@ impl WindowsCollector {
         };
         let want_pdh_gpu = adlx.is_none() && nvml.is_none();
         let pdh = PdhReader::new(want_pdh_gpu);
+        let net_io = NetIoReader::new();
         let (pawnio, pawnio_needs_admin) = PawnIoReader::new();
         let lpcio = if pawnio_needs_admin {
             None
@@ -1606,12 +2033,18 @@ impl WindowsCollector {
             prev_idle: 0,
             prev_total: 0,
             ppi_buf: vec![ProcessorPowerInformation::default(); ncpu],
+            cpu_name,
+            ram_speed_mhz,
+            fallback_gpu_names,
             adlx,
             nvml,
             pawnio,
             lpcio,
             pawnio_needs_admin,
             pdh,
+            net_io,
+            cached_disks: Vec::new(),
+            last_disk_refresh: None,
             last_hwinfo_probe: None,
             cached_fans: Vec::new(),
         };
@@ -1628,12 +2061,32 @@ impl WindowsCollector {
         let (ram_usage_pct, ram_used_mb, ram_total_mb) = read_memory();
         let base_mhz = self.read_cpu_base_mhz();
 
-        let (pdh_cpu_mhz, pdh_gpu_usage) = self
+        let pdh_sample = self
             .pdh
             .as_mut()
             .map(|p| p.sample(base_mhz))
-            .unwrap_or((None, None));
-        let cpu_clock_mhz = pdh_cpu_mhz.unwrap_or(base_mhz);
+            .unwrap_or(PdhSample {
+                cpu_mhz: None,
+                gpu_usage: None,
+                disk_read_mb_s: 0.0,
+                disk_write_mb_s: 0.0,
+            });
+        let cpu_clock_mhz = pdh_sample.cpu_mhz.unwrap_or(base_mhz);
+        let disk_read_mb_s = pdh_sample.disk_read_mb_s;
+        let disk_write_mb_s = pdh_sample.disk_write_mb_s;
+
+        if self
+            .last_disk_refresh
+            .is_none_or(|t| t.elapsed().as_secs() >= 5)
+        {
+            self.cached_disks = read_logical_disks();
+            self.last_disk_refresh = Some(Instant::now());
+        }
+        let (net_up_kb_s, net_down_kb_s) = self
+            .net_io
+            .as_mut()
+            .map(NetIoReader::sample)
+            .unwrap_or((0.0, 0.0));
 
         let (mut cpu_temp_c, mut cpu_power_w) = self
             .pawnio
@@ -1642,9 +2095,12 @@ impl WindowsCollector {
             .unwrap_or((0.0, 0.0));
 
         let mut gpu_temp_c = 0.0f32;
-        let mut gpu_usage_pct = pdh_gpu_usage.unwrap_or(0.0);
+        let mut gpu_usage_pct = pdh_sample.gpu_usage.unwrap_or(0.0);
         let mut gpu_power_w = 0.0f32;
         let mut gpu_clock_mhz = 0.0f32;
+        let mut gpu_vram_used_mb = 0u64;
+        let mut gpu_vram_total_mb = 0u64;
+        let mut gpus: Vec<GpuReading> = Vec::new();
         let mut fans = self
             .lpcio
             .as_mut()
@@ -1652,25 +2108,47 @@ impl WindowsCollector {
             .unwrap_or_default();
 
         if let Some(ref adlx) = self.adlx {
-            if let Some(g) = adlx.sample() {
-                gpu_temp_c = g.temp_c;
-                gpu_usage_pct = g.usage_pct;
-                gpu_power_w = g.power_w;
-                gpu_clock_mhz = g.clock_mhz;
-                if let Some(rpm) = g.fan_rpm {
-                    fans.push(FanReading {
-                        id: "adlx/gpu_fan".to_string(),
-                        label: "GPU Fan".to_string(),
-                        rpm,
-                    });
+            let (adlx_gpus, primary_idx) = adlx.sample_all();
+            if !adlx_gpus.is_empty() {
+                if let Some(primary) = adlx_gpus.get(primary_idx).or_else(|| adlx_gpus.first()) {
+                    gpu_temp_c = primary.temp_c;
+                    gpu_usage_pct = primary.usage_pct;
+                    gpu_power_w = primary.power_w;
+                    gpu_clock_mhz = primary.clock_mhz;
+                    gpu_vram_used_mb = primary.vram_used_mb;
+                    gpu_vram_total_mb = primary.vram_total_mb;
+                    if primary.fan_rpm > 0 {
+                        fans.push(FanReading {
+                            id: "adlx/gpu_fan".to_string(),
+                            label: "GPU Fan".to_string(),
+                            rpm: primary.fan_rpm,
+                        });
+                    }
                 }
+                gpus = adlx_gpus;
             }
         } else if let Some(ref nvml) = self.nvml {
-            let (t, u, p, clk) = nvml.sample();
-            gpu_temp_c = t;
-            gpu_usage_pct = u;
-            gpu_power_w = p;
-            gpu_clock_mhz = clk;
+            let nv_gpus = nvml.sample_all();
+            if let Some(primary) = nv_gpus.first() {
+                gpu_temp_c = primary.temp_c;
+                gpu_usage_pct = primary.usage_pct;
+                gpu_power_w = primary.power_w;
+                gpu_clock_mhz = primary.clock_mhz;
+                gpu_vram_used_mb = primary.vram_used_mb;
+                gpu_vram_total_mb = primary.vram_total_mb;
+            }
+            gpus = nv_gpus;
+        }
+
+        if gpus.is_empty() && !self.fallback_gpu_names.is_empty() {
+            for (i, name) in self.fallback_gpu_names.iter().enumerate() {
+                gpus.push(GpuReading {
+                    name: name.clone(),
+                    usage_pct: if i == 0 { gpu_usage_pct } else { 0.0 },
+                    discrete: i == 0,
+                    ..Default::default()
+                });
+            }
         }
 
         let mut psu_temp_c = 0.0f32;
@@ -1725,6 +2203,23 @@ impl WindowsCollector {
             }
         }
 
+        // Sync any HWiNFO-filled primary GPU metrics back into the primary GPU entry if present.
+        let primary_idx = gpus.iter().position(|g| g.discrete).unwrap_or(0);
+        if let Some(primary) = gpus.get_mut(primary_idx) {
+            if primary.temp_c <= 0.0 && gpu_temp_c > 0.0 {
+                primary.temp_c = gpu_temp_c;
+            }
+            if primary.usage_pct <= 0.0 && gpu_usage_pct > 0.0 {
+                primary.usage_pct = gpu_usage_pct;
+            }
+            if primary.power_w <= 0.0 && gpu_power_w > 0.0 {
+                primary.power_w = gpu_power_w;
+            }
+            if primary.clock_mhz <= 0.0 && gpu_clock_mhz > 0.0 {
+                primary.clock_mhz = gpu_clock_mhz;
+            }
+        }
+
         self.cached_fans = fans
             .iter()
             .map(|f| (f.id.clone(), f.label.clone()))
@@ -1739,6 +2234,7 @@ impl WindowsCollector {
         );
 
         TelemetrySnapshot {
+            cpu_name: self.cpu_name.clone(),
             cpu_temp_c,
             cpu_usage_pct,
             cpu_power_w,
@@ -1747,6 +2243,9 @@ impl WindowsCollector {
             gpu_usage_pct,
             gpu_power_w,
             gpu_clock_mhz,
+            gpu_vram_used_mb,
+            gpu_vram_total_mb,
+            gpus,
             psu_power_w,
             psu_temp_c,
             psu_usage_pct: 0.0,
@@ -1755,6 +2254,12 @@ impl WindowsCollector {
             ram_usage_pct,
             ram_used_mb,
             ram_total_mb,
+            ram_speed_mhz: self.ram_speed_mhz,
+            disks: self.cached_disks.clone(),
+            disk_read_mb_s,
+            disk_write_mb_s,
+            net_up_kb_s,
+            net_down_kb_s,
             fans,
             source_note,
             needs_admin: self.pawnio_needs_admin && !used_hwinfo,
@@ -1847,4 +2352,169 @@ fn read_memory() -> (f32, u64, u64) {
     let used = st.ull_total_phys.saturating_sub(st.ull_avail_phys);
     let pct = ((used as f32) / (st.ull_total_phys as f32) * 100.0).clamp(0.0, 100.0);
     (pct, used / (1024 * 1024), st.ull_total_phys / (1024 * 1024))
+}
+
+fn read_cpu_name() -> String {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    unsafe {
+        let mut key: isize = 0;
+        let sub = wide_z(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return String::new();
+        }
+        let val_name = wide_z("ProcessorNameString");
+        let mut vtype = 0u32;
+        let mut len = 0u32;
+        let rc = RegQueryValueExW(
+            key,
+            val_name.as_ptr(),
+            ptr::null_mut(),
+            &mut vtype,
+            ptr::null_mut(),
+            &mut len,
+        );
+        if rc != 0 || len == 0 || (vtype != REG_SZ && vtype != REG_EXPAND_SZ) {
+            RegCloseKey(key);
+            return String::new();
+        }
+        let mut raw = vec![0u8; len as usize];
+        let rc2 = RegQueryValueExW(
+            key,
+            val_name.as_ptr(),
+            ptr::null_mut(),
+            &mut vtype,
+            raw.as_mut_ptr(),
+            &mut len,
+        );
+        RegCloseKey(key);
+        if rc2 != 0 {
+            return String::new();
+        }
+        let u16_len = (len as usize) / 2;
+        let w: Vec<u16> = raw[..u16_len * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..end]).trim().to_string()
+    }
+}
+
+fn read_ram_speed_mhz() -> u32 {
+    const RSMB_PROVIDER: u32 = 0x5253_4D42; // 'RSMB'
+    unsafe {
+        let needed = GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr::null_mut(), 0);
+        if !(8..=16 * 1024 * 1024).contains(&needed) {
+            return 0;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let got = GetSystemFirmwareTable(RSMB_PROVIDER, 0, buf.as_mut_ptr().cast(), needed);
+        if got < 8 || got as usize > buf.len() {
+            return 0;
+        }
+        buf.truncate(got as usize);
+        let table = crate::sysinfo::strip_windows_smbios_header(&buf);
+        crate::sysinfo::smbios_ram_speed_mhz(table)
+    }
+}
+
+fn enum_fallback_gpu_names() -> Vec<String> {
+    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
+    let mut names: Vec<String> = Vec::new();
+    unsafe {
+        let mut idx = 0u32;
+        loop {
+            let mut dd: DisplayDeviceW = mem::zeroed();
+            dd.cb = mem::size_of::<DisplayDeviceW>() as u32;
+            if EnumDisplayDevicesW(ptr::null(), idx, &mut dd, 0) == 0 {
+                break;
+            }
+            idx += 1;
+            if (dd.state_flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+                continue;
+            }
+            let end = dd
+                .device_string
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.device_string.len());
+            let name = String::from_utf16_lossy(&dd.device_string[..end])
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if !names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn read_logical_disks() -> Vec<DiskReading> {
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut disks = Vec::new();
+    for bit in 0..26u8 {
+        if (mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit) as char;
+        let mount = format!("{letter}:\\");
+        let w = wide_z(&mount);
+        if unsafe { GetDriveTypeW(w.as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        let (mut free_avail, mut total_bytes, mut total_free) = (0u64, 0u64, 0u64);
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                w.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok == 0 || total_bytes == 0 {
+            continue;
+        }
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let used_bytes = total_bytes.saturating_sub(total_free);
+        let total_gb = total_bytes as f32 / gb;
+        let used_gb = used_bytes as f32 / gb;
+        let usage_pct = (used_gb / total_gb * 100.0).clamp(0.0, 100.0);
+        let idx = disks.len() + 1;
+        disks.push(DiskReading {
+            label: format!("Disk {idx}"),
+            mount,
+            used_gb,
+            total_gb,
+            usage_pct,
+        });
+    }
+    disks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mib_if_row_layout_matches_windows_sdk() {
+        assert_eq!(mem::size_of::<MibIfRow>(), 860);
+        assert_eq!(mem::align_of::<MibIfRow>(), 4);
+    }
+
+    #[test]
+    fn live_windows_helpers_do_not_panic() {
+        let _ = read_cpu_name();
+        let _ = read_ram_speed_mhz();
+        let _ = read_logical_disks();
+        let _ = enum_fallback_gpu_names();
+    }
 }
