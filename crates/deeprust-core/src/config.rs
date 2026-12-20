@@ -113,6 +113,8 @@ pub struct Config {
     pub blank_on_exit: bool,
     pub device_serial: String,
     pub psu_rated_w: u16,
+    pub hide_to_tray: bool,
+    pub high_priority: bool,
 }
 
 impl Default for Config {
@@ -120,7 +122,7 @@ impl Default for Config {
         Self {
             screen_on: true,
             mode: DisplayMode::Cpu,
-            auto_cycle: false,
+            auto_cycle: true,
             unit: TempUnit::Celsius,
             rotate_interval: RotateInterval::ThreeSec,
             poll_ms: 1000,
@@ -128,6 +130,8 @@ impl Default for Config {
             blank_on_exit: false,
             device_serial: String::new(),
             psu_rated_w: 0,
+            hide_to_tray: cfg!(target_os = "windows"),
+            high_priority: false,
         }
     }
 }
@@ -211,6 +215,8 @@ impl Config {
                         cfg.psu_rated_w = w;
                     }
                 }
+                "hide_to_tray" => cfg.hide_to_tray = parse_bool(val, cfg.hide_to_tray),
+                "high_priority" => cfg.high_priority = parse_bool(val, cfg.high_priority),
                 _ => {}
             }
         }
@@ -230,7 +236,9 @@ impl Config {
              fan_sensor = \"{}\"\n\
              blank_on_exit = {}\n\
              device_serial = \"{}\"\n\
-             psu_rated_w = {}\n",
+             psu_rated_w = {}\n\
+             hide_to_tray = {}\n\
+             high_priority = {}\n",
             self.screen_on,
             self.mode.as_str(),
             self.auto_cycle,
@@ -241,6 +249,8 @@ impl Config {
             self.blank_on_exit,
             escape_toml(&self.device_serial),
             self.psu_rated_w,
+            self.hide_to_tray,
+            self.high_priority,
         )
     }
 
@@ -284,6 +294,8 @@ mod tests {
             blank_on_exit: true,
             device_serial: "1F88F14005A6".to_string(),
             psu_rated_w: 750,
+            hide_to_tray: true,
+            high_priority: true,
         };
         let text = orig.to_toml();
         let parsed = Config::parse_toml(&text);

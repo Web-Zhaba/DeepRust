@@ -1,0 +1,633 @@
+//! Zero-dependency OS integration for `deeprust-gui`:
+//! - Autostart (Windows Task Scheduler `/RL HIGHEST` when elevated or `HKCU\Run`, Linux XDG `.desktop`)
+//! - Native Windows system tray (`Shell_NotifyIconW` on a dedicated message-only thread)
+//! - Process priority mode (`ABOVE_NORMAL_PRIORITY_CLASS` on Windows, `nice(-5)` on Linux)
+//! - Standard UAC relaunch (`ShellExecuteW("runas")`) on Windows
+
+use deeprust_core::config::DisplayMode;
+
+/// Actions sent from the system tray menu / icon click to the main `winit` loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    Show,
+    TogglePower,
+    SetMode(DisplayMode),
+    ToggleAuto,
+    Quit,
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::TrayEvent;
+    use deeprust_core::config::DisplayMode;
+    use std::ffi::c_void;
+    use std::mem;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::thread::{self, JoinHandle};
+    use winit::event_loop::EventLoopProxy;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const WM_APP: u32 = 0x8000;
+    const WM_TRAY: u32 = WM_APP + 1;
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_DELETE: u32 = 0x0000_0002;
+    const NIF_MESSAGE: u32 = 0x0000_0001;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+
+    const MF_STRING: u32 = 0x0000;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_BOTTOMALIGN: u32 = 0x0020;
+
+    const ID_SHOW: usize = 1001;
+    const ID_CPU: usize = 1002;
+    const ID_GPU: usize = 1003;
+    const ID_PSU: usize = 1004;
+    const ID_AUTO: usize = 1005;
+    const ID_POWER: usize = 1006;
+    const ID_QUIT: usize = 1007;
+
+    const HWND_MESSAGE: isize = -3;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const IDI_APPLICATION: usize = 32512;
+
+    static TRAY_PROXY: Mutex<Option<EventLoopProxy<TrayEvent>>> = Mutex::new(None);
+    static TRAY_ALIVE: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        h_wnd: isize,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: isize,
+        sz_tip: [u16; 128],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(process: isize, class: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(wc: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn PostQuitMessage(code: i32);
+        fn LoadIconW(instance: isize, name: *const u16) -> isize;
+        fn CreatePopupMenu() -> isize;
+        fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+        fn DestroyMenu(menu: isize) -> i32;
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn TrackPopupMenu(
+            menu: isize,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: isize,
+            rect: *const c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(msg: u32, data: *const NotifyIconDataW) -> i32;
+        fn ShellExecuteW(
+            hwnd: isize,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            name: *const u16,
+            reserved: *mut u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            cb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            name: *const u16,
+            reserved: u32,
+            val_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn send_tray(ev: TrayEvent) {
+        if let Ok(guard) = TRAY_PROXY.lock() {
+            if let Some(ref proxy) = *guard {
+                let _ = proxy.send_event(ev);
+            }
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            WM_TRAY => {
+                let ev = (lparam as u32) & 0xFFFF;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    send_tray(TrayEvent::Show);
+                } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                    show_context_menu(hwnd);
+                }
+                0
+            }
+            WM_COMMAND => {
+                match wparam & 0xFFFF {
+                    ID_SHOW => send_tray(TrayEvent::Show),
+                    ID_CPU => send_tray(TrayEvent::SetMode(DisplayMode::Cpu)),
+                    ID_GPU => send_tray(TrayEvent::SetMode(DisplayMode::Gpu)),
+                    ID_PSU => send_tray(TrayEvent::SetMode(DisplayMode::Psu)),
+                    ID_AUTO => send_tray(TrayEvent::ToggleAuto),
+                    ID_POWER => send_tray(TrayEvent::TogglePower),
+                    ID_QUIT => send_tray(TrayEvent::Quit),
+                    _ => {}
+                }
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe fn show_context_menu(hwnd: isize) {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let add = |id: usize, label: &str| {
+            let w = wide_z(label);
+            AppendMenuW(menu, MF_STRING, id, w.as_ptr());
+        };
+        add(ID_SHOW, "Open DeepRust");
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add(ID_CPU, "Mode: CPU");
+        add(ID_GPU, "Mode: GPU");
+        add(ID_PSU, "Mode: PSU");
+        add(ID_AUTO, "Toggle AUTO Cycle");
+        add(ID_POWER, "Display ON / OFF");
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add(ID_QUIT, "Quit");
+
+        let mut pt = Point { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+        PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(menu);
+    }
+
+    pub struct TrayHandle {
+        hwnd: isize,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl TrayHandle {
+        pub fn start(proxy: EventLoopProxy<TrayEvent>) -> Option<Self> {
+            if TRAY_ALIVE.swap(true, Ordering::SeqCst) {
+                return None;
+            }
+            if let Ok(mut g) = TRAY_PROXY.lock() {
+                *g = Some(proxy);
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<isize>();
+            let join = thread::spawn(move || unsafe {
+                let hinst = GetModuleHandleW(ptr::null());
+                let cls_name = wide_z("DeepRustTrayMsgWnd");
+                let wc = WndClassW {
+                    style: 0,
+                    lpfn_wnd_proc: Some(tray_wnd_proc),
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: 0,
+                    h_cursor: 0,
+                    hbr_background: 0,
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: cls_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+                let title = wide_z("DeepRustTray");
+                let hwnd = CreateWindowExW(
+                    0,
+                    cls_name.as_ptr(),
+                    title.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    hinst,
+                    ptr::null_mut(),
+                );
+                if hwnd == 0 {
+                    let _ = tx.send(0);
+                    TRAY_ALIVE.store(false, Ordering::SeqCst);
+                    return;
+                }
+
+                // Prefer embedded icon resource #1, fall back to default app icon.
+                let mut hicon = LoadIconW(hinst, ptr::without_provenance::<u16>(1));
+                if hicon == 0 {
+                    hicon = LoadIconW(0, IDI_APPLICATION as *const u16);
+                }
+
+                let mut nid = NotifyIconDataW {
+                    cb_size: mem::size_of::<NotifyIconDataW>() as u32,
+                    h_wnd: hwnd,
+                    u_id: 1,
+                    u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                    u_callback_message: WM_TRAY,
+                    h_icon: hicon,
+                    sz_tip: [0u16; 128],
+                };
+                let tip = "DeepRust — Digital Display Controller";
+                for (dst, ch) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) {
+                    *dst = ch;
+                }
+                Shell_NotifyIconW(NIM_ADD, &nid);
+                let _ = tx.send(hwnd);
+
+                let mut msg = mem::zeroed::<Msg>();
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                if let Ok(mut g) = TRAY_PROXY.lock() {
+                    *g = None;
+                }
+                TRAY_ALIVE.store(false, Ordering::SeqCst);
+            });
+
+            let hwnd = rx.recv().ok().unwrap_or(0);
+            if hwnd == 0 {
+                let _ = join.join();
+                return None;
+            }
+            Some(Self {
+                hwnd,
+                join: Some(join),
+            })
+        }
+    }
+
+    impl Drop for TrayHandle {
+        fn drop(&mut self) {
+            if self.hwnd != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token: isize = 0;
+            if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+                return false;
+            }
+            let mut elev = 0u32;
+            let mut ret = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                20, // TokenElevation
+                (&mut elev as *mut u32).cast(),
+                mem::size_of::<u32>() as u32,
+                &mut ret,
+            );
+            CloseHandle(token);
+            ok != 0 && elev != 0
+        }
+    }
+
+    pub fn apply_priority(fast: bool) {
+        unsafe {
+            let cls = if fast {
+                ABOVE_NORMAL_PRIORITY_CLASS
+            } else {
+                NORMAL_PRIORITY_CLASS
+            };
+            let _ = SetPriorityClass(GetCurrentProcess(), cls);
+        }
+    }
+
+    pub fn relaunch_elevated(args: &str) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let op = wide_z("runas");
+        let file = wide_z(&exe.to_string_lossy());
+        let params = wide_z(args);
+        let p_ptr = if args.is_empty() {
+            ptr::null()
+        } else {
+            params.as_ptr()
+        };
+        let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), p_ptr, ptr::null(), 1) };
+        rc > 32
+    }
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_VAL: &str = "DeepRust";
+    const TASK_NAME: &str = "DeepRust";
+
+    fn has_hkcu_run() -> bool {
+        unsafe {
+            let sub = wide_z(RUN_KEY);
+            let name = wide_z(RUN_VAL);
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut cb = 0u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut cb,
+            );
+            RegCloseKey(hkey);
+            rc == 0 && cb > 0
+        }
+    }
+
+    fn has_schtask() -> bool {
+        Command::new("schtasks")
+            .args(["/Query", "/TN", TASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn set_hkcu_run(enabled: bool) -> bool {
+        unsafe {
+            let sub = wide_z(RUN_KEY);
+            let name = wide_z(RUN_VAL);
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
+                return false;
+            }
+            let ok = if enabled {
+                let Ok(exe) = std::env::current_exe() else {
+                    RegCloseKey(hkey);
+                    return false;
+                };
+                let cmd = format!("\"{}\" --minimized", exe.to_string_lossy());
+                let wcmd = wide_z(&cmd);
+                let byte_len = (wcmd.len() * 2) as u32;
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wcmd.as_ptr() as *const u8,
+                    byte_len,
+                ) == 0
+            } else {
+                let rc = RegDeleteValueW(hkey, name.as_ptr());
+                rc == 0 || rc == 2 // ERROR_FILE_NOT_FOUND
+            };
+            RegCloseKey(hkey);
+            ok
+        }
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        has_hkcu_run() || has_schtask()
+    }
+
+    pub fn set_autostart(enabled: bool) -> bool {
+        if !enabled {
+            let _ = Command::new("schtasks")
+                .args(["/Delete", "/TN", TASK_NAME, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = set_hkcu_run(false);
+            return !is_autostart_enabled();
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        if is_elevated() {
+            let tr = format!("\"{}\" --minimized", exe.to_string_lossy());
+            let ok = Command::new("schtasks")
+                .args([
+                    "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr,
+                    "/F",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                let _ = set_hkcu_run(false);
+                return true;
+            }
+        }
+        set_hkcu_run(true)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use super::TrayEvent;
+    use std::fs;
+    use std::path::PathBuf;
+    use winit::event_loop::EventLoopProxy;
+
+    pub struct TrayHandle;
+
+    impl TrayHandle {
+        pub fn start(_proxy: EventLoopProxy<TrayEvent>) -> Option<Self> {
+            None
+        }
+    }
+
+    pub fn apply_priority(fast: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+            }
+            unsafe {
+                let _ = setpriority(0, 0, if fast { -5 } else { 0 });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = fast;
+    }
+
+    #[allow(dead_code)]
+    pub fn relaunch_elevated(_args: &str) -> bool {
+        false
+    }
+
+    fn desktop_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("autostart").join("deeprust.desktop"))
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        desktop_path().is_some_and(|p| p.is_file())
+    }
+
+    pub fn set_autostart(enabled: bool) -> bool {
+        let Some(path) = desktop_path() else {
+            return false;
+        };
+        if !enabled {
+            let _ = fs::remove_file(&path);
+            return !path.is_file();
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        let contents = format!(
+            "[Desktop Entry]\n\
+             Name=DeepRust\n\
+             Comment=Universal controller for DeepCool Digital displays\n\
+             Exec=\"{}\" --minimized\n\
+             Icon=deeprust\n\
+             Terminal=false\n\
+             Type=Application\n\
+             X-GNOME-Autostart-enabled=true\n",
+            exe.to_string_lossy()
+        );
+        fs::write(&path, contents).is_ok()
+    }
+}
+
+pub use imp::{
+    apply_priority, is_autostart_enabled, relaunch_elevated, set_autostart, TrayHandle,
+};

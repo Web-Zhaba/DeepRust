@@ -1,6 +1,8 @@
 # DeepRust
 
-Ultra-lightweight, native Linux (and cross-platform) Rust rewrite of the DeepCool Digital software, focused on the **DeepCool CH270 Digital** chassis display (plus protocol support for CH170/CH160/CH690/CH760, AK Digital / Digital Pro, and LQ-Series).
+![DeepRust](assets/deeprust.png)
+
+Ultra-lightweight, universal Rust controller for **DeepCool Digital** displays (Windows & native Linux), replacing the ~750 MB Electron suite with a ~230 KB daemon and ~540 KB software-rendered GUI.
 
 ## Why?
 
@@ -17,7 +19,7 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 |---|---|---|
 | `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, IPC, telemetry, HID | **0 crates** |
 | `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC | `deeprust-core` only |
-| `deeprust-gui` | Live CH270 preview + interactive controls (Wayland/X11/Win32) | `winit`, `softbuffer`, `fontdue` |
+| `deeprust-gui` | Universal adaptive display preview, device switcher, Windows tray, autostart & priority mode | `winit`, `softbuffer`, `fontdue` |
 
 ## Supported Devices
 
@@ -101,6 +103,7 @@ Stored at `~/.config/deeprust/config.toml` (Linux) or `%APPDATA%\DeepRust\config
 ```toml
 screen_on = true
 mode = "cpu"
+auto_cycle = true
 unit = "c"
 rotate_secs = 3
 poll_ms = 1000
@@ -108,6 +111,8 @@ fan_sensor = ""
 blank_on_exit = false
 device_serial = ""
 psu_rated_w = 0
+hide_to_tray = true
+high_priority = false
 ```
 
 ## Note on Clean-Room & Licensing
@@ -129,6 +134,7 @@ Both `deeprustd` and `deeprust-gui` run natively on Windows with **zero external
   - **PawnIO** (optional, not bundled in DeepRust; **requires Administrator rights**): if [PawnIO](https://pawnio.eu) is installed (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), place official signed modules from [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT), `IntelMSR.bin` (Intel DTS + RAPL), and/or `LpcIO.bin` (Nuvoton NCT677x/679x motherboard fan RPMs) — into `%ProgramData%\deeprust\pawnio\`, `%APPDATA%\DeepRust\pawnio\`, `%ProgramFiles%\PawnIO\modules\`, or `<exe_dir>\pawnio\`.
   - When `PawnIO` needs elevation, `deeprust-gui` shows a one-click **Run as Admin** button (standard Windows UAC prompt).
   - **HWiNFO64 Shared Memory** (optional): enable *Shared Memory Support* in HWiNFO64 to expose CPU temp/power, motherboard/case fan RPMs, and digital PSU sensors (`Global\HWiNFO_SENS_SM2`).
-  - **Auto-cycle (`AUTO` / `--auto` / `--mode auto`)**: automatically rotates through `CPU (GHz) → CPU (RPM, when > 0) → GPU → PSU`. Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.
+  - **Auto-cycle (`AUTO` / `--auto` / `--mode auto`)**: enabled by default in `v0.1.0` — automatically rotates through `CPU (GHz) → CPU (RPM, when > 0) → GPU → PSU`. Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.
+  - **System Tray, Autostart & Fast Priority**: `deeprust-gui` includes a native Win32 system tray icon (`Shell_NotifyIconW`, supports `--minimized`), close-to-tray, one-click Autostart (`schtasks /RL HIGHEST` when elevated or `HKCU\Run`), and `ABOVE_NORMAL` priority mode. On Linux, autostart writes `~/.config/autostart/deeprust.desktop` and background operation runs cleanly via `deeprustd.service`.
 
 On **Linux**, all CPU/GPU/motherboard/PSU sensors work natively out of the box through `hwmon`/`RAPL`/`drm` with no extra setup.

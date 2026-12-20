@@ -343,6 +343,18 @@ fn main() {
             std::process::exit(1);
         }
     }
+    if cfg.high_priority {
+        #[cfg(target_os = "windows")]
+        {
+            extern "system" {
+                fn GetCurrentProcess() -> isize;
+                fn SetPriorityClass(process: isize, class: u32) -> i32;
+            }
+            unsafe {
+                let _ = SetPriorityClass(GetCurrentProcess(), 0x0000_8000);
+            }
+        }
+    }
 
     let mut collector = TelemetryCollector::new(opts.demo);
     if opts.status {

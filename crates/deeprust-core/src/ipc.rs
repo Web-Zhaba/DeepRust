@@ -97,6 +97,20 @@ pub fn apply_set_command(cfg: &mut Config, args: &str) -> bool {
                     }
                 }
             }
+            "hide_to_tray" => {
+                let on = matches!(v, "1" | "true" | "on");
+                if cfg.hide_to_tray != on {
+                    cfg.hide_to_tray = on;
+                    changed = true;
+                }
+            }
+            "high_priority" => {
+                let on = matches!(v, "1" | "true" | "on");
+                if cfg.high_priority != on {
+                    cfg.high_priority = on;
+                    changed = true;
+                }
+            }
             _ => {}
         }
     }
@@ -160,6 +174,6 @@ mod tests {
         assert_eq!(cfg.poll_ms, 500);
         assert_eq!(cfg.fan_sensor, "nct/fan1");
         let rep = format_state_reply(&cfg);
-        assert!(rep.starts_with("OK screen_on=0 mode=gpu auto_cycle=0 unit=f rotate_secs=7 poll_ms=500"));
+        assert!(rep.starts_with("OK screen_on=0 mode=gpu auto_cycle=1 unit=f rotate_secs=7 poll_ms=500"));
     }
 }

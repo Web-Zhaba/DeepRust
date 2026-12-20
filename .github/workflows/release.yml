@@ -28,6 +28,7 @@ jobs:
           mkdir -p dist/deeprust-linux-x86_64
           cp target/release/deeprustd target/release/deeprust-gui dist/deeprust-linux-x86_64/
           cp packaging/99-deeprust.rules packaging/deeprustd.service packaging/deeprust.desktop dist/deeprust-linux-x86_64/
+          cp assets/deeprust.png dist/deeprust-linux-x86_64/
           cp README.md LICENSE dist/deeprust-linux-x86_64/
           tar -C dist -czf dist/deeprust-linux-x86_64.tar.gz deeprust-linux-x86_64
           sha256sum dist/deeprust-linux-x86_64.tar.gz > dist/deeprust-linux-x86_64.tar.gz.sha256

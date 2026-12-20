@@ -193,6 +193,56 @@ impl<'a> Canvas<'a> {
         self.pixels[idx] = (r << 16) | (g << 8) | b;
     }
 
+    /// Blit a square or rectangular RGBA8 image scaled with bilinear sampling.
+    pub fn draw_rgba_scaled(&mut self, dst: Rect, src: &[u8], sw: usize, sh: usize) {
+        let (dx, dy, dw, dh) = (dst.x, dst.y, dst.w, dst.h);
+        if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+            return;
+        }
+        for oy in 0..dh {
+            let py = dy + oy;
+            if py < 0 || py >= self.height as i32 {
+                continue;
+            }
+            let sy = (oy as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+            let sy0 = sy.floor().clamp(0.0, (sh - 1) as f32) as usize;
+            let sy1 = (sy0 + 1).min(sh - 1);
+            let fy = (sy - sy0 as f32).clamp(0.0, 1.0);
+            for ox in 0..dw {
+                let px = dx + ox;
+                if px < 0 || px >= self.width as i32 {
+                    continue;
+                }
+                let sx = (ox as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+                let sx0 = sx.floor().clamp(0.0, (sw - 1) as f32) as usize;
+                let sx1 = (sx0 + 1).min(sw - 1);
+                let fx = (sx - sx0 as f32).clamp(0.0, 1.0);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let p00 = (sy0 * sw + sx0) * 4;
+                let p10 = (sy0 * sw + sx1) * 4;
+                let p01 = (sy1 * sw + sx0) * 4;
+                let p11 = (sy1 * sw + sx1) * 4;
+                let sample = |ch: usize| -> f32 {
+                    src[p00 + ch] as f32 * w00
+                        + src[p10 + ch] as f32 * w10
+                        + src[p01 + ch] as f32 * w01
+                        + src[p11 + ch] as f32 * w11
+                };
+                let a = sample(3).round().clamp(0.0, 255.0) as u8;
+                if a == 0 {
+                    continue;
+                }
+                let r = sample(0).round().clamp(0.0, 255.0) as u32;
+                let g = sample(1).round().clamp(0.0, 255.0) as u32;
+                let b = sample(2).round().clamp(0.0, 255.0) as u32;
+                self.blend_pixel(px, py, (r << 16) | (g << 8) | b, a);
+            }
+        }
+    }
+
     /// Anti-aliased SDF rounded rectangle fill with optional 1 px border.
     pub fn fill_rounded_rect(
         &mut self,

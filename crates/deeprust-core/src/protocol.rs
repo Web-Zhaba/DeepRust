@@ -185,12 +185,8 @@ pub fn build_ch_digital_06_report(
     let psu_power = clamp_u16(psu_w).to_be_bytes();
     let psu_temp = convert_temp(snap.psu_temp_c.max(0.0), unit).to_be_bytes();
     let psu_usage = clamp_pct(snap.psu_usage_pct);
-    let psu_fan = if snap.psu_fan_rpm > 0 {
-        snap.psu_fan_rpm.min(u16::MAX as u32) as u16
-    } else {
-        selected_fan_rpm
-    }
-    .to_be_bytes();
+    let psu_fan = snap.psu_fan_rpm.min(u16::MAX as u32) as u16;
+    let psu_fan = psu_fan.to_be_bytes();
 
     // CPU block [7..19]
     out[7..9].copy_from_slice(&cpu_power);
