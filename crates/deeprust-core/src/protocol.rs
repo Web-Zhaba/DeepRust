@@ -366,14 +366,16 @@ pub fn build_init_report(protocol: ProtocolFamily) -> Option<[u8; HID_REPORT_SIZ
     }
 }
 
-/// Build a telemetry update report for any supported device family.
-pub fn build_update_report(
+/// Build a telemetry update report for any supported device family using a custom
+/// critical temperature threshold (in °C) for protocols with an alert flag (`AkClassic`).
+pub fn build_update_report_with_alert(
     protocol: ProtocolFamily,
     snap: &TelemetrySnapshot,
     mode: DisplayMode,
     unit: TempUnit,
     alt_phase: bool,
     selected_fan_rpm: u16,
+    crit_temp_c: f32,
 ) -> [u8; HID_REPORT_SIZE] {
     match protocol {
         ProtocolFamily::ChDigital06 => {
@@ -387,8 +389,8 @@ pub fn build_update_report(
         ProtocolFamily::LqSeries08 => build_lq_report(0x08, snap, unit, true),
         ProtocolFamily::AkClassic => {
             let show_usage = alt_phase && mode != DisplayMode::Cpu;
-            let alert = snap.cpu_temp_c >= 90.0;
-            if show_usage {
+            let alert = snap.cpu_temp_c >= crit_temp_c;
+            let mut out = if show_usage {
                 build_ak_classic_report(
                     clamp_pct(snap.cpu_usage_pct) as u32,
                     snap.cpu_usage_pct,
@@ -399,9 +401,24 @@ pub fn build_update_report(
             } else {
                 let t = convert_temp(snap.cpu_temp_c, unit).max(0.0).round() as u32;
                 build_ak_classic_report(t, snap.cpu_usage_pct, false, unit, alert)
-            }
+            };
+            // Honor custom crit_temp_c directly instead of build_ak_classic_report's hardcoded 90°C floor.
+            out[6] = u8::from(alert);
+            out
         }
     }
+}
+
+/// Build a telemetry update report for any supported device family.
+pub fn build_update_report(
+    protocol: ProtocolFamily,
+    snap: &TelemetrySnapshot,
+    mode: DisplayMode,
+    unit: TempUnit,
+    alt_phase: bool,
+    selected_fan_rpm: u16,
+) -> [u8; HID_REPORT_SIZE] {
+    build_update_report_with_alert(protocol, snap, mode, unit, alt_phase, selected_fan_rpm, 90.0)
 }
 
 /// Build a display-off (blank screen) report for any supported device family.
@@ -611,5 +628,61 @@ mod tests {
             build_ch_digital_06_report(&snap, DisplayMode::Psu, TempUnit::Celsius, true, 1280);
         assert_eq!(p_psu[6], 0x06); // PSU alt phase (bottom LED)
         assert_eq!(p_psu[40], checksum_mod256(&p_psu[1..40]));
+    }
+
+    #[test]
+    fn ak_classic_custom_crit_temp_alert() {
+        let mut snap = TelemetrySnapshot {
+            cpu_temp_c: 82.0,
+            cpu_usage_pct: 50.0,
+            ..Default::default()
+        };
+
+        let below = build_update_report_with_alert(
+            ProtocolFamily::AkClassic,
+            &snap,
+            DisplayMode::Cpu,
+            TempUnit::Celsius,
+            false,
+            0,
+            85.0,
+        );
+        assert_eq!(below[6], 0);
+
+        let at = build_update_report_with_alert(
+            ProtocolFamily::AkClassic,
+            &snap,
+            DisplayMode::Cpu,
+            TempUnit::Celsius,
+            false,
+            0,
+            82.0,
+        );
+        assert_eq!(at[6], 1);
+
+        // Above default 90°C, custom threshold 95°C must keep alert cleared.
+        snap.cpu_temp_c = 92.0;
+        let below_custom = build_update_report_with_alert(
+            ProtocolFamily::AkClassic,
+            &snap,
+            DisplayMode::Cpu,
+            TempUnit::Celsius,
+            false,
+            0,
+            95.0,
+        );
+        assert_eq!(below_custom[6], 0);
+
+        let above_custom = build_update_report_with_alert(
+            ProtocolFamily::AkClassic,
+            &snap,
+            DisplayMode::Gpu,
+            TempUnit::Celsius,
+            true,
+            0,
+            92.0,
+        );
+        assert_eq!(above_custom[1], 0x4c);
+        assert_eq!(above_custom[6], 1);
     }
 }
