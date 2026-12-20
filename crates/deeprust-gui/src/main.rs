@@ -98,27 +98,27 @@ impl Palette {
     };
 
     // Warm matte alabaster (oklch(95.5% 0.006 55)) + deep Rust Orange (oklch(55% 0.175 36))
-    // Display bezel stays dark charcoal so the 7-segment hardware preview reads accurately.
+    // Display preview follows the light theme with a clean LCD-style matte panel.
     const LIGHT: Self = Self {
         bg: 0xf4f0ec,
         card: 0xfaf7f4,
         card_border: 0xdcd4cd,
-        panel_bg: 0x161210,
+        panel_bg: 0xe6dfd9,
         panel_border: 0xcfc6be,
-        panel_slot: 0x201b18,
-        panel_slot_border: 0x362d28,
-        panel_track: 0x2b2420,
-        panel_text: 0xf2eeea,
-        panel_muted: 0x91857d,
+        panel_slot: 0xefe9e3,
+        panel_slot_border: 0xd5ccc4,
+        panel_track: 0xdad1c9,
+        panel_text: 0x1b1614,
+        panel_muted: 0x6f635b,
         btn_bg: 0xe9e2dc,
         btn_hover: 0xddd4cc,
         accent: 0xc44818,
-        accent_bright: 0xef6c34,
+        accent_bright: 0xc44818,
         on_accent: 0xfbf7f4,
         text: 0x1b1614,
         text_dim: 0x5a5049,
         text_muted: 0x877b73,
-        seg_dim: 0x2a211d,
+        seg_dim: 0xd8cfc7,
         amber: 0xb86a0c,
         #[cfg(target_os = "windows")]
         amber_hover: 0xcf7c14,
@@ -128,11 +128,43 @@ impl Palette {
         green: 0x1c7d54,
     };
 
-    const fn for_theme(theme: Theme) -> Self {
+    const fn for_theme(theme: Theme, system_dark: bool) -> Self {
         match theme {
+            Theme::System => {
+                if system_dark {
+                    Self::DARK
+                } else {
+                    Self::LIGHT
+                }
+            }
             Theme::Dark => Self::DARK,
             Theme::Light => Self::LIGHT,
         }
+    }
+}
+
+fn action_hint(action: Action) -> &'static str {
+    match action {
+        Action::CycleDevice => "Click to rescan USB HID devices or switch between connected displays.",
+        Action::TogglePower => "Keep ON to show live stats; turn OFF to blank the display.",
+        Action::SetMode(DisplayMode::Cpu) => "Lock display to CPU temp, watts, usage, clock/fan.",
+        Action::SetMode(DisplayMode::Gpu) => "Lock display to GPU temp, watts, usage, clock.",
+        Action::SetMode(DisplayMode::Psu) => "PSU mode works with any PSU (CPU+GPU estimate or hwmon/HWiNFO).",
+        Action::ToggleAutoCycle => "Recommended ON: cycles CPU -> GPU -> PSU automatically.",
+        Action::SetRotate(_) => "How fast modes/clock/fan rotate. 3s is responsive; 7s is calmer.",
+        Action::SetUnit(_) => "Choose Celsius (°C) or Fahrenheit (°F) — icon and values update together.",
+        Action::CyclePsuWatts => "Set rated PSU watts (e.g. 750W) to compute load %. Off hides %.",
+        Action::CycleFan => "Pick a motherboard fan header for RPM; Auto picks the fastest active fan.",
+        Action::SetPollMs(_) => "Sensor polling interval. 1s is balanced; 500ms is faster, 2s saves CPU.",
+        Action::ToggleAutostart => "Recommended ON: launch DeepRust automatically when you log in.",
+        Action::ToggleTray => "Recommended ON: closing the window hides it to the system tray.",
+        Action::TogglePriority => "Leave Norm normally. Use Fast if display stutters under heavy games.",
+        Action::ToggleDemo => "Keep Live for real hardware; Demo uses fake data for testing UI.",
+        Action::ToggleHex => "Developer view: inspect raw 64-byte USB HID packet hex and checksum.",
+        Action::ToggleTheme => "Auto follows OS theme. Click to cycle Auto / Dark / Light.",
+        Action::SaveConfig => "Save current settings to config.toml so they persist after restart.",
+        #[cfg(target_os = "windows")]
+        Action::RunAsAdmin => "Relaunch elevated so PawnIO can read CPU temp/power and fan RPMs.",
     }
 }
 
@@ -670,7 +702,7 @@ impl App {
         let oy = ((uh as i32) - s(BASE_H)) / 2;
         let r = |x: i32, y: i32, rw: i32, rh: i32| Rect::new(ox + s(x), oy + s(y), s(rw), s(rh));
 
-        let p = Palette::for_theme(self.cfg.theme);
+        let p = Palette::for_theme(self.cfg.theme, platform::system_prefers_dark());
         let mut fb = Canvas::new(&mut buffer, uw, uh);
         fb.clear(p.bg);
         self.hits.clear();
@@ -1295,7 +1327,7 @@ impl App {
             &mut self.hits,
             self.hovered,
             &mut fb,
-            r(372, 444, 96, 34),
+            r(372, 444, 92, 34),
             if self.demo_mode { "Mode: Demo" } else { "Mode: Live" },
             self.demo_mode,
             Action::ToggleDemo,
@@ -1307,7 +1339,7 @@ impl App {
             &mut self.hits,
             self.hovered,
             &mut fb,
-            r(476, 444, 96, 34),
+            r(470, 444, 92, 34),
             "Packet Hex",
             self.show_hex,
             Action::ToggleHex,
@@ -1319,9 +1351,9 @@ impl App {
             &mut self.hits,
             self.hovered,
             &mut fb,
-            r(580, 444, 84, 34),
+            r(568, 444, 98, 34),
             self.cfg.theme.label(),
-            self.cfg.theme == Theme::Light,
+            self.cfg.theme != Theme::System,
             Action::ToggleTheme,
             &p,
             sf,
@@ -1376,6 +1408,15 @@ impl App {
                 ),
                 sf(10.5),
                 p.accent_bright,
+            );
+        } else if let Some(act) = self.hovered {
+            self.text.draw(
+                &mut fb,
+                (foot.x + s(14)) as f32,
+                (foot.y + s(12)) as f32,
+                action_hint(act),
+                sf(10.8),
+                p.text,
             );
         } else if self.snap.needs_admin && !self.demo_mode {
             self.text.draw(

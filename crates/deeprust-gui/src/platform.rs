@@ -551,6 +551,36 @@ mod imp {
         }
         set_hkcu_run(true)
     }
+
+    pub fn system_prefers_dark() -> bool {
+        const PERSONALIZE_KEY: &str =
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        unsafe {
+            let sub = wide_z(PERSONALIZE_KEY);
+            let name = wide_z("AppsUseLightTheme");
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return true;
+            }
+            let mut val: u32 = 0;
+            let mut cb: u32 = mem::size_of::<u32>() as u32;
+            let mut val_type: u32 = 0;
+            let rc = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                ptr::null_mut(),
+                &mut val_type,
+                (&mut val as *mut u32).cast::<u8>(),
+                &mut cb,
+            );
+            RegCloseKey(hkey);
+            if rc == 0 && cb == 4 {
+                val == 0
+            } else {
+                true
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -627,8 +657,30 @@ mod imp {
         );
         fs::write(&path, contents).is_ok()
     }
+
+    pub fn system_prefers_dark() -> bool {
+        if let Ok(gtk) = std::env::var("GTK_THEME") {
+            let low = gtk.to_ascii_lowercase();
+            if low.contains("light") {
+                return false;
+            }
+            if low.contains("dark") {
+                return true;
+            }
+        }
+        if let Ok(fgbg) = std::env::var("COLORFGBG") {
+            if let Some(bg) = fgbg.rsplit(';').next() {
+                if let Ok(n) = bg.parse::<u8>() {
+                    if n >= 7 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
-pub use imp::{apply_priority, is_autostart_enabled, set_autostart, TrayHandle};
+pub use imp::{apply_priority, is_autostart_enabled, set_autostart, system_prefers_dark, TrayHandle};
 #[cfg(target_os = "windows")]
 pub use imp::relaunch_elevated;

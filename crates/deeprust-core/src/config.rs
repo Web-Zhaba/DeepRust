@@ -103,6 +103,7 @@ impl RotateInterval {
 /// UI color theme for `deeprust-gui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
+    System,
     Dark,
     Light,
 }
@@ -110,6 +111,7 @@ pub enum Theme {
 impl Theme {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::Dark => "dark",
             Self::Light => "light",
         }
@@ -117,13 +119,15 @@ impl Theme {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
+            Self::System => "Theme: Auto",
+            Self::Dark => "Theme: Dark",
+            Self::Light => "Theme: Light",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(Self::System),
             "dark" => Some(Self::Dark),
             "light" => Some(Self::Light),
             _ => None,
@@ -132,8 +136,9 @@ impl Theme {
 
     pub const fn toggled(self) -> Self {
         match self {
+            Self::System => Self::Dark,
             Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
+            Self::Light => Self::System,
         }
     }
 }
@@ -171,7 +176,7 @@ impl Default for Config {
             psu_rated_w: 0,
             hide_to_tray: cfg!(target_os = "windows"),
             high_priority: false,
-            theme: Theme::Dark,
+            theme: Theme::System,
         }
     }
 }

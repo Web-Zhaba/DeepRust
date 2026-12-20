@@ -12,6 +12,18 @@ Ultra-lightweight, open-source **Rust driver and software-rendered GUI** for **D
 
 > **Hardware verification status:** Only **CH270-DIGITAL (`3633:0016`)** is currently **confirmed working** on physical hardware. All other DeepCool Digital models listed below are implemented from static protocol analysis and remain **unconfirmed** until tested by users on real hardware. Have one of them? Please open a [Device Compatibility Report](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)!
 
+## Project Completion
+
+```text
+Overall:              [██████████████░░░░░░]  72%
+
+Core & CH270 Driver   [████████████████████] 100%  (verified on hardware)
+Linux Telemetry       [██████████████████░░]  90%  (hwmon / RAPL / drm)
+Windows Telemetry     [████████████████░░░░]  80%  (ADLX / NVML / PDH + optional PawnIO / HWiNFO)
+GUI, Tray & Themes    [█████████████████░░░]  85%  (Auto / Dark / Light, hints, autostart)
+Device Verification   [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 devices confirmed on hardware)
+```
+
 ## Why DeepRust?
 
 On Windows, the official DeepCool 1.2.18 Electron app plus its background services (`FanControlService`, `JZFSDisplayService`, `JZFSSensorBridgeServer`, `SensorWorker`) consumes **~750 MB of RAM** just to stream telemetry to a segment display. On Linux, there is no official DeepCool client at all.
@@ -177,7 +189,7 @@ device_serial = ""
 psu_rated_w = 0
 hide_to_tray = true
 high_priority = false
-theme = "dark" # or "light"
+theme = "system" # "system", "dark", or "light"
 ```
 
 - **Auto-cycle (`auto_cycle = true`)**: enabled by default — rotates through `CPU (GHz) → CPU (RPM, when > 0) → GPU → PSU`. Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.

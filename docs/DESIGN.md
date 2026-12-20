@@ -38,7 +38,7 @@ DeepRust follows an **industrial, zero-slop** visual language inspired by DeepCo
 | `bg` | `oklch(95.5% 0.006 55)` | `#f4f0ec` | Main window background |
 | `card` | `oklch(97.8% 0.004 55)` | `#faf7f4` | Cards, status bars |
 | `card_border` | `oklch(87% 0.012 50)` | `#dcd4cd` | Hairline borders & dividers |
-| `panel_bg` | `oklch(18% 0.009 42)` | `#161210` | Display bezel stays dark charcoal for realistic preview |
+| `panel_bg` | `oklch(90% 0.008 48)` | `#e6dfd9` | Matte light LCD-style display preview bezel |
 | `btn_bg` | `oklch(91.5% 0.009 50)` | `#e9e2dc` | Secondary buttons & chips |
 | `btn_hover` | `oklch(87% 0.011 50)` | `#ddd4cc` | Hover state for secondary controls |
 | `accent` | `oklch(55% 0.175 36)` | `#c44818` | Accessible deep Rust Orange |
@@ -65,8 +65,8 @@ When comparing **DeepRust** side-by-side against official **DeepCool** software,
 
 ## Configuration
 
-Users switch themes via the **`Dark` / `Light`** button in `deeprust-gui` or by editing `config.toml`:
+Users switch themes via the **`Theme: Auto / Dark / Light`** button in `deeprust-gui` or by editing `config.toml`:
 
 ```toml
-theme = "dark" # or "light"
+theme = "system" # "system" (default, follows OS), "dark", or "light"
 ```
