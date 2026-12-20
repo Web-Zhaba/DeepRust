@@ -1,29 +1,65 @@
 //! Zero-dependency OS integration for `deeprust-gui`:
 //! - Autostart (Windows Task Scheduler `/RL HIGHEST` when elevated or `HKCU\Run`, Linux XDG `.desktop`)
-//! - Native Windows system tray (`Shell_NotifyIconW` on a dedicated message-only thread)
+//! - Native Windows system tray (`Shell_NotifyIconW`) on a hidden top-level window for
+//!   `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`, and global hotkeys (`Ctrl+Alt+D` / `Ctrl+Alt+M`)
+//! - Clipboard UTF-16 copy and OS path opening
 //! - Process priority mode (`ABOVE_NORMAL_PRIORITY_CLASS` on Windows, `nice(-5)` on Linux)
 //! - Standard UAC relaunch (`ShellExecuteW("runas")`) on Windows
 
 use deeprust_core::config::DisplayMode;
 
-/// Actions sent from the system tray menu / icon click to the main `winit` loop.
+/// Actions sent from the system tray, global hotkeys, or OS power/session notifications.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Show,
     TogglePower,
     SetMode(DisplayMode),
+    CycleMode,
     ToggleAuto,
+    SystemSleep,
+    SystemWake,
+    SessionLock,
+    SessionUnlock,
     Quit,
+}
+
+/// Localized menu strings shown in the native system tray context menu.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub struct TrayLabels {
+    pub open: &'static str,
+    pub mode_cpu: &'static str,
+    pub mode_gpu: &'static str,
+    pub mode_psu: &'static str,
+    pub toggle_auto: &'static str,
+    pub toggle_power: &'static str,
+    pub quit: &'static str,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            open: "Open DeepRust",
+            mode_cpu: "Mode: CPU",
+            mode_gpu: "Mode: GPU",
+            mode_psu: "Mode: PSU",
+            toggle_auto: "Toggle AUTO Cycle",
+            toggle_power: "Display ON / OFF",
+            quit: "Quit",
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::TrayEvent;
+    use super::{TrayEvent, TrayLabels};
     use deeprust_core::config::DisplayMode;
     use std::ffi::c_void;
     use std::mem;
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
     use std::process::Command;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +70,7 @@ mod imp {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const WM_APP: u32 = 0x8000;
     const WM_TRAY: u32 = WM_APP + 1;
+    const WM_SET_HOTKEYS: u32 = WM_APP + 2;
     const WM_COMMAND: u32 = 0x0111;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
@@ -41,6 +78,30 @@ mod imp {
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+    const WM_HOTKEY: u32 = 0x0312;
+
+    const PBT_APMSUSPEND: usize = 0x0004;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+    const WTS_SESSION_LOCK: usize = 0x7;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
+    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+    const HOTKEY_ID_POWER: i32 = 1;
+    const HOTKEY_ID_MODE: i32 = 2;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const HOTKEY_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    const VK_D: u32 = 0x44;
+    const VK_M: u32 = 0x4D;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const SW_SHOWNORMAL: i32 = 1;
 
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_DELETE: u32 = 0x0000_0002;
@@ -61,7 +122,7 @@ mod imp {
     const ID_POWER: usize = 1006;
     const ID_QUIT: usize = 1007;
 
-    const HWND_MESSAGE: isize = -3;
+    const WS_OVERLAPPED: u32 = 0;
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     const KEY_READ: u32 = 0x20019;
     const KEY_WRITE: u32 = 0x20006;
@@ -71,6 +132,15 @@ mod imp {
     const IDI_APPLICATION: usize = 32512;
 
     static TRAY_PROXY: Mutex<Option<EventLoopProxy<TrayEvent>>> = Mutex::new(None);
+    static TRAY_LABELS: Mutex<TrayLabels> = Mutex::new(TrayLabels {
+        open: "Open DeepRust",
+        mode_cpu: "Mode: CPU",
+        mode_gpu: "Mode: GPU",
+        mode_psu: "Mode: PSU",
+        toggle_auto: "Toggle AUTO Cycle",
+        toggle_power: "Display ON / OFF",
+        quit: "Quit",
+    });
     static TRAY_ALIVE: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
@@ -120,6 +190,10 @@ mod imp {
         fn GetCurrentProcess() -> isize;
         fn SetPriorityClass(process: isize, class: u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+        fn GlobalFree(mem: isize) -> isize;
+        fn GlobalLock(mem: isize) -> *mut c_void;
+        fn GlobalUnlock(mem: isize) -> i32;
     }
 
     #[link(name = "user32")]
@@ -161,6 +235,18 @@ mod imp {
             hwnd: isize,
             rect: *const c_void,
         ) -> i32;
+        fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
+        fn OpenClipboard(hwnd: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: isize) -> isize;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: isize, dw_flags: u32) -> i32;
+        fn WTSUnRegisterSessionNotification(hwnd: isize) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -225,6 +311,22 @@ mod imp {
         }
     }
 
+    pub fn update_tray_labels(labels: TrayLabels) {
+        if let Ok(mut guard) = TRAY_LABELS.lock() {
+            *guard = labels;
+        }
+    }
+
+    unsafe fn register_hotkeys(hwnd: isize) {
+        let _ = RegisterHotKey(hwnd, HOTKEY_ID_POWER, HOTKEY_MODS, VK_D);
+        let _ = RegisterHotKey(hwnd, HOTKEY_ID_MODE, HOTKEY_MODS, VK_M);
+    }
+
+    unsafe fn unregister_hotkeys(hwnd: isize) {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_POWER);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_MODE);
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: isize,
         msg: u32,
@@ -254,11 +356,47 @@ mod imp {
                 }
                 0
             }
+            WM_SET_HOTKEYS => {
+                if wparam != 0 {
+                    register_hotkeys(hwnd);
+                } else {
+                    unregister_hotkeys(hwnd);
+                }
+                0
+            }
+            WM_HOTKEY => {
+                if wparam == HOTKEY_ID_POWER as usize {
+                    send_tray(TrayEvent::TogglePower);
+                } else if wparam == HOTKEY_ID_MODE as usize {
+                    send_tray(TrayEvent::CycleMode);
+                }
+                0
+            }
+            WM_POWERBROADCAST => {
+                match wparam {
+                    PBT_APMSUSPEND => send_tray(TrayEvent::SystemSleep),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        send_tray(TrayEvent::SystemWake)
+                    }
+                    _ => {}
+                }
+                1
+            }
+            WM_WTSSESSION_CHANGE => {
+                match wparam {
+                    WTS_SESSION_LOCK => send_tray(TrayEvent::SessionLock),
+                    WTS_SESSION_UNLOCK => send_tray(TrayEvent::SessionUnlock),
+                    _ => {}
+                }
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                unregister_hotkeys(hwnd);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
                 0
             }
@@ -271,24 +409,36 @@ mod imp {
         if menu == 0 {
             return;
         }
+        let labels = TRAY_LABELS
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| TrayLabels::default());
         let add = |id: usize, label: &str| {
             let w = wide_z(label);
             AppendMenuW(menu, MF_STRING, id, w.as_ptr());
         };
-        add(ID_SHOW, "Open DeepRust");
+        add(ID_SHOW, labels.open);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        add(ID_CPU, "Mode: CPU");
-        add(ID_GPU, "Mode: GPU");
-        add(ID_PSU, "Mode: PSU");
-        add(ID_AUTO, "Toggle AUTO Cycle");
-        add(ID_POWER, "Display ON / OFF");
+        add(ID_CPU, labels.mode_cpu);
+        add(ID_GPU, labels.mode_gpu);
+        add(ID_PSU, labels.mode_psu);
+        add(ID_AUTO, labels.toggle_auto);
+        add(ID_POWER, labels.toggle_power);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        add(ID_QUIT, "Quit");
+        add(ID_QUIT, labels.quit);
 
         let mut pt = Point { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
         PostMessageW(hwnd, 0, 0, 0);
         DestroyMenu(menu);
     }
@@ -299,7 +449,7 @@ mod imp {
     }
 
     impl TrayHandle {
-        pub fn start(proxy: EventLoopProxy<TrayEvent>) -> Option<Self> {
+        pub fn start(proxy: EventLoopProxy<TrayEvent>, hotkeys_enabled: bool) -> Option<Self> {
             if TRAY_ALIVE.swap(true, Ordering::SeqCst) {
                 return None;
             }
@@ -324,16 +474,18 @@ mod imp {
                 };
                 RegisterClassW(&wc);
                 let title = wide_z("DeepRustTray");
+                // Hidden top-level window (parent 0, WS_OVERLAPPED, not WS_VISIBLE) so Windows
+                // reliably delivers WM_POWERBROADCAST and WM_WTSSESSION_CHANGE.
                 let hwnd = CreateWindowExW(
                     0,
                     cls_name.as_ptr(),
                     title.as_ptr(),
+                    WS_OVERLAPPED,
                     0,
                     0,
                     0,
                     0,
                     0,
-                    HWND_MESSAGE,
                     0,
                     hinst,
                     ptr::null_mut(),
@@ -342,6 +494,11 @@ mod imp {
                     let _ = tx.send(0);
                     TRAY_ALIVE.store(false, Ordering::SeqCst);
                     return;
+                }
+
+                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+                if hotkeys_enabled {
+                    register_hotkeys(hwnd);
                 }
 
                 // Prefer embedded icon resource #1, fall back to default app icon.
@@ -389,6 +546,14 @@ mod imp {
                 join: Some(join),
             })
         }
+
+        pub fn set_hotkeys_enabled(&self, enabled: bool) {
+            if self.hwnd != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd, WM_SET_HOTKEYS, usize::from(enabled), 0);
+                }
+            }
+        }
     }
 
     impl Drop for TrayHandle {
@@ -402,6 +567,57 @@ mod imp {
                 let _ = j.join();
             }
         }
+    }
+
+    pub fn copy_to_clipboard(text: &str) -> bool {
+        let wide = wide_z(text);
+        let byte_len = wide.len().saturating_mul(mem::size_of::<u16>());
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return false;
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return false;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem == 0 {
+                CloseClipboard();
+                return false;
+            }
+            let locked = GlobalLock(hmem);
+            if locked.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), locked.cast::<u16>(), wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem) == 0 {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            // Ownership of `hmem` transfers to Windows on success.
+            CloseClipboard();
+            true
+        }
+    }
+
+    pub fn open_path_in_os(path: &Path) -> bool {
+        let op = wide_z("open");
+        let target = wide_z(&path.to_string_lossy());
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        rc > 32
     }
 
     pub fn is_elevated() -> bool {
@@ -447,7 +663,16 @@ mod imp {
         } else {
             params.as_ptr()
         };
-        let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), p_ptr, ptr::null(), 1) };
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                p_ptr,
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
         rc > 32
     }
 
@@ -585,17 +810,58 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::TrayEvent;
+    use super::{TrayEvent, TrayLabels};
     use std::fs;
-    use std::path::PathBuf;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use winit::event_loop::EventLoopProxy;
 
     pub struct TrayHandle;
 
     impl TrayHandle {
-        pub fn start(_proxy: EventLoopProxy<TrayEvent>) -> Option<Self> {
+        pub fn start(_proxy: EventLoopProxy<TrayEvent>, _hotkeys_enabled: bool) -> Option<Self> {
             None
         }
+
+        pub fn set_hotkeys_enabled(&self, _enabled: bool) {}
+    }
+
+    pub fn update_tray_labels(_labels: TrayLabels) {}
+
+    fn try_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.wait();
+                return false;
+            }
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+
+    pub fn copy_to_clipboard(text: &str) -> bool {
+        try_clipboard_cmd("wl-copy", &[], text)
+            || try_clipboard_cmd("xclip", &["-selection", "clipboard"], text)
+            || try_clipboard_cmd("xsel", &["--clipboard", "--input"], text)
+    }
+
+    pub fn open_path_in_os(path: &Path) -> bool {
+        Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
 
     pub fn apply_priority(fast: bool) {
@@ -610,11 +876,6 @@ mod imp {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = fast;
-    }
-
-    #[allow(dead_code)]
-    pub fn relaunch_elevated(_args: &str) -> bool {
-        false
     }
 
     fn desktop_path() -> Option<PathBuf> {
@@ -681,6 +942,9 @@ mod imp {
     }
 }
 
-pub use imp::{apply_priority, is_autostart_enabled, set_autostart, system_prefers_dark, TrayHandle};
+pub use imp::{
+    apply_priority, copy_to_clipboard, is_autostart_enabled, open_path_in_os, set_autostart,
+    system_prefers_dark, update_tray_labels, TrayHandle,
+};
 #[cfg(target_os = "windows")]
 pub use imp::relaunch_elevated;
