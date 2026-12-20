@@ -402,7 +402,7 @@ mod linux {
             let cpu_temp_c = self
                 .cpu_temp_path
                 .as_deref()
-                .and_then(|p| self.read_u64_file(p))
+                .and_then(read_u64_simple)
                 .map(|milli| (milli as f32) / 1000.0)
                 .unwrap_or(0.0);
             let cpu_power_w = self.read_cpu_power();
@@ -411,25 +411,25 @@ mod linux {
             let mut gpu_temp_c = self
                 .gpu_temp_path
                 .as_deref()
-                .and_then(|p| self.read_u64_file(p))
+                .and_then(read_u64_simple)
                 .map(|milli| (milli as f32) / 1000.0)
                 .unwrap_or(0.0);
             let mut gpu_usage_pct = self
                 .gpu_busy_path
                 .as_deref()
-                .and_then(|p| self.read_u64_file(p))
+                .and_then(read_u64_simple)
                 .map(|v| (v as f32).clamp(0.0, 100.0))
                 .unwrap_or(0.0);
             let mut gpu_power_w = self
                 .gpu_power_path
                 .as_deref()
-                .and_then(|p| self.read_u64_file(p))
+                .and_then(read_u64_simple)
                 .map(|uw| (uw as f32) / 1_000_000.0)
                 .unwrap_or(0.0);
             let mut gpu_clock_mhz = self
                 .gpu_freq_path
                 .as_deref()
-                .and_then(|p| self.read_u64_file(p))
+                .and_then(read_u64_simple)
                 .map(|hz| (hz as f32) / 1_000_000.0)
                 .or_else(|| self.gpu_sclk_path.as_deref().and_then(parse_active_sclk_mhz))
                 .unwrap_or(0.0);
@@ -456,7 +456,7 @@ mod linux {
             let (psu_power_w, psu_source) = match self
                 .psu_power_path
                 .as_deref()
-                .and_then(|p| self.read_u64_file(p))
+                .and_then(read_u64_simple)
             {
                 Some(uw) if uw > 0 => ((uw as f32) / 1_000_000.0, "hwmon-psu"),
                 _ => ((cpu_power_w + gpu_power_w).max(0.0), "est(cpu+gpu)"),
@@ -597,12 +597,6 @@ mod linux {
                 }
             }
             (max_khz as f32) / 1000.0
-        }
-
-        fn read_u64_file(&mut self, path: &Path) -> Option<u64> {
-            let mut f = File::open(path).ok()?;
-            let n = f.read(&mut self.buf).ok()?;
-            std::str::from_utf8(&self.buf[..n]).ok()?.trim().parse().ok()
         }
     }
 
