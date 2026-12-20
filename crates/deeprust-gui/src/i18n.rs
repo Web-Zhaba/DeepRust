@@ -8,6 +8,7 @@ pub enum ResolvedLang {
 }
 
 /// Match a POSIX/BCP-47 locale string prefix (e.g. `"ru_RU.UTF-8"`, `"zh-CN"`) to a supported language.
+#[cfg(any(not(target_os = "windows"), test))]
 pub fn detect_lang_from_locale_str(loc: &str) -> ResolvedLang {
     let norm = loc.trim().to_ascii_lowercase();
     if norm.starts_with("ru") {
@@ -118,6 +119,7 @@ pub struct Strings {
     pub sys_tray: &'static str,
     pub sys_prio: &'static str,
     pub prio_fast: &'static str,
+    #[allow(dead_code)]
     pub prio_norm: &'static str,
     pub row_theme: &'static str,
     pub theme_auto: &'static str,
@@ -134,6 +136,7 @@ pub struct Strings {
     pub row_device: &'static str,
     pub row_config_path: &'static str,
     pub row_log_path: &'static str,
+    #[allow(dead_code)]
     pub row_telemetry_mode: &'static str,
     pub mode_live: &'static str,
     pub mode_demo: &'static str,
