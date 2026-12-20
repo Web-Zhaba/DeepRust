@@ -12,13 +12,101 @@
 //! `restore_motherboard_control()`, switching back to BIOS control, or `Drop`.
 
 use crate::telemetry::FanReading;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_RAMP_STEP: u8 = 4;
 const DEMO_CHANNEL_COUNT: usize = 5;
 const MAX_CONFIG_CHANNELS: usize = 32;
+const INVALID_TEMP_DEBOUNCE: u8 = 3;
+const FAILSAFE_PWM_PCT: u8 = 90;
+const TEMP_HYSTERESIS_C: f32 = 2.0;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Nuvoton NCT677x/NCT679x Super I/O control register banks for FAN1..FAN7.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const FAN_CTRL_BANKS: [u8; 7] = [0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0B];
+
+/// Nuvoton NCT677x/NCT679x live PWM output registers in bank `0x00` for FAN1..FAN7.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const FAN_PWM_OUT_REG: [u8; 7] = [0x01, 0x03, 0x11, 0x13, 0x15, 0x17, 0x29];
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn nuvoton_ctrl_bank(channel_idx: usize) -> Option<u8> {
+    FAN_CTRL_BANKS.get(channel_idx).copied()
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn nuvoton_pwm_out_reg(channel_idx: usize) -> Option<u8> {
+    FAN_PWM_OUT_REG.get(channel_idx).copied()
+}
+
+fn is_valid_cpu_temp(temp_c: f32) -> bool {
+    temp_c.is_finite() && temp_c > 0.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TempAction {
+    Control(f32),
+    Hold,
+    Failsafe,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TempGuard {
+    effective_temp_c: Option<f32>,
+    invalid_streak: u8,
+}
+
+impl TempGuard {
+    fn reset(&mut self) {
+        self.effective_temp_c = None;
+        self.invalid_streak = 0;
+    }
+
+    fn step(&mut self, raw_temp_c: f32, deadband_c: f32) -> TempAction {
+        if !is_valid_cpu_temp(raw_temp_c) {
+            self.invalid_streak = self.invalid_streak.saturating_add(1);
+            if self.invalid_streak >= INVALID_TEMP_DEBOUNCE {
+                self.effective_temp_c = None;
+                return TempAction::Failsafe;
+            }
+            return TempAction::Hold;
+        }
+        self.invalid_streak = 0;
+        let eff = match self.effective_temp_c {
+            None => raw_temp_c,
+            Some(prev) if raw_temp_c >= prev => raw_temp_c,
+            Some(prev) if prev - raw_temp_c >= deadband_c => raw_temp_c,
+            Some(prev) => prev,
+        };
+        self.effective_temp_c = Some(eff);
+        TempAction::Control(eff)
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn install_emergency_panic_hook() {
+    static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            emergency_restore_all();
+            prev(info);
+        }));
+    });
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn emergency_restore_all() {
+    #[cfg(target_os = "windows")]
+    win_backend::emergency_restore();
+    #[cfg(target_os = "linux")]
+    linux_backend::emergency_restore();
+}
 
 // ---------------------------------------------------------------------------
 // Data model & Curve Engine
@@ -152,16 +240,33 @@ pub fn evaluate_curve(points: &[CurvePoint], temp_c: f32) -> u8 {
     };
     sorted.sort_unstable_by_key(|p| (p.temp_c, p.pwm_pct));
 
-    let last = sorted[sorted.len() - 1];
-    if temp_c >= last.temp_c as f32 {
-        return last.pwm_pct.min(100);
+    // Deduplicate identical temp_c points by keeping the highest PWM among ties so every
+    // boundary (first, interior, last) behaves consistently and never under-cools.
+    let mut unique_len = 0usize;
+    for i in 0..sorted.len() {
+        let pt = CurvePoint::new(sorted[i].temp_c, sorted[i].pwm_pct.min(100));
+        if unique_len > 0 && sorted[unique_len - 1].temp_c == pt.temp_c {
+            sorted[unique_len - 1].pwm_pct = sorted[unique_len - 1].pwm_pct.max(pt.pwm_pct);
+        } else {
+            sorted[unique_len] = pt;
+            unique_len += 1;
+        }
     }
-    let first = sorted[0];
-    if temp_c <= first.temp_c as f32 {
-        return first.pwm_pct.min(100);
+    let curve = &sorted[..unique_len];
+    if curve.len() == 1 {
+        return curve[0].pwm_pct;
     }
 
-    for pair in sorted.windows(2) {
+    let last = curve[curve.len() - 1];
+    if temp_c >= last.temp_c as f32 {
+        return last.pwm_pct;
+    }
+    let first = curve[0];
+    if temp_c <= first.temp_c as f32 {
+        return first.pwm_pct;
+    }
+
+    for pair in curve.windows(2) {
         let a = pair[0];
         let b = pair[1];
         let ta = a.temp_c as f32;
@@ -169,16 +274,16 @@ pub fn evaluate_curve(points: &[CurvePoint], temp_c: f32) -> u8 {
         if temp_c <= tb {
             let span = tb - ta;
             if span <= 0.0 {
-                return b.pwm_pct.min(100);
+                return a.pwm_pct.max(b.pwm_pct);
             }
-            let pa = a.pwm_pct.min(100) as f32;
-            let pb = b.pwm_pct.min(100) as f32;
+            let pa = a.pwm_pct as f32;
+            let pb = b.pwm_pct as f32;
             let t = (temp_c - ta) / span;
             return (pa + (pb - pa) * t).round().clamp(0.0, 100.0) as u8;
         }
     }
 
-    last.pwm_pct.min(100)
+    last.pwm_pct
 }
 
 const fn ramp_rate_pct_per_sec(step: u8) -> Option<f32> {
@@ -300,7 +405,7 @@ impl FanControlConfig {
     pub fn default_path() -> PathBuf {
         #[cfg(target_os = "windows")]
         {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
                 return PathBuf::from(appdata).join("DeepRust").join("fans.toml");
             }
             PathBuf::from("fans.toml")
@@ -308,9 +413,12 @@ impl FanControlConfig {
         #[cfg(not(target_os = "windows"))]
         {
             if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-                return PathBuf::from(xdg).join("deeprust").join("fans.toml");
+                let p = PathBuf::from(xdg);
+                if p.is_absolute() {
+                    return p.join("deeprust").join("fans.toml");
+                }
             }
-            if let Some(home) = std::env::var_os("HOME") {
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
                 return PathBuf::from(home)
                     .join(".config")
                     .join("deeprust")
@@ -328,14 +436,35 @@ impl FanControlConfig {
         }
     }
 
-    /// Save fan config to `path`, creating parent directories if needed.
+    /// Atomically save fan config to `path` (temp file + `sync_all` + `rename`), creating parent
+    /// directories if needed.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                fs::create_dir_all(p)?;
+                p
             }
+            _ => Path::new("."),
+        };
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("fans.toml");
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
+        let content = self.to_toml();
+
+        let write_res = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        fs::write(path, self.to_toml())
+        write_res
     }
 
     /// Parse the flat key-value `fans.toml` format without external dependencies.
@@ -459,20 +588,28 @@ impl FanControlConfig {
         out
     }
 
-    /// Return a mutable reference to the channel with `index`, creating defaults up to `index` if absent.
+    /// Return a mutable reference to the channel with `index`, creating defaults up to `index`
+    /// if absent. Indices at or above `MAX_CONFIG_CHANNELS` are clamped to `MAX_CONFIG_CHANNELS - 1`.
     pub fn ensure_channel(&mut self, index: usize) -> &mut FanChannelConfig {
-        if let Some(pos) = self.channels.iter().position(|c| c.index == index) {
+        let clamped = index.min(MAX_CONFIG_CHANNELS - 1);
+        if let Some(pos) = self.channels.iter().position(|c| c.index == clamped) {
             return &mut self.channels[pos];
         }
-        for i in 0..=index {
-            if !self.channels.iter().any(|c| c.index == i) {
+        let mut present = [false; MAX_CONFIG_CHANNELS];
+        for c in &self.channels {
+            if c.index < MAX_CONFIG_CHANNELS {
+                present[c.index] = true;
+            }
+        }
+        for (i, is_present) in present.iter().enumerate().take(clamped + 1) {
+            if !is_present {
                 self.channels.push(FanChannelConfig::default_for(i));
             }
         }
         let pos = self
             .channels
             .iter()
-            .position(|c| c.index == index)
+            .position(|c| c.index == clamped)
             .expect("channel was just inserted");
         &mut self.channels[pos]
     }
@@ -536,6 +673,27 @@ fn unquote_toml(raw: &str) -> String {
             match chars.next() {
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if hex.len() == 4 {
+                        if let Some(decoded) =
+                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                        {
+                            out.push(decoded);
+                            continue;
+                        }
+                    }
+                    out.push_str("\\u");
+                    out.push_str(&hex);
+                }
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -550,7 +708,21 @@ fn unquote_toml(raw: &str) -> String {
 }
 
 fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7F' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn parse_bool(s: &str, default: bool) -> bool {
@@ -613,7 +785,9 @@ fn raw_to_pct(raw: u8) -> u8 {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn pct_to_raw(pct: u8) -> u8 {
-    ((pct.min(100) as f32) * 255.0 / 100.0).round().clamp(0.0, 255.0) as u8
+    ((pct.min(100) as f32) * 255.0 / 100.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 // ---------------------------------------------------------------------------
@@ -643,6 +817,7 @@ struct DemoBackend {
     current_pwm: [f32; DEMO_CHANNEL_COUNT],
     saved_bios_pwm: [Option<u8>; DEMO_CHANNEL_COUNT],
     manual_active: bool,
+    temp_guard: TempGuard,
 }
 
 impl DemoBackend {
@@ -651,11 +826,12 @@ impl DemoBackend {
             current_pwm: [39.0; DEMO_CHANNEL_COUNT],
             saved_bios_pwm: [None; DEMO_CHANNEL_COUNT],
             manual_active: false,
+            temp_guard: TempGuard::default(),
         }
     }
 
     fn simulated_bios_pwm(cpu_temp_c: f32) -> u8 {
-        let t = if cpu_temp_c.is_finite() {
+        let t = if is_valid_cpu_temp(cpu_temp_c) {
             cpu_temp_c
         } else {
             52.0
@@ -676,13 +852,20 @@ impl DemoBackend {
         }
     }
 
-    fn update(&mut self, cfg: &FanControlConfig, cpu_temp_c: f32, dt_secs: f32) -> Vec<FanChannelState> {
+    fn update(
+        &mut self,
+        cfg: &FanControlConfig,
+        cpu_temp_c: f32,
+        dt_secs: f32,
+    ) -> Vec<FanChannelState> {
         let bios_pwm = Self::simulated_bios_pwm(cpu_temp_c);
-        if cfg.motherboard_control {
+        let temp_action = if cfg.motherboard_control {
             self.restore_motherboard_control();
+            TempAction::Control(cpu_temp_c)
         } else {
             self.manual_active = true;
-        }
+            self.temp_guard.step(cpu_temp_c, TEMP_HYSTERESIS_C)
+        };
 
         let mut states = Vec::with_capacity(DEMO_CHANNEL_COUNT);
         for i in 0..DEMO_CHANNEL_COUNT {
@@ -691,29 +874,33 @@ impl DemoBackend {
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| format!("Fan #{}", i + 1));
 
-            let pwm_pct = if cfg.motherboard_control {
-                self.current_pwm[i] = bios_pwm as f32;
-                bios_pwm
-            } else {
+            let pwm_pct = if let Some(c) = ch_cfg.filter(|_| !cfg.motherboard_control) {
                 if self.saved_bios_pwm[i].is_none() {
                     self.saved_bios_pwm[i] = Some(bios_pwm);
                 }
-                let (target, ramp_up, ramp_down) = if let Some(c) = ch_cfg {
-                    (
-                        evaluate_curve(&c.active_curve(), cpu_temp_c),
-                        c.ramp_up,
-                        c.ramp_down,
-                    )
-                } else {
-                    (
-                        evaluate_curve(&FanPreset::Standard.preset_curve(), cpu_temp_c),
-                        2,
-                        2,
-                    )
+                let next = match temp_action {
+                    TempAction::Hold => self.current_pwm[i],
+                    TempAction::Failsafe => FAILSAFE_PWM_PCT as f32,
+                    TempAction::Control(eff_temp) => {
+                        let target = evaluate_curve(&c.active_curve(), eff_temp);
+                        apply_smoothness(
+                            self.current_pwm[i],
+                            target,
+                            c.ramp_up,
+                            c.ramp_down,
+                            dt_secs,
+                        )
+                    }
                 };
-                let next = apply_smoothness(self.current_pwm[i], target, ramp_up, ramp_down, dt_secs);
                 self.current_pwm[i] = next;
                 next.round().clamp(0.0, 100.0) as u8
+            } else {
+                if let Some(saved) = self.saved_bios_pwm[i].take() {
+                    self.current_pwm[i] = saved as f32;
+                } else {
+                    self.current_pwm[i] = bios_pwm as f32;
+                }
+                bios_pwm
             };
 
             states.push(FanChannelState {
@@ -729,6 +916,7 @@ impl DemoBackend {
 
     fn restore_motherboard_control(&mut self) {
         self.manual_active = false;
+        self.temp_guard.reset();
         for (i, slot) in self.saved_bios_pwm.iter_mut().enumerate() {
             if let Some(bios_pwm) = slot.take() {
                 self.current_pwm[i] = bios_pwm as f32;
@@ -891,200 +1079,123 @@ fn fallback_states(cfg: &FanControlConfig, external_fans: &[FanReading]) -> Vec<
 #[cfg(target_os = "windows")]
 mod win_backend {
     use super::{
-        apply_smoothness, evaluate_curve, pct_to_raw, raw_to_pct, FanChannelState,
-        FanControlConfig, FanControllerStatus,
+        apply_smoothness, evaluate_curve, install_emergency_panic_hook, nuvoton_ctrl_bank,
+        nuvoton_pwm_out_reg, pct_to_raw, raw_to_pct, FanChannelState, FanControlConfig,
+        FanControllerStatus, TempAction, TempGuard, FAILSAFE_PWM_PCT, TEMP_HYSTERESIS_C,
     };
-    use std::ffi::{c_char, c_void};
-    use std::fs;
-    use std::mem;
-    use std::path::PathBuf;
-    use std::ptr;
+    use crate::logger::log_warn;
+    use crate::win_util::{LpcIoAccess, LpcIoOpenError, SharedLpcIo, MAX_NUVOTON_FANS};
+    use std::sync::{Arc, Mutex, Weak};
 
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_ABANDONED: u32 = 0x80;
-    const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
-    const MAX_NUVOTON_FANS: usize = 7;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut c_void;
-        fn FreeLibrary(module: *mut c_void) -> i32;
-        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-        fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
-        fn ReleaseMutex(handle: *mut c_void) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
+    struct EmergencyWinState {
+        lpc: Weak<SharedLpcIo>,
+        saved_modes: [Option<u8>; MAX_NUVOTON_FANS],
     }
 
-    type PawnOpenFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-    type PawnLoadFn = unsafe extern "system" fn(*mut c_void, *const u8, usize) -> i32;
-    type PawnExecFn = unsafe extern "system" fn(
-        *mut c_void,
-        *const c_char,
-        *const u64,
-        usize,
-        *mut u64,
-        usize,
-        *mut usize,
-    ) -> i32;
-    type PawnCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    static EMERGENCY_WIN: Mutex<Option<EmergencyWinState>> = Mutex::new(None);
 
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    unsafe fn load_lib(name: &str) -> *mut c_void {
-        let w = wide_z(name);
-        LoadLibraryW(w.as_ptr())
-    }
-
-    unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
-        debug_assert_eq!(name.last().copied(), Some(0));
-        let p = GetProcAddress(lib, name.as_ptr() as *const c_char);
-        if p.is_null() {
-            return None;
-        }
-        Some(mem::transmute_copy::<*mut c_void, T>(&p))
-    }
-
-    fn find_pawnio_module(name: &str) -> Option<PathBuf> {
-        let mut dirs = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(p) = exe.parent() {
-                dirs.push(p.join("pawnio"));
+    fn sync_emergency(lpc: &Arc<SharedLpcIo>, saved_modes: &[Option<u8>; MAX_NUVOTON_FANS]) {
+        if let Ok(mut slot) = EMERGENCY_WIN.try_lock() {
+            if saved_modes.iter().any(Option::is_some) {
+                *slot = Some(EmergencyWinState {
+                    lpc: Arc::downgrade(lpc),
+                    saved_modes: *saved_modes,
+                });
+            } else {
+                *slot = None;
             }
         }
-        if let Ok(pd) = std::env::var("ProgramData") {
-            dirs.push(PathBuf::from(pd).join("deeprust").join("pawnio"));
-        }
-        if let Ok(ad) = std::env::var("APPDATA") {
-            dirs.push(PathBuf::from(ad).join("DeepRust").join("pawnio"));
-        }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            let base = PathBuf::from(pf).join("PawnIO");
-            dirs.push(base.join("modules"));
-            dirs.push(base);
-        }
-        dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
     }
 
-    struct ScopedMutex(*mut c_void, bool);
-
-    impl ScopedMutex {
-        fn lock(handle: *mut c_void, timeout_ms: u32) -> Self {
-            if handle.is_null() {
-                return Self(ptr::null_mut(), false);
-            }
-            let rc = unsafe { WaitForSingleObject(handle, timeout_ms) };
-            let acquired = rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED;
-            Self(handle, acquired)
-        }
-
-        fn is_acquired_or_absent(&self) -> bool {
-            self.0.is_null() || self.1
-        }
-    }
-
-    impl Drop for ScopedMutex {
-        fn drop(&mut self) {
-            if self.1 && !self.0.is_null() {
-                unsafe {
-                    ReleaseMutex(self.0);
+    pub(super) fn emergency_restore() {
+        let Ok(mut slot) = EMERGENCY_WIN.try_lock() else {
+            return;
+        };
+        let Some(mut state) = slot.take() else {
+            return;
+        };
+        let Some(lpc) = state.lpc.upgrade() else {
+            return;
+        };
+        let _ = lpc.try_with_locked(|io| {
+            for (i, slot) in state
+                .saved_modes
+                .iter_mut()
+                .enumerate()
+                .take(lpc.pwm_count.min(MAX_NUVOTON_FANS))
+            {
+                if let Some(orig_mode) = *slot {
+                    if let Some(bank) = nuvoton_ctrl_bank(i) {
+                        if io.select_bank(bank) && io.write_reg(0x02, orig_mode) {
+                            *slot = None;
+                        }
+                    }
                 }
             }
-        }
+        });
     }
 
     pub struct PawnIoFanBackend {
-        lib: *mut c_void,
-        handle: *mut c_void,
-        isa_mutex: *mut c_void,
-        exec: PawnExecFn,
-        close: PawnCloseFn,
-        hwm_base: u16,
-        fan_count: usize,
+        lpc: Arc<SharedLpcIo>,
         saved_modes: [Option<u8>; MAX_NUVOTON_FANS],
         current_pwm: [f32; MAX_NUVOTON_FANS],
         pwm_initialized: [bool; MAX_NUVOTON_FANS],
         last_good_rpm: [u32; MAX_NUVOTON_FANS],
         miss_count: [u8; MAX_NUVOTON_FANS],
+        temp_guard: TempGuard,
     }
-
-    // SAFETY: `lib`, `handle`, and `isa_mutex` are exclusively owned behind `&mut self`,
-    // and the named ISA mutex is only ever acquired and released within a single synchronous call.
-    unsafe impl Send for PawnIoFanBackend {}
 
     impl PawnIoFanBackend {
         pub fn open() -> (Option<Self>, FanControllerStatus) {
-            let Some(mod_path) = find_pawnio_module("LpcIO.bin") else {
-                return (
-                    None,
-                    FanControllerStatus {
-                        backend_name: "pawnio-lpcio",
-                        available: false,
-                        needs_admin: false,
-                        note: "PawnIO LpcIO.bin module not found".to_string(),
-                    },
-                );
-            };
-            let Ok(blob) = fs::read(&mod_path) else {
-                return (
-                    None,
-                    FanControllerStatus {
-                        backend_name: "pawnio-lpcio",
-                        available: false,
-                        needs_admin: false,
-                        note: format!("Failed to read {}", mod_path.display()),
-                    },
-                );
-            };
-            if blob.is_empty() {
-                return (
-                    None,
-                    FanControllerStatus {
-                        backend_name: "pawnio-lpcio",
-                        available: false,
-                        needs_admin: false,
-                        note: "PawnIO LpcIO.bin module is empty".to_string(),
-                    },
-                );
-            }
-
-            let dll_candidates = [
-                std::env::var("ProgramFiles")
-                    .ok()
-                    .map(|pf| format!(r"{pf}\PawnIO\PawnIOLib.dll")),
-                Some("PawnIOLib.dll".to_string()),
-            ];
-
-            unsafe {
-                let mut lib: *mut c_void = ptr::null_mut();
-                for cand in dll_candidates.into_iter().flatten() {
-                    let h = load_lib(&cand);
-                    if !h.is_null() {
-                        lib = h;
-                        break;
-                    }
-                }
-                if lib.is_null() {
+            let lpc = match SharedLpcIo::open_shared() {
+                Ok(s) => s,
+                Err(LpcIoOpenError::ModuleNotFound) => {
                     return (
                         None,
                         FanControllerStatus {
                             backend_name: "pawnio-lpcio",
                             available: false,
                             needs_admin: false,
-                            note: "PawnIOLib.dll not found (install PawnIO driver)".to_string(),
+                            note: "PawnIO LpcIO.bin module not found in %ProgramFiles%\\PawnIO"
+                                .to_string(),
                         },
                     );
                 }
-
-                let (Some(open), Some(load), Some(exec), Some(close)) = (
-                    load_sym::<PawnOpenFn>(lib, b"pawnio_open\0"),
-                    load_sym::<PawnLoadFn>(lib, b"pawnio_load\0"),
-                    load_sym::<PawnExecFn>(lib, b"pawnio_execute\0"),
-                    load_sym::<PawnCloseFn>(lib, b"pawnio_close\0"),
-                ) else {
-                    FreeLibrary(lib);
+                Err(LpcIoOpenError::ModuleReadFailed(p)) => {
+                    return (
+                        None,
+                        FanControllerStatus {
+                            backend_name: "pawnio-lpcio",
+                            available: false,
+                            needs_admin: false,
+                            note: format!("Failed to read {}", p.display()),
+                        },
+                    );
+                }
+                Err(LpcIoOpenError::ModuleEmpty) => {
+                    return (
+                        None,
+                        FanControllerStatus {
+                            backend_name: "pawnio-lpcio",
+                            available: false,
+                            needs_admin: false,
+                            note: "PawnIO LpcIO.bin module is empty".to_string(),
+                        },
+                    );
+                }
+                Err(LpcIoOpenError::DllNotFound) => {
+                    return (
+                        None,
+                        FanControllerStatus {
+                            backend_name: "pawnio-lpcio",
+                            available: false,
+                            needs_admin: false,
+                            note: "PawnIOLib.dll not found in %ProgramFiles%\\PawnIO (install PawnIO driver)"
+                                .to_string(),
+                        },
+                    );
+                }
+                Err(LpcIoOpenError::MissingExports) => {
                     return (
                         None,
                         FanControllerStatus {
@@ -1094,34 +1205,34 @@ mod win_backend {
                             note: "PawnIOLib.dll is missing expected exports".to_string(),
                         },
                     );
-                };
-
-                let mut handle: *mut c_void = ptr::null_mut();
-                let hr = open(&mut handle);
-                if hr != 0 || handle.is_null() {
-                    FreeLibrary(lib);
-                    let note = if hr == E_ACCESSDENIED {
-                        "PawnIO requires Administrator privileges for fan control".to_string()
-                    } else {
-                        format!(
-                            "PawnIO LpcIO open failed (hr=0x{:08X}); Administrator privileges may be required",
-                            hr as u32
-                        )
-                    };
+                }
+                Err(LpcIoOpenError::AccessDenied) => {
                     return (
                         None,
                         FanControllerStatus {
                             backend_name: "pawnio-lpcio",
                             available: false,
                             needs_admin: true,
-                            note,
+                            note: "PawnIO requires Administrator privileges for fan control"
+                                .to_string(),
                         },
                     );
                 }
-
-                if load(handle, blob.as_ptr(), blob.len()) != 0 {
-                    let _ = close(handle);
-                    FreeLibrary(lib);
+                Err(LpcIoOpenError::OpenFailed(hr)) => {
+                    return (
+                        None,
+                        FanControllerStatus {
+                            backend_name: "pawnio-lpcio",
+                            available: false,
+                            needs_admin: true,
+                            note: format!(
+                                "PawnIO LpcIO open failed (hr=0x{:08X}); Administrator privileges may be required",
+                                hr as u32
+                            ),
+                        },
+                    );
+                }
+                Err(LpcIoOpenError::ModuleLoadFailed) => {
                     return (
                         None,
                         FanControllerStatus {
@@ -1132,47 +1243,20 @@ mod win_backend {
                         },
                     );
                 }
-
-                let mtx_name = wide_z(r"Global\Access_ISABUS.HTP.Method");
-                let isa_mutex = CreateMutexW(ptr::null_mut(), 0, mtx_name.as_ptr());
-
-                let mut backend = Self {
-                    lib,
-                    handle,
-                    isa_mutex,
-                    exec,
-                    close,
-                    hwm_base: 0,
-                    fan_count: 0,
-                    saved_modes: [None; MAX_NUVOTON_FANS],
-                    current_pwm: [0.0; MAX_NUVOTON_FANS],
-                    pwm_initialized: [false; MAX_NUVOTON_FANS],
-                    last_good_rpm: [0; MAX_NUVOTON_FANS],
-                    miss_count: [0; MAX_NUVOTON_FANS],
-                };
-
-                let found = {
-                    let guard = ScopedMutex::lock(backend.isa_mutex, 150);
-                    if guard.is_acquired_or_absent() {
-                        backend.probe_nuvoton()
-                    } else {
-                        false
-                    }
-                };
-
-                if found {
-                    let status = FanControllerStatus {
-                        backend_name: "pawnio-lpcio",
-                        available: true,
-                        needs_admin: false,
-                        note: format!(
-                            "Nuvoton Super I/O ({} channels, HWM 0x{:04X})",
-                            backend.fan_count, backend.hwm_base
-                        ),
-                    };
-                    (Some(backend), status)
-                } else {
-                    (
+                Err(LpcIoOpenError::MutexUnavailable(needs_admin)) => {
+                    return (
+                        None,
+                        FanControllerStatus {
+                            backend_name: "pawnio-lpcio",
+                            available: false,
+                            needs_admin,
+                            note: "Unable to create/open Global\\Access_ISABUS.HTP.Method mutex"
+                                .to_string(),
+                        },
+                    );
+                }
+                Err(LpcIoOpenError::NoSupportedChip) => {
+                    return (
                         None,
                         FanControllerStatus {
                             backend_name: "pawnio-lpcio",
@@ -1181,143 +1265,79 @@ mod win_backend {
                             note: "No supported Nuvoton NCT677x/NCT679x Super I/O chip detected"
                                 .to_string(),
                         },
-                    )
+                    );
                 }
-            }
-        }
-
-        unsafe fn exec_n(&self, fn_name: &[u8], args: &[u64], want_out: bool) -> Option<u64> {
-            let mut out = 0u64;
-            let mut ret = 0usize;
-            let in_ptr = if args.is_empty() {
-                ptr::null()
-            } else {
-                args.as_ptr()
             };
-            let out_ptr = if want_out { &mut out } else { ptr::null_mut() };
-            let rc = (self.exec)(
-                self.handle,
-                fn_name.as_ptr() as *const c_char,
-                in_ptr,
-                args.len(),
-                out_ptr,
-                usize::from(want_out),
-                &mut ret,
-            );
-            if rc == 0 {
-                Some(out)
+
+            let status = FanControllerStatus {
+                backend_name: "pawnio-lpcio",
+                available: true,
+                needs_admin: false,
+                note: format!(
+                    "Nuvoton Super I/O 0x{:02X} ({} fan / {} PWM channels, HWM 0x{:04X})",
+                    lpc.chip_id, lpc.fan_count, lpc.pwm_count, lpc.hwm_base
+                ),
+            };
+            let backend = Self {
+                lpc,
+                saved_modes: [None; MAX_NUVOTON_FANS],
+                current_pwm: [0.0; MAX_NUVOTON_FANS],
+                pwm_initialized: [false; MAX_NUVOTON_FANS],
+                last_good_rpm: [0; MAX_NUVOTON_FANS],
+                miss_count: [0; MAX_NUVOTON_FANS],
+                temp_guard: TempGuard::default(),
+            };
+            (Some(backend), status)
+        }
+
+        fn restore_channel_locked(
+            saved_modes: &mut [Option<u8>; MAX_NUVOTON_FANS],
+            io: &LpcIoAccess<'_>,
+            i: usize,
+        ) -> bool {
+            let Some(orig_mode) = saved_modes[i] else {
+                return true;
+            };
+            let Some(bank) = nuvoton_ctrl_bank(i) else {
+                log_warn(&format!(
+                    "fan_control: channel index {i} exceeds Nuvoton FAN_CTRL_BANKS"
+                ));
+                return false;
+            };
+            let ok = io.select_bank(bank) && io.write_reg(0x02, orig_mode);
+            if ok {
+                saved_modes[i] = None;
             } else {
-                None
+                log_warn(&format!(
+                    "fan_control: failed to restore Nuvoton fan{} (bank 0x{bank:02X}, mode 0x{orig_mode:02X})",
+                    i + 1
+                ));
             }
+            ok
         }
 
-        unsafe fn pio_inb(&self, port: u16) -> Option<u8> {
-            self.exec_n(b"ioctl_pio_inb\0", &[port as u64], true)
-                .map(|v| (v & 0xFF) as u8)
-        }
-
-        unsafe fn pio_outb(&self, port: u16, val: u8) -> bool {
-            self.exec_n(b"ioctl_pio_outb\0", &[port as u64, val as u64], false)
-                .is_some()
-        }
-
-        unsafe fn sio_inb(&self, reg: u8) -> Option<u8> {
-            self.exec_n(b"ioctl_superio_inb\0", &[reg as u64], true)
-                .map(|v| (v & 0xFF) as u8)
-        }
-
-        unsafe fn sio_outb(&self, reg: u8, val: u8) {
-            let _ = self.exec_n(b"ioctl_superio_outb\0", &[reg as u64, val as u64], false);
-        }
-
-        unsafe fn select_bank(&self, addr: u16, data: u16, bank: u8) -> bool {
-            self.pio_outb(addr, 0x4E) && self.pio_outb(data, bank)
-        }
-
-        unsafe fn read_reg(&self, addr: u16, data: u16, reg: u8) -> Option<u8> {
-            if !self.pio_outb(addr, reg) {
-                return None;
-            }
-            self.pio_inb(data)
-        }
-
-        unsafe fn write_reg(&self, addr: u16, data: u16, reg: u8, val: u8) -> bool {
-            self.pio_outb(addr, reg) && self.pio_outb(data, val)
-        }
-
-        unsafe fn probe_nuvoton(&mut self) -> bool {
-            for (slot, port) in [(0u64, 0x2Eu16), (1u64, 0x4Eu16)] {
-                if self.exec_n(b"ioctl_select_slot\0", &[slot], false).is_none() {
-                    continue;
-                }
-                // Nuvoton/Winbond extended function entry sequence.
-                let _ = self.pio_outb(port, 0x87);
-                let _ = self.pio_outb(port, 0x87);
-                let hi = self.sio_inb(0x20).unwrap_or(0);
-                let lo = self.sio_inb(0x21).unwrap_or(0);
-                let supported = matches!(
-                    hi,
-                    0xC3 | 0xC5 | 0xC8 | 0xC9 | 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8
-                );
-                if supported
-                    && lo != 0xFF
-                    && self.exec_n(b"ioctl_find_bars\0", &[], false).is_some()
-                {
-                    self.sio_outb(0x07, 0x0B); // LDN 0x0B = Hardware Monitor
-                    let b_hi = self.sio_inb(0x60).unwrap_or(0) as u16;
-                    let b_lo = self.sio_inb(0x61).unwrap_or(0) as u16;
-                    let bar = ((b_hi << 8) | b_lo) & 0xFFF8;
-                    let _ = self.pio_outb(port, 0xAA);
-                    if bar >= 0x100 {
-                        self.hwm_base = bar;
-                        self.fan_count = if matches!(hi, 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8) {
-                            7
-                        } else {
-                            5
-                        };
-                        return true;
-                    }
-                    continue;
-                }
-                let _ = self.pio_outb(port, 0xAA);
-            }
-            false
-        }
-
-        unsafe fn restore_channel_locked(&mut self, addr: u16, data: u16, i: usize) {
-            if let Some(orig_mode) = self.saved_modes[i] {
-                if self.select_bank(addr, data, (i + 1) as u8) {
-                    let _ = self.write_reg(addr, data, 0x02, orig_mode);
-                }
-                self.saved_modes[i] = None;
-            }
-        }
-
-        fn restore_with_timeout(&mut self, timeout_ms: u32) {
-            if self.hwm_base < 0x100 || !self.saved_modes.iter().any(Option::is_some) {
+        fn restore_with_timeout(&mut self, total_ms: u32, step_ms: u32) {
+            if self.lpc.hwm_base < 0x100 || !self.saved_modes.iter().any(Option::is_some) {
                 return;
             }
-            unsafe {
-                let guard = ScopedMutex::lock(self.isa_mutex, timeout_ms);
-                if !guard.is_acquired_or_absent() {
-                    return;
+            let pwm_count = self.lpc.pwm_count.min(MAX_NUVOTON_FANS);
+            let saved_modes = &mut self.saved_modes;
+            let locked = self.lpc.with_locked(total_ms, step_ms, |io| {
+                for i in 0..pwm_count {
+                    Self::restore_channel_locked(saved_modes, io, i);
                 }
-                let addr = self.hwm_base + 5;
-                let data = self.hwm_base + 6;
-                let old_bank = self.read_reg(addr, data, 0x4E);
-
-                for i in 0..self.fan_count {
-                    self.restore_channel_locked(addr, data, i);
-                }
-
-                if let Some(b) = old_bank {
-                    let _ = self.select_bank(addr, data, b);
-                }
+            });
+            if locked.is_none() {
+                log_warn(&format!(
+                    "fan_control: timed out acquiring ISA mutex after {total_ms}ms during restore"
+                ));
             }
+            self.temp_guard.reset();
+            sync_emergency(&self.lpc, &self.saved_modes);
         }
 
         pub fn restore_motherboard_control(&mut self) {
-            self.restore_with_timeout(80);
+            self.restore_with_timeout(250, 50);
         }
 
         pub fn update(
@@ -1326,47 +1346,41 @@ mod win_backend {
             cpu_temp_c: f32,
             dt_secs: f32,
         ) -> Vec<FanChannelState> {
-            let mut out = Vec::with_capacity(self.fan_count);
-            if self.hwm_base < 0x100 || self.fan_count == 0 {
+            let fan_count = self.lpc.fan_count.min(MAX_NUVOTON_FANS);
+            let pwm_count = self.lpc.pwm_count.min(MAX_NUVOTON_FANS);
+            let mut out = Vec::with_capacity(fan_count);
+            if self.lpc.hwm_base < 0x100 || fan_count == 0 {
                 return out;
             }
 
-            unsafe {
-                let guard = ScopedMutex::lock(self.isa_mutex, 80);
-                if !guard.is_acquired_or_absent() {
-                    for i in 0..self.fan_count {
-                        let name = cfg
-                            .channel_by_index(i)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|| format!("Fan #{}", i + 1));
-                        out.push(FanChannelState {
-                            index: i,
-                            name,
-                            rpm: self.last_good_rpm[i],
-                            pwm_pct: self.current_pwm[i].round().clamp(0.0, 100.0) as u8,
-                            controllable: true,
-                        });
-                    }
-                    return out;
-                }
+            let temp_action = if cfg.motherboard_control {
+                self.temp_guard.reset();
+                TempAction::Control(cpu_temp_c)
+            } else {
+                self.temp_guard.step(cpu_temp_c, TEMP_HYSTERESIS_C)
+            };
 
-                let addr = self.hwm_base + 5;
-                let data = self.hwm_base + 6;
-                let old_bank = self.read_reg(addr, data, 0x4E);
+            let saved_modes = &mut self.saved_modes;
+            let current_pwm = &mut self.current_pwm;
+            let pwm_initialized = &mut self.pwm_initialized;
+            let last_good_rpm = &mut self.last_good_rpm;
+            let miss_count = &mut self.miss_count;
+            let mut took_over_any = false;
 
+            let updated = self.lpc.with_locked(80, 0, |io| {
                 // Read live RPMs from bank 4.
                 let mut rpms = [0u32; MAX_NUVOTON_FANS];
-                if self.select_bank(addr, data, 4) {
-                    for (i, slot) in rpms.iter_mut().enumerate().take(self.fan_count) {
+                if io.select_bank(4) {
+                    for (i, slot) in rpms.iter_mut().enumerate().take(fan_count) {
                         let reg_hi = 0xC0 + (i as u8) * 2;
                         let reg_lo = reg_hi + 1;
-                        let hi = self.read_reg(addr, data, reg_hi);
-                        let lo = self.read_reg(addr, data, reg_lo);
-                        let rpm = match (hi, lo) {
+                        let hi = io.read_reg(reg_hi);
+                        let lo = io.read_reg(reg_lo);
+                        *slot = match (hi, lo) {
                             (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
-                                self.miss_count[i] = self.miss_count[i].saturating_add(1);
-                                if self.miss_count[i] <= 2 {
-                                    self.last_good_rpm[i]
+                                miss_count[i] = miss_count[i].saturating_add(1);
+                                if miss_count[i] <= 2 {
+                                    last_good_rpm[i]
                                 } else {
                                     0
                                 }
@@ -1374,51 +1388,70 @@ mod win_backend {
                             (Some(h), Some(l)) => {
                                 let raw = ((h as u32) << 8) | (l as u32);
                                 if (1..=15_000).contains(&raw) {
-                                    self.last_good_rpm[i] = raw;
-                                    self.miss_count[i] = 0;
+                                    last_good_rpm[i] = raw;
+                                    miss_count[i] = 0;
                                     raw
                                 } else {
-                                    self.last_good_rpm[i] = 0;
-                                    self.miss_count[i] = 0;
+                                    last_good_rpm[i] = 0;
+                                    miss_count[i] = 0;
                                     0
                                 }
                             }
                         };
-                        *slot = rpm;
                     }
                 }
 
-                // Read current PWM and apply manual duty (or restore BIOS mode) on banks 1..=fan_count.
-                for (i, &rpm) in rpms.iter().enumerate().take(self.fan_count) {
+                // Read live PWM output duty from bank 0 (`FAN_PWM_OUT_REG`).
+                let mut cur_raws = [None; MAX_NUVOTON_FANS];
+                if io.select_bank(0) {
+                    for (i, slot) in cur_raws.iter_mut().enumerate().take(pwm_count) {
+                        if let Some(reg) = nuvoton_pwm_out_reg(i) {
+                            *slot = io.read_reg(reg);
+                        }
+                    }
+                }
+
+                // Apply manual duty (or restore BIOS mode) on `FAN_CTRL_BANKS[i]`.
+                for (i, &rpm) in rpms.iter().enumerate().take(fan_count) {
                     let ch_cfg = cfg.channel_by_index(i);
                     let name = ch_cfg
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| format!("Fan #{}", i + 1));
-                    let bank = (i + 1) as u8;
 
-                    if !self.select_bank(addr, data, bank) {
+                    let cur_raw = cur_raws[i];
+                    let cur_pct = cur_raw
+                        .map(raw_to_pct)
+                        .unwrap_or_else(|| current_pwm[i].round().clamp(0.0, 100.0) as u8);
+
+                    let Some(bank) = nuvoton_ctrl_bank(i).filter(|_| i < pwm_count) else {
                         out.push(FanChannelState {
                             index: i,
                             name,
                             rpm,
-                            pwm_pct: self.current_pwm[i].round().clamp(0.0, 100.0) as u8,
+                            pwm_pct: cur_pct,
+                            controllable: false,
+                        });
+                        continue;
+                    };
+
+                    if !io.select_bank(bank) {
+                        out.push(FanChannelState {
+                            index: i,
+                            name,
+                            rpm,
+                            pwm_pct: cur_pct,
                             controllable: false,
                         });
                         continue;
                     }
 
-                    let cur_raw = self.read_reg(addr, data, 0x01);
-                    let cur_pct = cur_raw.map(raw_to_pct).unwrap_or_else(|| {
-                        self.current_pwm[i].round().clamp(0.0, 100.0) as u8
-                    });
-
-                    if cfg.motherboard_control || ch_cfg.is_none() {
-                        if self.saved_modes[i].is_some() {
-                            self.restore_channel_locked(addr, data, i);
+                    let Some(c) = ch_cfg.filter(|_| !cfg.motherboard_control) else {
+                        if saved_modes[i].is_some() {
+                            Self::restore_channel_locked(saved_modes, io, i);
                         }
                         if let Some(raw) = cur_raw {
-                            self.current_pwm[i] = raw_to_pct(raw) as f32;
-                            self.pwm_initialized[i] = true;
+                            current_pwm[i] = raw_to_pct(raw) as f32;
+                            pwm_initialized[i] = true;
                         }
                         out.push(FanChannelState {
                             index: i,
@@ -1428,15 +1461,37 @@ mod win_backend {
                             controllable: true,
                         });
                         continue;
-                    }
+                    };
 
-                    if !self.pwm_initialized[i] {
-                        self.current_pwm[i] = cur_pct as f32;
-                        self.pwm_initialized[i] = true;
+                    if !pwm_initialized[i] {
+                        current_pwm[i] = cur_pct as f32;
+                        pwm_initialized[i] = true;
                     }
+                    let next_pwm = match temp_action {
+                        TempAction::Hold => {
+                            out.push(FanChannelState {
+                                index: i,
+                                name,
+                                rpm,
+                                pwm_pct: current_pwm[i].round().clamp(0.0, 100.0) as u8,
+                                controllable: true,
+                            });
+                            continue;
+                        }
+                        TempAction::Failsafe => FAILSAFE_PWM_PCT as f32,
+                        TempAction::Control(eff_temp) => {
+                            let target_pwm = evaluate_curve(&c.active_curve(), eff_temp);
+                            apply_smoothness(
+                                current_pwm[i],
+                                target_pwm,
+                                c.ramp_up,
+                                c.ramp_down,
+                                dt_secs,
+                            )
+                        }
+                    };
 
-                    let c = ch_cfg.expect("checked is_some above");
-                    let mode_opt = self.read_reg(addr, data, 0x02);
+                    let mode_opt = io.read_reg(0x02);
                     let Some(cur_mode) = mode_opt.filter(|&m| m != 0xFF) else {
                         out.push(FanChannelState {
                             index: i,
@@ -1448,44 +1503,58 @@ mod win_backend {
                         continue;
                     };
 
-                    let target_pwm = evaluate_curve(&c.active_curve(), cpu_temp_c);
-                    let next_pwm = apply_smoothness(
-                        self.current_pwm[i],
-                        target_pwm,
-                        c.ramp_up,
-                        c.ramp_down,
-                        dt_secs,
-                    );
                     let out_pct = next_pwm.round().clamp(0.0, 100.0) as u8;
                     let out_raw = pct_to_raw(out_pct);
 
                     // Write target duty before switching SmartFan off to prevent a 0% glitch.
-                    let wrote_duty = self.write_reg(addr, data, 0x09, out_raw);
+                    let wrote_duty = io.write_reg(0x09, out_raw);
                     let mut mode_ok = true;
                     if wrote_duty {
-                        if self.saved_modes[i].is_none() {
-                            self.saved_modes[i] = Some(cur_mode);
+                        if saved_modes[i].is_none() {
+                            saved_modes[i] = Some(cur_mode);
+                            took_over_any = true;
                         }
                         if (cur_mode & 0xF0) != 0 {
-                            mode_ok = self.write_reg(addr, data, 0x02, cur_mode & 0x0F);
+                            mode_ok = io.write_reg(0x02, cur_mode & 0x0F);
                         }
                     }
 
                     if wrote_duty && mode_ok {
-                        self.current_pwm[i] = next_pwm;
+                        current_pwm[i] = next_pwm;
                     }
 
                     out.push(FanChannelState {
                         index: i,
                         name,
                         rpm,
-                        pwm_pct: if wrote_duty && mode_ok { out_pct } else { cur_pct },
+                        pwm_pct: if wrote_duty && mode_ok {
+                            out_pct
+                        } else {
+                            cur_pct
+                        },
                         controllable: wrote_duty && mode_ok,
                     });
                 }
+            });
 
-                if let Some(b) = old_bank {
-                    let _ = self.select_bank(addr, data, b);
+            if took_over_any {
+                install_emergency_panic_hook();
+            }
+            sync_emergency(&self.lpc, &self.saved_modes);
+
+            if updated.is_none() {
+                for i in 0..fan_count {
+                    let name = cfg
+                        .channel_by_index(i)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("Fan #{}", i + 1));
+                    out.push(FanChannelState {
+                        index: i,
+                        name,
+                        rpm: self.last_good_rpm[i],
+                        pwm_pct: self.current_pwm[i].round().clamp(0.0, 100.0) as u8,
+                        controllable: i < pwm_count,
+                    });
                 }
             }
 
@@ -1495,37 +1564,117 @@ mod win_backend {
 
     impl Drop for PawnIoFanBackend {
         fn drop(&mut self) {
-            self.restore_with_timeout(500);
-            unsafe {
-                if !self.isa_mutex.is_null() {
-                    CloseHandle(self.isa_mutex as isize);
-                }
-                if !self.handle.is_null() {
-                    let _ = (self.close)(self.handle);
-                }
-                if !self.lib.is_null() {
-                    FreeLibrary(self.lib);
-                }
-            }
+            self.restore_with_timeout(2000, 100);
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Linux backend: /sys/class/hwmon/hwmon*/pwm[1-9]
+// Linux backend: /sys/class/hwmon/hwmon*/pwm<N>
 // ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_gpu_hwmon_chip(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "amdgpu" | "nouveau" | "i915" | "xe"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn discover_pwm_indices(dir: &Path) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut indices = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        let Some(num_s) = s.strip_prefix("pwm") else {
+            continue;
+        };
+        if num_s.is_empty() || !num_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(n) = num_s.parse::<u32>() {
+            if n > 0 {
+                indices.push(n);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn hwmon_stable_id(chip: &str, device_link: Option<&Path>, pwm_n: u32) -> String {
+    let dev_key = device_link
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty());
+    match dev_key {
+        Some(dev) => format!("{chip}@{dev}/pwm{pwm_n}"),
+        None => format!("{chip}/pwm{pwm_n}"),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn restore_hwmon_enable(path: &Path, orig: &str) -> bool {
+    let trimmed = orig.trim();
+    if !trimmed.is_empty() && fs::write(path, trimmed).is_ok() {
+        return true;
+    }
+    let fallback = if trimmed == "5" { "5" } else { "2" };
+    fs::write(path, fallback).is_ok()
+}
 
 #[cfg(target_os = "linux")]
 mod linux_backend {
     use super::{
-        apply_smoothness, evaluate_curve, pct_to_raw, raw_to_pct, FanChannelState,
-        FanControlConfig, FanControllerStatus,
+        apply_smoothness, discover_pwm_indices, evaluate_curve, hwmon_stable_id,
+        install_emergency_panic_hook, is_gpu_hwmon_chip, pct_to_raw, raw_to_pct,
+        restore_hwmon_enable, FanChannelState, FanControlConfig, FanControllerStatus, TempAction,
+        TempGuard, FAILSAFE_PWM_PCT, TEMP_HYSTERESIS_C,
     };
+    use crate::logger::log_warn;
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static EMERGENCY_LINUX: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+    fn register_emergency_linux(path: &Path, orig: &str) {
+        if let Ok(mut list) = EMERGENCY_LINUX.try_lock() {
+            if let Some(entry) = list.iter_mut().find(|(p, _)| p == path) {
+                entry.1 = orig.to_string();
+            } else {
+                list.push((path.to_path_buf(), orig.to_string()));
+            }
+        }
+    }
+
+    fn unregister_emergency_linux(path: &Path) {
+        if let Ok(mut list) = EMERGENCY_LINUX.try_lock() {
+            list.retain(|(p, _)| p != path);
+        }
+    }
+
+    pub(super) fn emergency_restore() {
+        let Ok(mut list) = EMERGENCY_LINUX.try_lock() else {
+            return;
+        };
+        let entries = std::mem::take(&mut *list);
+        for (path, orig) in entries {
+            let _ = restore_hwmon_enable(&path, &orig);
+        }
+    }
 
     struct HwmonFanChannel {
         index: usize,
+        stable_id: String,
         label: String,
         pwm_path: PathBuf,
         enable_path: PathBuf,
@@ -1552,15 +1701,28 @@ mod linux_backend {
                 .map(raw_to_pct)
         }
 
-        fn restore(&mut self) {
-            if let Some(orig) = self.saved_enable.take() {
-                let _ = fs::write(&self.enable_path, orig);
+        fn restore(&mut self) -> bool {
+            let Some(orig) = self.saved_enable.clone() else {
+                return true;
+            };
+            if restore_hwmon_enable(&self.enable_path, &orig) {
+                self.saved_enable = None;
+                unregister_emergency_linux(&self.enable_path);
+                true
+            } else {
+                log_warn(&format!(
+                    "fan_control: failed to restore {} ({}, orig={orig:?})",
+                    self.stable_id,
+                    self.enable_path.display()
+                ));
+                false
             }
         }
     }
 
     pub struct HwmonFanBackend {
         channels: Vec<HwmonFanChannel>,
+        temp_guard: TempGuard,
     }
 
     impl HwmonFanBackend {
@@ -1607,7 +1769,13 @@ mod linux_backend {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(dir_name);
 
-                for n in 1u8..=9 {
+                // Never let CPU temperature throttle discrete/integrated GPU fans.
+                if is_gpu_hwmon_chip(&chip) {
+                    continue;
+                }
+
+                let resolved_device = fs::canonicalize(dir.join("device")).ok();
+                for n in discover_pwm_indices(&dir) {
                     let pwm_path = dir.join(format!("pwm{n}"));
                     let enable_path = dir.join(format!("pwm{n}_enable"));
                     if !pwm_path.is_file() || !enable_path.is_file() {
@@ -1625,8 +1793,10 @@ mod linux_backend {
                         writable_count += 1;
                     }
                     let index = channels.len();
+                    let stable_id = hwmon_stable_id(&chip, resolved_device.as_deref(), n);
                     channels.push(HwmonFanChannel {
                         index,
+                        stable_id,
                         label: format!("{chip}/fan{n}"),
                         pwm_path,
                         enable_path,
@@ -1671,12 +1841,19 @@ mod linux_backend {
                 }
             };
 
-            (Some(Self { channels }), status)
+            (
+                Some(Self {
+                    channels,
+                    temp_guard: TempGuard::default(),
+                }),
+                status,
+            )
         }
 
         pub fn restore_motherboard_control(&mut self) {
+            self.temp_guard.reset();
             for ch in &mut self.channels {
-                ch.restore();
+                let _ = ch.restore();
             }
         }
 
@@ -1687,6 +1864,12 @@ mod linux_backend {
             dt_secs: f32,
         ) -> Vec<FanChannelState> {
             let mut out = Vec::with_capacity(self.channels.len());
+            let temp_action = if cfg.motherboard_control {
+                self.temp_guard.reset();
+                TempAction::Control(cpu_temp_c)
+            } else {
+                self.temp_guard.step(cpu_temp_c, TEMP_HYSTERESIS_C)
+            };
 
             for ch in &mut self.channels {
                 let ch_cfg = cfg.channel_by_index(ch.index);
@@ -1694,13 +1877,13 @@ mod linux_backend {
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| ch.label.clone());
                 let rpm = ch.read_rpm();
-                let cur_pct = ch.read_pwm_pct().unwrap_or_else(|| {
-                    ch.current_pwm.round().clamp(0.0, 100.0) as u8
-                });
+                let cur_pct = ch
+                    .read_pwm_pct()
+                    .unwrap_or_else(|| ch.current_pwm.round().clamp(0.0, 100.0) as u8);
 
-                if cfg.motherboard_control || !ch.writable || ch_cfg.is_none() {
+                let Some(c) = ch_cfg.filter(|_| !cfg.motherboard_control && ch.writable) else {
                     if ch.saved_enable.is_some() {
-                        ch.restore();
+                        let _ = ch.restore();
                     }
                     ch.current_pwm = cur_pct as f32;
                     ch.pwm_initialized = true;
@@ -1712,15 +1895,39 @@ mod linux_backend {
                         controllable: ch.writable,
                     });
                     continue;
-                }
+                };
 
                 if !ch.pwm_initialized {
                     ch.current_pwm = cur_pct as f32;
                     ch.pwm_initialized = true;
                 }
+                let next_pwm = match temp_action {
+                    TempAction::Hold => {
+                        out.push(FanChannelState {
+                            index: ch.index,
+                            name,
+                            rpm,
+                            pwm_pct: ch.current_pwm.round().clamp(0.0, 100.0) as u8,
+                            controllable: true,
+                        });
+                        continue;
+                    }
+                    TempAction::Failsafe => FAILSAFE_PWM_PCT as f32,
+                    TempAction::Control(eff_temp) => {
+                        let target_pwm = evaluate_curve(&c.active_curve(), eff_temp);
+                        apply_smoothness(
+                            ch.current_pwm,
+                            target_pwm,
+                            c.ramp_up,
+                            c.ramp_down,
+                            dt_secs,
+                        )
+                    }
+                };
+                let out_pct = next_pwm.round().clamp(0.0, 100.0) as u8;
+                let out_raw = pct_to_raw(out_pct);
 
-                let c = ch_cfg.expect("checked is_some above");
-                if ch.saved_enable.is_none() {
+                let pending_orig = if ch.saved_enable.is_none() {
                     let Ok(orig) = fs::read_to_string(&ch.enable_path) else {
                         out.push(FanChannelState {
                             index: ch.index,
@@ -1741,18 +1948,30 @@ mod linux_backend {
                         });
                         continue;
                     }
-                    ch.saved_enable = Some(orig.trim().to_string());
-                }
-
-                let target_pwm = evaluate_curve(&c.active_curve(), cpu_temp_c);
-                let next_pwm =
-                    apply_smoothness(ch.current_pwm, target_pwm, c.ramp_up, c.ramp_down, dt_secs);
-                let out_pct = next_pwm.round().clamp(0.0, 100.0) as u8;
-                let out_raw = pct_to_raw(out_pct);
+                    Some(orig.trim().to_string())
+                } else {
+                    None
+                };
 
                 let wrote = fs::write(&ch.pwm_path, out_raw.to_string()).is_ok();
                 if wrote {
+                    if let Some(orig) = pending_orig {
+                        ch.saved_enable = Some(orig.clone());
+                        register_emergency_linux(&ch.enable_path, &orig);
+                        install_emergency_panic_hook();
+                    }
                     ch.current_pwm = next_pwm;
+                } else if let Some(orig) = pending_orig {
+                    // Roll back enable mode immediately if initial PWM write failed.
+                    if !restore_hwmon_enable(&ch.enable_path, &orig) {
+                        log_warn(&format!(
+                            "fan_control: rollback failed for {} after PWM write error (orig={orig:?})",
+                            ch.stable_id
+                        ));
+                        ch.saved_enable = Some(orig.clone());
+                        register_emergency_linux(&ch.enable_path, &orig);
+                        install_emergency_panic_hook();
+                    }
                 }
 
                 out.push(FanChannelState {
@@ -2047,5 +2266,159 @@ mod tests {
         cfg.motherboard_control = false;
         let _ = ctrl.update(&cfg, 75.0, &[], 1.0);
         drop(ctrl);
+    }
+
+    #[test]
+    fn nuvoton_bank_and_pwm_tables_match_nct679x_layout() {
+        assert_eq!(FAN_CTRL_BANKS, [0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0B]);
+        assert_eq!(FAN_PWM_OUT_REG, [0x01, 0x03, 0x11, 0x13, 0x15, 0x17, 0x29]);
+        for i in 0..7 {
+            assert_eq!(nuvoton_ctrl_bank(i), Some(FAN_CTRL_BANKS[i]));
+            assert_eq!(nuvoton_pwm_out_reg(i), Some(FAN_PWM_OUT_REG[i]));
+        }
+        assert_eq!(nuvoton_ctrl_bank(7), None);
+        assert_eq!(nuvoton_pwm_out_reg(7), None);
+    }
+
+    #[test]
+    fn invalid_cpu_temp_debounces_then_failsafes_high() {
+        let mut ctrl = FanController::new(true);
+        let mut cfg = FanControlConfig {
+            motherboard_control: false,
+            ..FanControlConfig::default()
+        };
+        cfg.channels[0].preset = FanPreset::Silent;
+        cfg.channels[0].ramp_up = 4;
+        cfg.channels[0].ramp_down = 4;
+
+        // Valid 50°C Silent => 30%.
+        let ok = ctrl.update(&cfg, 50.0, &[], 1.0);
+        assert_eq!(ok[0].pwm_pct, 30);
+
+        // Two invalid reads hold previous PWM (do NOT drop to idle minimum).
+        assert_eq!(ctrl.update(&cfg, 0.0, &[], 1.0)[0].pwm_pct, 30);
+        assert_eq!(ctrl.update(&cfg, f32::NAN, &[], 1.0)[0].pwm_pct, 30);
+
+        // Third consecutive invalid read drives safe high duty (90%).
+        assert_eq!(
+            ctrl.update(&cfg, -5.0, &[], 1.0)[0].pwm_pct,
+            FAILSAFE_PWM_PCT
+        );
+
+        // Valid reading resumes curve control.
+        assert_eq!(ctrl.update(&cfg, 50.0, &[], 1.0)[0].pwm_pct, 30);
+    }
+
+    #[test]
+    fn temp_hysteresis_responds_instantly_up_and_deadbands_down() {
+        let mut guard = TempGuard::default();
+        assert_eq!(guard.step(60.0, 2.0), TempAction::Control(60.0));
+        assert_eq!(guard.step(64.0, 2.0), TempAction::Control(64.0));
+        assert_eq!(guard.step(62.5, 2.0), TempAction::Control(64.0));
+        assert_eq!(guard.step(62.0, 2.0), TempAction::Control(62.0));
+    }
+
+    #[test]
+    fn evaluate_curve_duplicate_temps_consistent_max_pwm() {
+        let dup_first = [
+            CurvePoint::new(30, 20),
+            CurvePoint::new(30, 60),
+            CurvePoint::new(80, 90),
+        ];
+        assert_eq!(evaluate_curve(&dup_first, 30.0), 60);
+        assert_eq!(evaluate_curve(&dup_first, 10.0), 60);
+
+        let dup_mid = [
+            CurvePoint::new(20, 10),
+            CurvePoint::new(50, 30),
+            CurvePoint::new(50, 70),
+            CurvePoint::new(80, 90),
+        ];
+        assert_eq!(evaluate_curve(&dup_mid, 50.0), 70);
+
+        let dup_last = [
+            CurvePoint::new(20, 10),
+            CurvePoint::new(50, 30),
+            CurvePoint::new(50, 70),
+        ];
+        assert_eq!(evaluate_curve(&dup_last, 50.0), 70);
+    }
+
+    #[test]
+    fn toml_escape_unquote_handles_newlines_hashes_and_backslashes() {
+        let mut cfg = FanControlConfig::default();
+        cfg.channels[0].name = "Fan #1\nLine2\r\t\"Quoted\" \\ End".to_string();
+        let toml = cfg.to_toml();
+        assert!(toml.contains(r#""Fan #1\nLine2\r\t\"Quoted\" \\ End""#));
+        let parsed = FanControlConfig::parse_toml(&toml);
+        assert_eq!(parsed.channels[0].name, cfg.channels[0].name);
+        assert_eq!(
+            strip_toml_comment(r#"fan0_name = "A # B\nC" # trailing"#),
+            r#"fan0_name = "A # B\nC" "#
+        );
+        assert_eq!(escape_toml("a\\b\"c\nd\re\tf"), "a\\\\b\\\"c\\nd\\re\\tf");
+        assert_eq!(unquote_toml(r#""a\\b\"c\nd\re\tf""#), "a\\b\"c\nd\re\tf");
+    }
+
+    #[test]
+    fn ensure_channel_caps_at_max_config_channels() {
+        let mut cfg = FanControlConfig::default();
+        let ch = cfg.ensure_channel(10_000);
+        assert_eq!(ch.index, MAX_CONFIG_CHANNELS - 1);
+        assert_eq!(cfg.channels.len(), MAX_CONFIG_CHANNELS);
+    }
+
+    #[test]
+    fn hwmon_helpers_filter_gpus_parse_pwm10_and_fallback_restore() {
+        assert!(is_gpu_hwmon_chip("amdgpu"));
+        assert!(is_gpu_hwmon_chip("XE"));
+        assert!(is_gpu_hwmon_chip("i915"));
+        assert!(is_gpu_hwmon_chip("nouveau"));
+        assert!(!is_gpu_hwmon_chip("nct6798"));
+        assert!(!is_gpu_hwmon_chip("zenpower"));
+
+        assert_eq!(
+            hwmon_stable_id(
+                "nct6798",
+                Some(Path::new("/sys/devices/platform/nct6775.656")),
+                12
+            ),
+            "nct6798@nct6775.656/pwm12"
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "deeprust-hwmon-test-{}-{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(tmp_dir.join("pwm1"), "128").unwrap();
+        fs::write(tmp_dir.join("pwm10"), "128").unwrap();
+        fs::write(tmp_dir.join("pwm2_enable"), "2").unwrap();
+        fs::write(tmp_dir.join("pwm0"), "0").unwrap();
+        assert_eq!(discover_pwm_indices(&tmp_dir), vec![1, 10]);
+
+        let en = tmp_dir.join("pwm1_enable");
+        assert!(restore_hwmon_enable(&en, ""));
+        assert_eq!(fs::read_to_string(&en).unwrap(), "2");
+        assert!(restore_hwmon_enable(&en, "5"));
+        assert_eq!(fs::read_to_string(&en).unwrap(), "5");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn demo_backend_leaves_missing_channel_on_bios_pwm() {
+        let mut ctrl = FanController::new(true);
+        let mut cfg = FanControlConfig {
+            motherboard_control: false,
+            ..FanControlConfig::default()
+        };
+        cfg.channels.truncate(1);
+        cfg.channels[0].preset = FanPreset::FullSpeed;
+        cfg.channels[0].ramp_up = 4;
+
+        let states = ctrl.update(&cfg, 52.0, &[], 1.0);
+        assert_eq!(states[0].pwm_pct, 100);
+        assert_eq!(states[1].pwm_pct, 39);
     }
 }

@@ -106,10 +106,15 @@ impl TelemetrySnapshot {
     /// Populate `psu_usage_pct` from `psu_power_w` when the user configured a rated PSU wattage.
     pub fn apply_psu_rating(&mut self, rated_w: u16) {
         if self.psu_power_w <= 0.0 && (self.cpu_power_w > 0.0 || self.gpu_power_w > 0.0) {
-            self.psu_power_w = (self.cpu_power_w + self.gpu_power_w).max(0.0);
+            let sum = self.cpu_power_w + self.gpu_power_w;
+            if sum.is_finite() {
+                self.psu_power_w = sum.max(0.0);
+            }
         }
-        if rated_w > 0 && self.psu_power_w > 0.0 {
+        if rated_w > 0 && self.psu_power_w.is_finite() && self.psu_power_w > 0.0 {
             self.psu_usage_pct = ((self.psu_power_w / rated_w as f32) * 100.0).clamp(0.0, 100.0);
+        } else {
+            self.psu_usage_pct = 0.0;
         }
     }
 
@@ -344,18 +349,18 @@ mod linux {
         cpu_temp_path: Option<PathBuf>,
         cpu_freq_paths: Vec<PathBuf>,
         rapl_energy_path: Option<PathBuf>,
+        rapl_max_range_uj: Option<u64>,
         prev_energy_uj: u64,
         prev_energy_time: Option<Instant>,
         drm_gpus: Vec<DrmGpuSource>,
         gpu_temp_path: Option<PathBuf>,
-        gpu_busy_path: Option<PathBuf>,
         gpu_power_path: Option<PathBuf>,
         gpu_freq_path: Option<PathBuf>,
-        gpu_sclk_path: Option<PathBuf>,
         psu_power_path: Option<PathBuf>,
         psu_temp_path: Option<PathBuf>,
         psu_fan_path: Option<PathBuf>,
         has_nvidia: bool,
+        last_nvidia_smi_fail: Option<Instant>,
         fans: Vec<FanSource>,
         cached_disks: Vec<DiskReading>,
         last_disk_refresh: Option<Instant>,
@@ -414,12 +419,9 @@ mod linux {
                         }
                     }
 
-                    // GPU hwmon (amdgpu / i915 / xe / nouveau)
+                    // GPU hwmon (exact driver match: amdgpu / nouveau / i915 / xe)
                     if gpu_temp_path.is_none()
-                        && (name_lc.contains("amdgpu")
-                            || name_lc.contains("nouveau")
-                            || name_lc.contains("i915")
-                            || name_lc.contains("xe"))
+                        && matches!(name_lc.as_str(), "amdgpu" | "nouveau" | "i915" | "xe")
                     {
                         let t1 = dir.join("temp1_input");
                         if t1.exists() {
@@ -438,13 +440,12 @@ mod linux {
                         }
                     }
 
-                    // Optional digital PSU hwmon (e.g. corsairpsu, gigabyte/nzxt/dr_power PSU drivers)
+                    // Optional digital PSU hwmon (e.g. corsairpsu, dr_power, power_supply)
                     if psu_power_path.is_none()
-                        && (name_lc.contains("corsairpsu")
-                            || name_lc.contains("corsair-psu")
-                            || name_lc.contains("psu")
-                            || name_lc.contains("dr_power")
-                            || name_lc.contains("power_supply"))
+                        && (matches!(
+                            name_lc.as_str(),
+                            "corsairpsu" | "corsair-psu" | "dr_power" | "power_supply"
+                        ) || name_lc.starts_with("psu"))
                     {
                         let p1 = dir.join("power1_input");
                         let p_avg = dir.join("power1_average");
@@ -519,11 +520,14 @@ mod linux {
                 .iter()
                 .map(PathBuf::from)
                 .find(|p| File::open(p).is_ok());
+            let rapl_max_range_uj = rapl_energy_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .and_then(|dir| read_u64_simple(&dir.join("max_energy_range_uj")))
+                .filter(|&v| v > 0);
 
             // DRM GPU busy% / sclk / VRAM / NVIDIA detection
             let mut drm_gpus = Vec::new();
-            let mut gpu_busy_path = None;
-            let mut gpu_sclk_path = None;
             let mut has_nvidia = false;
             if let Ok(cards) = fs::read_dir("/sys/class/drm") {
                 let mut entries: Vec<_> = cards.flatten().collect();
@@ -546,12 +550,6 @@ mod linux {
                         Some(dev.join("mem_info_vram_used")).filter(|p| p.exists());
                     let vram_total_path =
                         Some(dev.join("mem_info_vram_total")).filter(|p| p.exists());
-                    if gpu_busy_path.is_none() {
-                        gpu_busy_path = busy_path.clone();
-                    }
-                    if gpu_sclk_path.is_none() {
-                        gpu_sclk_path = sclk_path.clone();
-                    }
 
                     let mut temp_path = None;
                     let mut power_path = None;
@@ -581,7 +579,8 @@ mod linux {
                             "0x8086" => format!("Intel GPU ({s}, {device})"),
                             _ => format!("GPU ({s})"),
                         };
-                        let discrete = vram_total_mb >= 2048 || vendor.eq_ignore_ascii_case("0x10de");
+                        let discrete =
+                            vram_total_mb >= 2048 || vendor.eq_ignore_ascii_case("0x10de");
                         drm_gpus.push(DrmGpuSource {
                             name: gpu_label,
                             discrete,
@@ -608,18 +607,18 @@ mod linux {
                 cpu_temp_path,
                 cpu_freq_paths,
                 rapl_energy_path,
+                rapl_max_range_uj,
                 prev_energy_uj: 0,
                 prev_energy_time: None,
                 drm_gpus,
                 gpu_temp_path,
-                gpu_busy_path,
                 gpu_power_path,
                 gpu_freq_path,
-                gpu_sclk_path,
                 psu_power_path,
                 psu_temp_path,
                 psu_fan_path,
                 has_nvidia,
+                last_nvidia_smi_fail: None,
                 fans,
                 cached_disks: Vec::new(),
                 last_disk_refresh: None,
@@ -697,11 +696,7 @@ mod linux {
                     .and_then(read_u64_simple)
                     .map(|b| b / (1024 * 1024))
                     .unwrap_or(0);
-                let fan_rpm = g
-                    .fan_path
-                    .as_deref()
-                    .and_then(read_u64_simple)
-                    .unwrap_or(0) as u32;
+                let fan_rpm = g.fan_path.as_deref().and_then(read_u64_simple).unwrap_or(0) as u32;
                 gpus.push(GpuReading {
                     name: g.name.clone(),
                     temp_c,
@@ -715,90 +710,101 @@ mod linux {
                 });
             }
 
-            let mut gpu_temp_c = self
-                .gpu_temp_path
-                .as_deref()
-                .and_then(read_u64_simple)
-                .map(|milli| (milli as f32) / 1000.0)
-                .unwrap_or(0.0);
-            let mut gpu_usage_pct = self
-                .gpu_busy_path
-                .as_deref()
-                .and_then(read_u64_simple)
-                .map(|v| (v as f32).clamp(0.0, 100.0))
-                .unwrap_or(0.0);
-            let mut gpu_power_w = self
-                .gpu_power_path
-                .as_deref()
-                .and_then(read_u64_simple)
-                .map(|uw| (uw as f32) / 1_000_000.0)
-                .unwrap_or(0.0);
-            let mut gpu_clock_mhz = self
-                .gpu_freq_path
-                .as_deref()
-                .and_then(read_u64_simple)
-                .map(|hz| (hz as f32) / 1_000_000.0)
-                .or_else(|| self.gpu_sclk_path.as_deref().and_then(parse_active_sclk_mhz))
-                .unwrap_or(0.0);
-            let mut gpu_vram_used_mb = 0u64;
-            let mut gpu_vram_total_mb = 0u64;
-
-            if self.has_nvidia && gpu_temp_c == 0.0 {
-                if let Some((t, u, p, clk, v_used, v_total)) = query_nvidia_smi() {
-                    gpu_temp_c = t;
-                    gpu_usage_pct = u;
-                    gpu_power_w = p;
-                    gpu_clock_mhz = clk;
-                    gpu_vram_used_mb = v_used;
-                    gpu_vram_total_mb = v_total;
-                    if let Some(nv) = gpus.iter_mut().find(|g| g.name.starts_with("NVIDIA")) {
-                        nv.temp_c = t;
-                        nv.usage_pct = u;
-                        nv.power_w = p;
-                        nv.clock_mhz = clk;
-                        nv.vram_used_mb = v_used;
-                        nv.vram_total_mb = v_total;
-                        nv.discrete = true;
-                    } else {
-                        gpus.push(GpuReading {
-                            name: "NVIDIA GPU".to_string(),
-                            temp_c: t,
-                            usage_pct: u,
-                            power_w: p,
-                            clock_mhz: clk,
-                            vram_used_mb: v_used,
-                            vram_total_mb: v_total,
-                            fan_rpm: 0,
-                            discrete: true,
-                        });
+            let need_nvidia_smi = self.has_nvidia
+                && !gpus
+                    .iter()
+                    .any(|g| g.name.starts_with("NVIDIA") && g.temp_c > 0.0);
+            if need_nvidia_smi
+                && self
+                    .last_nvidia_smi_fail
+                    .is_none_or(|t| t.elapsed().as_secs() >= 15)
+            {
+                let nv_rows = query_nvidia_smi();
+                if nv_rows.is_empty() {
+                    self.last_nvidia_smi_fail = Some(Instant::now());
+                } else {
+                    self.last_nvidia_smi_fail = None;
+                    let mut nv_indices: Vec<usize> = gpus
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, g)| g.name.starts_with("NVIDIA"))
+                        .map(|(i, _)| i)
+                        .collect();
+                    for (idx, (t, u, p, clk, v_used, v_total)) in nv_rows.into_iter().enumerate() {
+                        if let Some(&gpu_idx) = nv_indices.get(idx) {
+                            let nv = &mut gpus[gpu_idx];
+                            nv.temp_c = t;
+                            nv.usage_pct = u;
+                            nv.power_w = p;
+                            nv.clock_mhz = clk;
+                            nv.vram_used_mb = v_used;
+                            nv.vram_total_mb = v_total;
+                            nv.discrete = true;
+                        } else {
+                            gpus.push(GpuReading {
+                                name: if idx == 0 {
+                                    "NVIDIA GPU".to_string()
+                                } else {
+                                    format!("NVIDIA GPU #{idx}")
+                                },
+                                temp_c: t,
+                                usage_pct: u,
+                                power_w: p,
+                                clock_mhz: clk,
+                                vram_used_mb: v_used,
+                                vram_total_mb: v_total,
+                                fan_rpm: 0,
+                                discrete: true,
+                            });
+                            nv_indices.push(gpus.len() - 1);
+                        }
                     }
                 }
             }
 
-            if let Some(primary) = gpus
+            let (
+                gpu_temp_c,
+                gpu_usage_pct,
+                gpu_power_w,
+                gpu_clock_mhz,
+                gpu_vram_used_mb,
+                gpu_vram_total_mb,
+            ) = if let Some(primary) = gpus
                 .iter()
                 .find(|g| g.discrete && (g.temp_c > 0.0 || g.vram_total_mb > 0))
+                .or_else(|| gpus.iter().find(|g| g.discrete))
                 .or_else(|| gpus.first())
             {
-                if gpu_temp_c == 0.0 && primary.temp_c > 0.0 {
-                    gpu_temp_c = primary.temp_c;
-                }
-                if gpu_usage_pct == 0.0 && primary.usage_pct > 0.0 {
-                    gpu_usage_pct = primary.usage_pct;
-                }
-                if gpu_power_w == 0.0 && primary.power_w > 0.0 {
-                    gpu_power_w = primary.power_w;
-                }
-                if gpu_clock_mhz == 0.0 && primary.clock_mhz > 0.0 {
-                    gpu_clock_mhz = primary.clock_mhz;
-                }
-                if gpu_vram_used_mb == 0 {
-                    gpu_vram_used_mb = primary.vram_used_mb;
-                }
-                if gpu_vram_total_mb == 0 {
-                    gpu_vram_total_mb = primary.vram_total_mb;
-                }
-            }
+                (
+                    primary.temp_c,
+                    primary.usage_pct,
+                    primary.power_w,
+                    primary.clock_mhz,
+                    primary.vram_used_mb,
+                    primary.vram_total_mb,
+                )
+            } else {
+                // Fallback only when no DRM GPU entry exists (avoid reading GPU hwmon twice).
+                let t = self
+                    .gpu_temp_path
+                    .as_deref()
+                    .and_then(read_u64_simple)
+                    .map(|milli| (milli as f32) / 1000.0)
+                    .unwrap_or(0.0);
+                let p = self
+                    .gpu_power_path
+                    .as_deref()
+                    .and_then(read_u64_simple)
+                    .map(|uw| (uw as f32) / 1_000_000.0)
+                    .unwrap_or(0.0);
+                let c = self
+                    .gpu_freq_path
+                    .as_deref()
+                    .and_then(read_u64_simple)
+                    .map(|hz| (hz as f32) / 1_000_000.0)
+                    .unwrap_or(0.0);
+                (t, 0.0, p, c, 0, 0)
+            };
 
             if self
                 .last_disk_refresh
@@ -820,14 +826,11 @@ mod linux {
                 });
             }
 
-            let (psu_power_w, psu_source) = match self
-                .psu_power_path
-                .as_deref()
-                .and_then(read_u64_simple)
-            {
-                Some(uw) if uw > 0 => ((uw as f32) / 1_000_000.0, "hwmon-psu"),
-                _ => ((cpu_power_w + gpu_power_w).max(0.0), "est(cpu+gpu)"),
-            };
+            let (psu_power_w, psu_source) =
+                match self.psu_power_path.as_deref().and_then(read_u64_simple) {
+                    Some(uw) if uw > 0 => ((uw as f32) / 1_000_000.0, "hwmon-psu"),
+                    _ => ((cpu_power_w + gpu_power_w).max(0.0), "est(cpu+gpu)"),
+                };
             let psu_temp_c = self
                 .psu_temp_path
                 .as_deref()
@@ -879,6 +882,7 @@ mod linux {
             };
             let (read_sectors, write_sectors) = parse_diskstats_sectors(&text);
             let now = Instant::now();
+            let mut update_baseline = true;
             let rates = if let Some(prev_t) = self.prev_disk_time {
                 let dt = now.duration_since(prev_t).as_secs_f32();
                 if dt > 0.05 {
@@ -888,14 +892,17 @@ mod linux {
                     let w_mb_s = (dw as f32 * 512.0) / (1024.0 * 1024.0) / dt;
                     (r_mb_s, w_mb_s)
                 } else {
+                    update_baseline = false;
                     (0.0, 0.0)
                 }
             } else {
                 (0.0, 0.0)
             };
-            self.prev_disk_read_sectors = read_sectors;
-            self.prev_disk_write_sectors = write_sectors;
-            self.prev_disk_time = Some(now);
+            if update_baseline {
+                self.prev_disk_read_sectors = read_sectors;
+                self.prev_disk_write_sectors = write_sectors;
+                self.prev_disk_time = Some(now);
+            }
             rates
         }
 
@@ -905,6 +912,7 @@ mod linux {
             };
             let (rx_bytes, tx_bytes) = parse_net_dev_bytes(&text);
             let now = Instant::now();
+            let mut update_baseline = true;
             let rates = if let Some(prev_t) = self.prev_net_time {
                 let dt = now.duration_since(prev_t).as_secs_f32();
                 if dt > 0.05 {
@@ -914,14 +922,17 @@ mod linux {
                     let down_kb_s = (drx as f32) / 1024.0 / dt;
                     (up_kb_s, down_kb_s)
                 } else {
+                    update_baseline = false;
                     (0.0, 0.0)
                 }
             } else {
                 (0.0, 0.0)
             };
-            self.prev_net_rx_bytes = rx_bytes;
-            self.prev_net_tx_bytes = tx_bytes;
-            self.prev_net_time = Some(now);
+            if update_baseline {
+                self.prev_net_rx_bytes = rx_bytes;
+                self.prev_net_tx_bytes = tx_bytes;
+                self.prev_net_time = Some(now);
+            }
             rates
         }
 
@@ -938,22 +949,9 @@ mod linux {
             let Ok(text) = std::str::from_utf8(&self.buf[..n]) else {
                 return 0.0;
             };
-            let Some(line) = text.lines().next() else {
+            let Some((total, idle)) = parse_proc_stat_totals(text) else {
                 return 0.0;
             };
-            let mut it = line.split_whitespace();
-            if it.next() != Some("cpu") {
-                return 0.0;
-            }
-            let mut total = 0u64;
-            let mut idle = 0u64;
-            for (i, tok) in it.enumerate() {
-                let v = tok.parse::<u64>().unwrap_or(0);
-                total = total.saturating_add(v);
-                if i == 3 || i == 4 {
-                    idle = idle.saturating_add(v);
-                }
-            }
             let dt = total.saturating_sub(self.prev_total);
             let di = idle.saturating_sub(self.prev_idle);
             self.prev_total = total;
@@ -1013,18 +1011,39 @@ mod linux {
                 return 0.0;
             };
             let now = Instant::now();
+            let mut update_baseline = true;
             let watts = if let Some(prev_t) = self.prev_energy_time {
                 let dt = now.duration_since(prev_t).as_secs_f32();
-                if dt > 0.05 && energy_uj >= self.prev_energy_uj {
-                    ((energy_uj - self.prev_energy_uj) as f32) / 1_000_000.0 / dt
+                if dt > 0.05 {
+                    let de = if energy_uj >= self.prev_energy_uj {
+                        Some(energy_uj - self.prev_energy_uj)
+                    } else if let Some(max_range) = self.rapl_max_range_uj {
+                        (max_range >= self.prev_energy_uj)
+                            .then(|| (max_range - self.prev_energy_uj).saturating_add(energy_uj))
+                    } else {
+                        None
+                    };
+                    if let Some(delta_uj) = de {
+                        let w = (delta_uj as f32) / 1_000_000.0 / dt;
+                        if w.is_finite() && (0.0..=1000.0).contains(&w) {
+                            w
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
                 } else {
+                    update_baseline = false;
                     0.0
                 }
             } else {
                 0.0
             };
-            self.prev_energy_uj = energy_uj;
-            self.prev_energy_time = Some(now);
+            if update_baseline {
+                self.prev_energy_uj = energy_uj;
+                self.prev_energy_time = Some(now);
+            }
             watts
         }
 
@@ -1095,26 +1114,23 @@ mod linux {
         None
     }
 
-    fn query_nvidia_smi() -> Option<(f32, f32, f32, f32, u64, u64)> {
-        let out = Command::new("nvidia-smi")
+    fn query_nvidia_smi() -> Vec<(f32, f32, f32, f32, u64, u64)> {
+        let Ok(out) = Command::new("nvidia-smi")
             .args([
                 "--query-gpu=temperature.gpu,utilization.gpu,power.draw,clocks.gr,memory.used,memory.total",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .ok()?;
+        else {
+            return Vec::new();
+        };
         if !out.status.success() {
-            return None;
+            return Vec::new();
         }
-        let line = std::str::from_utf8(&out.stdout).ok()?.lines().next()?;
-        let mut parts = line.split(',').map(|s| s.trim());
-        let t = parts.next()?.parse::<f32>().unwrap_or(0.0);
-        let u = parts.next()?.parse::<f32>().unwrap_or(0.0);
-        let p = parts.next()?.parse::<f32>().unwrap_or(0.0);
-        let clk = parts.next()?.parse::<f32>().unwrap_or(0.0);
-        let v_used = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let v_total = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        Some((t, u, p, clk, v_used, v_total))
+        let Ok(text) = std::str::from_utf8(&out.stdout) else {
+            return Vec::new();
+        };
+        parse_nvidia_smi_output(text)
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -1132,7 +1148,12 @@ mod linux {
             f_fsid: u64,
             f_flag: u64,
             f_namemax: u64,
-            __f_spare: [i32; 8],
+            #[cfg(target_env = "musl")]
+            __reserved: [i32; 6],
+            #[cfg(not(target_env = "musl"))]
+            f_type: u32,
+            #[cfg(not(target_env = "musl"))]
+            __f_spare: [i32; 5],
         }
         extern "C" {
             fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> std::ffi::c_int;
@@ -1176,7 +1197,8 @@ mod linux {
             if !seen.insert(dev.to_string()) {
                 continue;
             }
-            if let Some((used_b, total_b)) = statvfs_bytes(mount) {
+            let mount = unescape_mount_path(mount);
+            if let Some((used_b, total_b)) = statvfs_bytes(&mount) {
                 let gb = 1024.0 * 1024.0 * 1024.0;
                 let total_gb = total_b as f32 / gb;
                 let used_gb = used_b as f32 / gb;
@@ -1184,7 +1206,7 @@ mod linux {
                 let idx = disks.len() + 1;
                 disks.push(DiskReading {
                     label: format!("Disk {idx}"),
-                    mount: mount.to_string(),
+                    mount,
                     used_gb,
                     total_gb,
                     usage_pct,
@@ -1194,7 +1216,87 @@ mod linux {
         disks
     }
 
-    use super::{parse_cpuinfo_model, parse_diskstats_sectors, parse_net_dev_bytes};
+    use super::{
+        parse_cpuinfo_model, parse_diskstats_sectors, parse_net_dev_bytes, parse_nvidia_smi_output,
+        parse_proc_stat_totals, unescape_mount_path,
+    };
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_stat_totals(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().next()?;
+    let mut it = line.split_whitespace();
+    if it.next() != Some("cpu") {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut idle = 0u64;
+    // Only take the first 8 columns (user..=steal); guest/guest_nice are already
+    // accounted for inside user/nice by the Linux kernel.
+    for (i, tok) in it.take(8).enumerate() {
+        let v = tok.parse::<u64>().unwrap_or(0);
+        total = total.saturating_add(v);
+        if i == 3 || i == 4 {
+            idle = idle.saturating_add(v);
+        }
+    }
+    Some((total, idle))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn unescape_mount_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = (oct[0] - b'0') * 64 + (oct[1] - b'0') * 8 + (oct[2] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_nvidia_smi_output(text: &str) -> Vec<(f32, f32, f32, f32, u64, u64)> {
+    let parse_f = |s: Option<&str>| -> f32 {
+        match s.and_then(|v| v.parse::<f32>().ok()) {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            _ => 0.0,
+        }
+    };
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',').map(|s| s.trim());
+        let Some(t_s) = parts.next() else {
+            continue;
+        };
+        let t = parse_f(Some(t_s));
+        let u = parse_f(parts.next()).clamp(0.0, 100.0);
+        let p = parse_f(parts.next());
+        let clk = parse_f(parts.next());
+        let v_used = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let v_total = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        rows.push((t, u, p, clk, v_used, v_total));
+    }
+    rows
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1260,7 +1362,12 @@ pub(crate) fn parse_net_dev_bytes(text: &str) -> (u64, u64) {
             continue;
         };
         let iface = iface.trim();
-        if iface == "lo" || iface.is_empty() {
+        if iface.is_empty()
+            || iface == "lo"
+            || iface == "docker0"
+            || iface.starts_with("docker")
+            || iface.starts_with("veth")
+        {
             continue;
         }
         let cols: Vec<&str> = rest.split_whitespace().collect();
@@ -1321,7 +1428,8 @@ mod tests {
 
     #[test]
     fn linux_parsers_handle_sample_proc_data() {
-        let cpuinfo = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 5 7600X3D\n";
+        let cpuinfo =
+            "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 5 7600X3D\n";
         assert_eq!(
             parse_cpuinfo_model(cpuinfo).as_deref(),
             Some("AMD Ryzen 5 7600X3D")
@@ -1340,9 +1448,58 @@ mod tests {
 Inter-|   Receive                                                |  Transmit
  face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
     lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0
+docker0: 9999 10 0 0 0 0 0 0 9999 10 0 0 0 0 0 0
+veth12ab: 8888 10 0 0 0 0 0 0 8888 10 0 0 0 0 0 0
   eth0: 5000 50 0 0 0 0 0 0 2000 20 0 0 0 0 0 0
  wlan0: 3000 30 0 0 0 0 0 0 1000 10 0 0 0 0 0 0
 ";
         assert_eq!(parse_net_dev_bytes(netdev), (8000, 3000));
+    }
+
+    #[test]
+    fn apply_psu_rating_zero_resets_usage_pct() {
+        let mut snap = TelemetrySnapshot {
+            psu_power_w: 300.0,
+            psu_usage_pct: 50.0,
+            ..Default::default()
+        };
+        snap.apply_psu_rating(600);
+        assert!((snap.psu_usage_pct - 50.0).abs() < 1e-3);
+        snap.apply_psu_rating(0);
+        assert_eq!(snap.psu_usage_pct, 0.0);
+
+        let mut nan_snap = TelemetrySnapshot {
+            cpu_power_w: f32::NAN,
+            gpu_power_w: 150.0,
+            psu_usage_pct: 42.0,
+            ..Default::default()
+        };
+        nan_snap.apply_psu_rating(750);
+        assert_eq!(nan_snap.psu_power_w, 0.0);
+        assert_eq!(nan_snap.psu_usage_pct, 0.0);
+    }
+
+    #[test]
+    fn proc_stat_excludes_guest_and_guest_nice() {
+        // user=100, nice=20, system=30, idle=400, iowait=50, irq=10, softirq=5, steal=15, guest=99, guest_nice=11
+        let stat = "cpu  100 20 30 400 50 10 5 15 99 11\ncpu0 50 10 15 200 25 5 2 8 50 5\n";
+        assert_eq!(parse_proc_stat_totals(stat), Some((630, 450)));
+    }
+
+    #[test]
+    fn proc_mounts_unescapes_octal_sequences() {
+        assert_eq!(
+            unescape_mount_path(r"/mnt/My\040Drive\011Tab\012NL\134End"),
+            "/mnt/My Drive\tTab\nNL\\End"
+        );
+    }
+
+    #[test]
+    fn nvidia_smi_parses_all_lines_and_sanitizes_floats() {
+        let out = "62, 145, 210.5, 2500, 4096, 16384\nNaN, -5, [N/A], inf, 1024, 8192\n";
+        let rows = parse_nvidia_smi_output(out);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (62.0, 100.0, 210.5, 2500.0, 4096, 16384));
+        assert_eq!(rows[1], (0.0, 0.0, 0.0, 0.0, 1024, 8192));
     }
 }

@@ -13,6 +13,8 @@ pub mod logger;
 pub mod protocol;
 pub mod sysinfo;
 pub mod telemetry;
+#[cfg(target_os = "windows")]
+mod win_util;
 
 pub use config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
 pub use devices::{DeviceInfo, DeviceSpec, ProtocolFamily, DEEPCOOL_VID};
