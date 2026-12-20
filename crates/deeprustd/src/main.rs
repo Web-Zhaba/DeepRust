@@ -539,9 +539,20 @@ fn main() {
         thread::sleep(Duration::from_millis(250));
         let mut s = collector.sample();
         s.apply_psu_rating(cfg.psu_rated_w);
+        let cpu_name_part = if s.cpu_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", s.cpu_name.trim())
+        };
+        let ram_speed_part = if s.ram_speed_mhz > 0 {
+            format!(" {}MHz", s.ram_speed_mhz)
+        } else {
+            String::new()
+        };
         println!(
-            "source={} | CPU {:.0}C {:.0}% {:.0}W {:.0}MHz | GPU {:.0}C {:.0}% {:.0}W {:.0}MHz | PSU {:.0}C {:.0}% {:.0}W {}RPM ({}) | RAM {:.0}% ({}/{} MB)",
+            "source={} | CPU{} {:.0}C {:.0}% {:.0}W {:.0}MHz | GPU {:.0}C {:.0}% {:.0}W {:.0}MHz VRAM {}/{} MB | PSU {:.0}C {:.0}% {:.0}W {}RPM ({}) | RAM {:.0}% ({}/{} MB{}) | Disk I/O R {:.1} / W {:.1} MB/s | Net up {:.1} / down {:.1} KB/s",
             s.source_note,
+            cpu_name_part,
             s.cpu_temp_c,
             s.cpu_usage_pct,
             s.cpu_power_w,
@@ -550,6 +561,8 @@ fn main() {
             s.gpu_usage_pct,
             s.gpu_power_w,
             s.gpu_clock_mhz,
+            s.gpu_vram_used_mb,
+            s.gpu_vram_total_mb,
             s.psu_temp_c,
             s.psu_usage_pct,
             s.psu_power_w,
@@ -557,7 +570,12 @@ fn main() {
             if s.psu_source.is_empty() { "est" } else { s.psu_source },
             s.ram_usage_pct,
             s.ram_used_mb,
-            s.ram_total_mb
+            s.ram_total_mb,
+            ram_speed_part,
+            s.disk_read_mb_s,
+            s.disk_write_mb_s,
+            s.net_up_kb_s,
+            s.net_down_kb_s
         );
         if s.needs_admin {
             println!("note: PawnIO module found but Administrator rights are required for CPU temp/power/fan RPM (or enable HWiNFO64 Shared Memory).");

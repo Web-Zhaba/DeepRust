@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#quick-start)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-Ultra-lightweight, open-source **Rust driver and software-rendered GUI (`v0.2.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a tiny zero-bloat daemon and software-rendered control panel.
+Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.3.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a tiny zero-bloat daemon and full 6-screen control suite.
 
 > **Hardware verification status:** Only **CH270-DIGITAL (`3633:0016`)** is currently **confirmed working** on physical hardware. All other DeepCool Digital models listed below are implemented from static protocol analysis and remain **unconfirmed** until tested by users on real hardware. Have one of them? Please open a [Device Compatibility Report](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)!
 
@@ -19,31 +19,34 @@ Ultra-lightweight, open-source **Rust driver and software-rendered GUI (`v0.2.0`
 DeepRust reaches **100%** only when **all three** of the following criteria are met:
 
 1. All 20 DeepCool Digital catalog devices are confirmed working on physical hardware.
-2. Full feature parity with the official DeepCool app (excluding monitoring graphs and profile switching).
+2. Full feature parity with the official DeepCool 1.2.18 suite — including Monitoring Dashboard, Computer Configuration (PC Specs), Devices List, Device Detail, Smart Fan Control, and Settings & Diagnostics.
 3. Confirmed stable real-hardware operation on native Linux (not just CI builds).
 
 ```text
 Overall:                 [██████████░░░░░░░░░░]  52%  (avg of 3 criteria: 5% / 100% / 50%)
 
 Device Verification      [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 devices confirmed on hardware)
-App Features (v0.2.0)    [████████████████████] 100%  (excl. monitoring graphs & profiles)
+Full App Parity (v0.3.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, Settings)
 Linux Hardware Testing   [██████████░░░░░░░░░░]  50%  (CI build & tests pass; awaiting real HW test)
-Windows Telemetry & GUI  [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
+Windows Suite (v0.3.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
 ```
 
-> **Note:** Previous releases reported a higher headline percentage based on core driver progress alone. Starting with `v0.2.0`, the progress bar reflects the honest average of the three release-gate criteria above. See [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md) for the clean-room feature-parity audit against DeepCool 1.2.18.
+> **Note:** Previous releases excluded monitoring graphs and fan control from the parity bar. Starting with `v0.3.0`, the progress bar measures the **full 100% criterion** across all three release gates (20-device hardware verification, full DeepCool 1.2.18 suite parity, and native Linux real-hardware testing). See [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md) for the clean-room audit against DeepCool 1.2.18.
 
-## What's New in v0.2.0
+## What's New in v0.3.0
 
-- **3-tab GUI layout** aligned with [docs/DESIGN.md](docs/DESIGN.md) and [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md): **Device / Display**, **Settings**, and **Diagnostics & Logs**, with a persistent 7-segment display preview, flat matte warm-tinted surfaces, Rust Orange accent, Dark / Light / System themes, and a light matte LCD bezel in Light theme.
-- **Multi-language UI (`EN` / `RU` / `ZH`)**: Simplified Chinese (`简体中文`), Russian, and English with `language = "system"` OS locale auto-detection and a 3-tier font fallback chain (`Barlow` → Cyrillic system sans → CJK system fonts).
-- **Compact / Always-on-Top mini-widget**: toggleable compact floating display preview (`compact_mode`, `always_on_top`) with quick Pin, Expand, Power, and mode cycle controls.
-- **Global hotkeys**: `Ctrl+Alt+D` (toggle display power) and `Ctrl+Alt+M` (cycle display mode) natively on Windows (`RegisterHotKey`), and via daemon IPC on Linux (`deeprustd --toggle-power`, `deeprustd --next-mode`) for binding in GNOME, KDE, Hyprland, or i3.
-- **Configurable overheat alerts**: `warn_temp_c` (default `75°C`) and `crit_temp_c` (default `88°C`) drive preview warning/critical colors and the `ak-classic` hardware alert flag.
-- **Auto-blank on sleep / lock / exit**: independent toggles for `blank_on_sleep` (default `true`), `blank_on_lock` (default `false`), and `blank_on_exit` (default `false`), wired to Win32 `WM_POWERBROADCAST` and `WM_WTSSESSION_CHANGE` notifications.
-- **Configurable `AUTO` cycle filter**: include or exclude individual modes via `cycle_cpu`, `cycle_gpu`, `cycle_psu` (or `cycle_modes = "cpu,gpu"` / `--cycle-modes`).
-- **Zero-dependency rolling file logger**: writes compact entries to `%APPDATA%\DeepRust\deeprust.log` (Windows) or `~/.config/deeprust/deeprust.log` (Linux) with ~512 KB rotation to `deeprust.log.1`, plus `deeprustd --dump-log` and GUI **Copy Log** / **Open Log** buttons.
-- **Optional stdio JSON-RPC MCP server**: run `deeprustd --mcp` to query devices, telemetry, config, and logs or toggle display mode/power from AI tools and automation clients. See [docs/MCP.md](docs/MCP.md).
+`v0.3.0` expands DeepRust from a display control panel into a **full 6-screen suite** matching DeepCool 1.2.18 — still zero-GPU software-rendered and zero external runtime bloat:
+
+1. **Monitoring Dashboard** — CPU/GPU dual radial gauges, multi-GPU selector (discrete & integrated), VRAM usage, RAM speed (`MHz`), Storage drive cards + read/write throughput (`MB/s`), and Network RX/TX rates (`KB/s`).
+2. **Computer Configuration** — Zero-WMI hardware & OS specifications collected directly from SMBIOS Type 2/17, Registry, OS APIs, and Linux DMI/sysfs (device name, OS, CPU, GPUs, motherboard, memory DIMMs, storage drives).
+3. **Devices List** — Connected DeepCool catalog cards with live KPI readouts and a clean empty state when no USB `0x3633` device is attached.
+4. **Device Detail** — Authentic wide horizontal CH270-DIGITAL 7-segment display panel, power toggle, mode selector, `AUTO` cycle filter (`cycle_cpu`/`cycle_gpu`/`cycle_psu`), rotation interval (`3s`/`5s`/`7s`), fan I/O header selector, and rated PSU wattage.
+5. **Smart Fan Control** — `Motherboard : ON/OFF` failsafe (defaults to BIOS/SmartFan control and restores original state on exit/drop), 5 profiles (`Silent`, `Standard`, `Performance`, `Full Speed`, `Custom`), 5-step ramp-up/ramp-down smoothness sliders, and an interactive PWM curve editor backed by PawnIO `LpcIO.bin` on Windows or native `/sys/class/hwmon/hwmon*/pwm*` on Linux, persisted in `fans.toml`.
+6. **Settings & Diagnostics** — Autostart, close-to-tray, `ABOVE_NORMAL` priority, `°C`/`°F`, `EN`/`RU`/`ZH` i18n, Auto/Light/Dark themes, Warn/Crit overheat alerts, sleep/lock/exit display blanking, global hotkeys, rolling log viewer with **Copy Log** / **Open Log**, TX Hex inspector, and Demo/Live toggle.
+
+Plus:
+- **Compact / Always-on-Top mini-widget** (`compact_mode`, `always_on_top`) with quick Pin, Expand, Power, and mode cycle controls.
+- **Optional stdio JSON-RPC MCP server** (`deeprustd --mcp`) — now with **7 tools**, including the new `get_specs` tool and enriched `get_status` payload (CPU name, multi-GPU/VRAM, RAM MHz, disk capacity & I/O, network rates). See [docs/MCP.md](docs/MCP.md).
 
 ## Why DeepRust?
 
@@ -61,13 +64,13 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 
 | Component | Architecture | Dependencies |
 |---|---|---|
-| `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, IPC, rolling logger, telemetry, HID | **0 crates** |
-| `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC + stdio MCP server | `deeprust-core` only |
-| `deeprust-gui` | 3-tab control panel, mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` |
+| `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, fan curve engine (`fans.toml`/PWM), sysinfo (SMBIOS/DMI), IPC, rolling logger, telemetry, HID | **0 crates** |
+| `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC + stdio MCP server (7 tools) | `deeprust-core` only |
+| `deeprust-gui` | 6-screen suite (Monitoring, Specs, Devices, Detail, Fan Control, Settings & Diagnostics), mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` |
 
 ### Measured Resource Usage (Windows x86_64 — v0.1.1 baseline)
 
-Measured on **`v0.1.1`** release builds (`target/release/`): **225 KB** (`deeprustd.exe`) and **645 KB** (`deeprust-gui.exe`) are the **on-disk binary sizes**; runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache. `v0.2.0` adds zero new crate dependencies and has not yet been re-benchmarked.
+Measured on **`v0.1.1`** release builds (`target/release/`): **225 KB** (`deeprustd.exe`) and **645 KB** (`deeprust-gui.exe`) are the **on-disk binary sizes**; runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache. `v0.3.0` adds zero new crate dependencies and has not yet been re-benchmarked.
 
 | Mode | Binary Size | Working Set (RAM) | Private Bytes | CPU (first 4–5s) |
 |---|---:|---:|---:|---:|
@@ -204,16 +207,17 @@ deeprustd --off                                # Blank the display and exit
 ### `deeprust-gui`
 
 ```bash
-deeprust-gui                                   # Launch 3-tab GUI (auto-detects theme & language)
+deeprust-gui                                   # Launch 6-screen suite GUI (auto-detects theme & language)
 deeprust-gui --demo --compact                  # Compact floating preview with synthetic telemetry
 deeprust-gui --theme light --lang zh           # Session override: Light theme, Simplified Chinese
-deeprust-gui --tab diag                        # Open directly on Diagnostics & Logs tab
+deeprust-gui --tab diag                        # Open directly on Settings & Diagnostics
 deeprust-gui --minimized                       # Start minimized to system tray
 ```
 
 ## Configuration & Logs
 
 - **Config file**: `~/.config/deeprust/config.toml` (Linux) or `%APPDATA%\DeepRust\config.toml` (Windows).
+- **Fan control file**: `~/.config/deeprust/fans.toml` (Linux) or `%APPDATA%\DeepRust\fans.toml` (Windows).
 - **Rolling log file**: `~/.config/deeprust/deeprust.log` (Linux) or `%APPDATA%\DeepRust\deeprust.log` (Windows), automatically rotated at ~512 KB to `deeprust.log.1`.
 
 ```toml
@@ -243,12 +247,26 @@ compact_mode = false    # Compact mini-widget window
 always_on_top = false   # Keep window pinned above other windows
 ```
 
+`fans.toml` (smart fan control, safe BIOS failsafe default):
+
+```toml
+motherboard_control = true              # true = keep BIOS/SmartFan control (safe default)
+channel_count = 5
+
+fan0_name = "Fan #1"
+fan0_preset = "standard"                # silent, standard, performance, full_speed, custom
+fan0_curve = "30:25,50:40,65:55,80:75,100:100"
+fan0_ramp_up = 2                        # 0 (slowest/smoothest) ..= 4 (instant)
+fan0_ramp_down = 2                      # 0 (slowest/smoothest) ..= 4 (instant)
+fan0_synced = false
+```
+
 - **Auto-cycle (`auto_cycle = true`)**: enabled by default — rotates through enabled modes in `CPU (GHz) → CPU (RPM, when > 0) → GPU → PSU` order. Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`. Use `cycle_cpu` / `cycle_gpu` / `cycle_psu` (or the shorthand `cycle_modes = "cpu,gpu"` / `--cycle-modes`) to restrict the rotation.
-- **Diagnostics & bug reports**: open the **Diagnostics & Logs** tab in `deeprust-gui` and click **Copy Log** or **Open Log**, or run `deeprustd --dump-log` to capture version, OS, config, USB VID/PID/serial/protocol, telemetry backend, last TX packet hex, and the tail of `deeprust.log`.
+- **Diagnostics & bug reports**: open **Settings & Diagnostics** in `deeprust-gui` and click **Copy Log** or **Open Log**, or run `deeprustd --dump-log` to capture version, OS, config, USB VID/PID/serial/protocol, telemetry backend, last TX packet hex, and the tail of `deeprust.log`.
 
 ## MCP Server (Optional)
 
-DeepRust includes a lightweight, zero-dependency stdio JSON-RPC 2.0 **MCP server** (`deeprustd --mcp`) exposing `list_devices`, `get_status`, `get_config`, `set_mode`, `set_power`, and `get_log` so AI assistants and automation tools can inspect or control your display safely. See [docs/MCP.md](docs/MCP.md) for client configuration snippets and Linux hotkey examples.
+DeepRust includes a lightweight, zero-dependency stdio JSON-RPC 2.0 **MCP server** (`deeprustd --mcp`) exposing 7 tools — `list_devices`, `get_status`, `get_config`, `set_mode`, `set_power`, `get_log`, and `get_specs` — so AI assistants and automation tools can inspect telemetry, hardware specs, and config or control your display safely. See [docs/MCP.md](docs/MCP.md) for client configuration snippets and Linux hotkey examples.
 
 ## Contributing
 

@@ -43,13 +43,37 @@ You can also pass `--config /path/to/config.toml` if you use a non-default confi
 | Tool | Arguments | Description |
 | --- | --- | --- |
 | `list_devices` | *(none)* | List connected DeepCool Digital USB HID devices (`VID 0x3633`). |
-| `get_status` | *(none)* | Sample current CPU/GPU/PSU/RAM telemetry, fan RPMs, active config, source/backend, and connected device/protocol. |
+| `get_status` | *(none)* | Sample current telemetry (`cpu_name`, `cpu`, `gpu`, `gpus[]`, `psu`, `ram`, `ram_speed_mhz`, `disks[]`, `disk_read_mb_s`, `disk_write_mb_s`, `net_up_kb_s`, `net_down_kb_s`, `fans[]`), active `config`, `source`/`psu_source`, and connected `device`/`protocol`. |
 | `get_config` | *(none)* | Read all configuration fields from `config_path`. |
 | `set_mode` | `mode`: `"cpu" \| "gpu" \| "psu" \| "auto"` | Update display mode, persist config, and notify a running Linux daemon via IPC if available. |
 | `set_power` | `screen_on`: `boolean` | Turn the digital display on or off, persist config, and notify a running Linux daemon via IPC if available. |
 | `get_log` | `lines` *(optional)*: integer `1..=500` (default `50`) | Return the tail of `deeprust.log` plus the current outgoing HID TX packet hex. |
+| `get_specs` | *(none)* | Collect static hardware and OS specifications (`device_name`, `os_name`, `cpu_name`, `gpus[]`, `motherboard`, `memory_modules[]`, `storage_drives[]`) without WMI or PowerShell. |
 
 All tool calls return standard MCP content blocks (`{"content":[{"type":"text","text":"..."}]}`), with `isError: true` on invalid arguments or unknown tool names.
+
+### `get_status` Fields
+
+In addition to the summary objects (`cpu`, `gpu`, `psu`, `ram`, `config`, `device`, `fans`), `get_status` returns:
+
+- `cpu_name` (`string`): Detected CPU model name (empty if unavailable).
+- `gpus` (`array`): Per-GPU telemetry entries with `name`, `temp_c`, `usage_pct`, `power_w`, `clock_mhz`, `vram_used_mb`, `vram_total_mb`, and `discrete` (`boolean`).
+- `ram_speed_mhz` (`integer`): Reported memory speed in MHz from SMBIOS (`0` if unavailable).
+- `disks` (`array`): Logical disk / mount capacity entries with `label`, `mount`, `used_gb`, `total_gb`, and `usage_pct`.
+- `disk_read_mb_s`, `disk_write_mb_s` (`number`): Aggregate disk read/write throughput in MB/s.
+- `net_up_kb_s`, `net_down_kb_s` (`number`): Aggregate network transmit/receive throughput in KB/s.
+
+### `get_specs` Fields
+
+Calls `deeprust_core::sysinfo::SystemSpecs::collect(demo)` (respecting `--demo`) and returns:
+
+- `device_name` (`string`): Host / computer name.
+- `os_name` (`string`): Operating system name, architecture, and build/version.
+- `cpu_name` (`string`): CPU model name.
+- `gpus` (`string[]`): Detected display adapters.
+- `motherboard` (`string`): Baseboard manufacturer and product name.
+- `memory_modules` (`string[]`): Populated memory DIMMs from SMBIOS Type 17 (or total memory fallback).
+- `storage_drives` (`string[]`): Detected physical storage drives.
 
 ## Linux Global Hotkeys via Daemon IPC
 
