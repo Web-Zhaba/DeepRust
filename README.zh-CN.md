@@ -10,7 +10,7 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI（`v0.2.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以极小体积的守护进程和控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.3.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以极小体积的守护进程和完整的 6 屏控制套件替代约 750 MB 的官方 DeepCool Electron 套件。
 
 > **硬件验证状态：** 目前仅 **CH270-DIGITAL (`3633:0016`)** 已在实体硬件上**确认可用**。下文列出的其余 DeepCool Digital 型号均基于静态协议分析实现，在用户完成实机测试前仍标记为**未确认**。如果你拥有其中任意型号，欢迎提交 [设备兼容性报告](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)！
 
@@ -19,31 +19,34 @@
 仅当以下**全部三项**标准同时满足时，项目才视为达到 **100%**：
 
 1. DeepCool Digital 目录中的全部 20 款设备均已在实体硬件上验证可用。
-2. 与官方 DeepCool 应用实现完整功能对等（不包含监控曲线图与配置文件切换）。
+2. 与官方 DeepCool 1.2.18 套件实现完整功能对等 —— 涵盖监控面板、电脑配置（硬件信息）、设备列表、设备详情、智能风扇控制与设置诊断。
 3. 在原生 Linux 实体硬件上确认稳定运行（而不仅限于 CI 构建通过）。
 
 ```text
 总体进度:                [██████████░░░░░░░░░░]  52%  (三项标准均值: 5% / 100% / 50%)
 
 设备硬件验证             [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 款设备已实机确认)
-应用功能 (v0.2.0)        [████████████████████] 100%  (不含监控曲线与配置文件)
+完整功能对等 (v0.3.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、设置)
 Linux 实机测试           [██████████░░░░░░░░░░]  50%  (CI 构建与测试通过；待实机验证)
-Windows 遥测与 GUI       [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
+Windows 套件 (v0.3.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
 ```
 
-> **说明：** 早期版本的总体进度仅基于核心驱动开发阶段计算。自 `v0.2.0` 起，进度条如实反映上述三项发布门槛的平均值。关于 DeepCool 1.2.18 的净室（clean-room）功能对等审计，请参阅 [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)。
+> **说明：** 早期版本的进度条排除了监控图表与风扇控制。自 `v0.3.0` 起，进度条按**完整 100% 标准**如实评估上述三项发布门槛（20 款设备实机验证、DeepCool 1.2.18 全功能对等、原生 Linux 实机测试）。关于 DeepCool 1.2.18 的净室（clean-room）审计，请参阅 [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)。
 
-## v0.2.0 更新亮点
+## v0.3.0 更新亮点
 
-- **三标签页 GUI 布局**，遵循 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)：**设备 / 显示**、**设置**、**诊断与日志**，保留常驻 7 段数码管预览、暖色调哑光扁平界面、Rust Orange 强调色、Dark / Light / System 三套主题，并在浅色模式下采用浅色哑光 LCD 边框。
-- **多语言界面（`EN` / `RU` / `ZH`）**：内置英文、俄文与简体中文，支持 `language = "system"` 自动识别系统语言，以及三级字体回退链（`Barlow` → 西里尔系统无衬线字体 → CJK 系统字体）。
-- **紧凑 / 置顶迷你小组件**：支持 `compact_mode` 与 `always_on_top`，仅保留预览面板与快捷的置顶（Pin）、展开（Expand）、电源及模式切换按钮。
-- **全局快捷键**：Windows 原生支持 `Ctrl+Alt+D`（开关屏幕）与 `Ctrl+Alt+M`（循环切换模式，`RegisterHotKey`）；Linux 可通过守护进程 IPC（`deeprustd --toggle-power`、`deeprustd --next-mode`）绑定至 GNOME、KDE、Hyprland 或 i3。
-- **可配置过热告警阈值**：`warn_temp_c`（默认 `75°C`）与 `crit_temp_c`（默认 `88°C`）同时控制预览警告/危急配色与 `ak-classic` 硬件告警标志位。
-- **休眠 / 锁屏 / 退出自动熄屏**：独立配置 `blank_on_sleep`（默认 `true`）、`blank_on_lock`（默认 `false`）和 `blank_on_exit`（默认 `false`），在 Windows 上监听 `WM_POWERBROADCAST` 与 `WM_WTSSESSION_CHANGE` 事件。
-- **可配置 `AUTO` 轮播筛选**：通过 `cycle_cpu`、`cycle_gpu`、`cycle_psu`（或简写 `cycle_modes = "cpu,gpu"` / `--cycle-modes`）自由勾选参与自动轮播的模式。
-- **零依赖滚动文件日志**：记录精简日志到 `%APPDATA%\DeepRust\deeprust.log`（Windows）或 `~/.config/deeprust/deeprust.log`（Linux），约 512 KB 自动轮转至 `deeprust.log.1`；并提供 `deeprustd --dump-log` 与 GUI 中的 **Copy Log** / **Open Log** 按钮。
-- **可选 stdio JSON-RPC MCP 服务器**：运行 `deeprustd --mcp` 即可供 AI 助手或自动化工具安全查询设备、遥测、配置、日志并切换显示状态，详见 [docs/MCP.md](docs/MCP.md)。
+`v0.3.0` 将 DeepRust 扩展为对标 DeepCool 1.2.18 的**完整 6 屏套件** —— 依然保持零 GPU 开销纯软件渲染与零冗余依赖：
+
+1. **监控面板（Monitoring Dashboard）** —— CPU/GPU 双环形仪表盘、多 GPU 切换器（独显与核显）、显存 VRAM、内存频率（`MHz`）、存储磁盘卡片与读写速率（`MB/s`）、网络上下行速率（`KB/s`）。
+2. **电脑配置（Computer Configuration）** —— 零 WMI/PowerShell 采集，直接读取 SMBIOS Type 2/17、注册表、OS API 与 Linux DMI/sysfs（设备名称、操作系统、CPU、GPU、主板、内存条、存储硬盘）。
+3. **设备列表（Devices List）** —— 展示已连接的 DeepCool 目录设备卡片与实时 KPI 指标，无 USB `0x3633` 设备时呈现清晰的空状态提示。
+4. **设备详情（Device Detail）** —— 还原 CH270-DIGITAL 宽幅横向 7 段数码管面板，支持电源开关、模式选择、`AUTO` 轮播筛选（`cycle_cpu`/`cycle_gpu`/`cycle_psu`）、轮播间隔（`3`/`5`/`7` 秒）、风扇 I/O 测速选择及电源额定功率设置。
+5. **智能风扇控制（Smart Fan Control）** —— 默认启用 `Motherboard : ON/OFF` 安全回退（由 BIOS/SmartFan 接管并在退出时自动恢复原状），内置 5 种预设（`Silent`、`Standard`、`Performance`、`Full Speed`、`Custom`）、5 档升降速平滑滑块与交互式 PWM 曲线编辑器（Windows 通过 PawnIO `LpcIO.bin`、Linux 通过 `/sys/class/hwmon/hwmon*/pwm*`），配置持久化于 `fans.toml`。
+6. **设置与诊断（Settings & Diagnostics）** —— 开机自启、最小化至托盘、`ABOVE_NORMAL` 优先级、`°C`/`°F`、`EN`/`RU`/`ZH` 多语言、Auto/Light/Dark 主题、Warn/Crit 过热告警、休眠/锁屏/退出自动熄屏、全局快捷键、滚动日志与 **Copy Log** / **Open Log** 按钮、TX Hex 查看器以及 Demo/Live 切换。
+
+此外还包括：
+- **紧凑 / 置顶迷你小组件**（`compact_mode`、`always_on_top`），内置快捷置顶、展开、电源与模式切换按钮。
+- **可选 stdio JSON-RPC MCP 服务器**（`deeprustd --mcp`）—— 现已提供 **7 个工具**，新增 `get_specs` 并增强 `get_status`（CPU 型号、多 GPU/VRAM、内存频率、磁盘容量与 I/O、网络速率）。详见 [docs/MCP.md](docs/MCP.md)。
 
 ## 为什么选择 DeepRust？
 
@@ -61,13 +64,13 @@ Windows 遥测与 GUI       [█████████████████
 
 | 组件 | 架构职责 | 外部依赖 |
 |---|---|---|
-| `deeprust-core` | 协议编码器（`0x68` 与 classic）、设备表、配置、IPC、滚动日志、遥测、HID | **0 crate** |
-| `deeprustd` | 无头 CLI + 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器 | 仅 `deeprust-core` |
-| `deeprust-gui` | 三标签控制面板、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue` |
+| `deeprust-core` | 协议编码器（`0x68` 与 classic）、设备表、配置、风扇曲线引擎（`fans.toml`/PWM）、sysinfo（SMBIOS/DMI）、IPC、滚动日志、遥测、HID | **0 crate** |
+| `deeprustd` | 无头 CLI + 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（7 工具） | 仅 `deeprust-core` |
+| `deeprust-gui` | 6 屏套件（监控、配置、设备、详情、风扇控制、设置与诊断）、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue` |
 
 ### 实测资源占用（Windows x86_64 — v0.1.1 基准）
 
-以下数据测自 **`v0.1.1`** Release 构建（`target/release/`）：**225 KB**（`deeprustd.exe`）和 **645 KB**（`deeprust-gui.exe`）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。`v0.2.0` 未新增任何 crate 依赖，暂未重新基准测试。
+以下数据测自 **`v0.1.1`** Release 构建（`target/release/`）：**225 KB**（`deeprustd.exe`）和 **645 KB**（`deeprust-gui.exe`）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。`v0.3.0` 未新增任何 crate 依赖，暂未重新基准测试。
 
 | 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（前 4–5 秒） |
 |---|---:|---:|---:|---:|
@@ -204,16 +207,17 @@ deeprustd --off                                # 熄屏并退出
 ### `deeprust-gui`
 
 ```bash
-deeprust-gui                                   # 启动三标签 GUI（自动检测主题与语言）
+deeprust-gui                                   # 启动 6 屏 GUI 套件（自动检测主题与语言）
 deeprust-gui --demo --compact                  # 启动紧凑悬浮迷你小组件（合成数据）
 deeprust-gui --theme light --lang zh           # 当前会话临时覆盖为浅色主题 + 简体中文
-deeprust-gui --tab diag                        # 直接打开“诊断与日志”标签页
+deeprust-gui --tab diag                        # 直接打开“设置与诊断”界面
 deeprust-gui --minimized                       # 启动时最小化至系统托盘
 ```
 
 ## 配置与日志
 
 - **配置文件**：`~/.config/deeprust/config.toml`（Linux）或 `%APPDATA%\DeepRust\config.toml`（Windows）。
+- **风扇配置文件**：`~/.config/deeprust/fans.toml`（Linux）或 `%APPDATA%\DeepRust\fans.toml`（Windows）。
 - **滚动日志文件**：`~/.config/deeprust/deeprust.log`（Linux）或 `%APPDATA%\DeepRust\deeprust.log`（Windows），约 512 KB 自动轮转至 `deeprust.log.1`。
 
 ```toml
@@ -243,12 +247,26 @@ compact_mode = false    # 紧凑迷你小组件窗口
 always_on_top = false   # 窗口置顶
 ```
 
+`fans.toml`（智能风扇控制，默认安全回退至主板 BIOS 控制）：
+
+```toml
+motherboard_control = true              # true = 保持 BIOS/SmartFan 控制（安全默认值）
+channel_count = 5
+
+fan0_name = "Fan #1"
+fan0_preset = "standard"                # silent, standard, performance, full_speed, custom
+fan0_curve = "30:25,50:40,65:55,80:75,100:100"
+fan0_ramp_up = 2                        # 0（最平滑）..= 4（即时响应）
+fan0_ramp_down = 2                      # 0（最平滑）..= 4（即时响应）
+fan0_synced = false
+```
+
 - **自动轮播（`auto_cycle = true`）**：默认开启，按 `CPU (GHz) → CPU (RPM，仅 > 0 时) → GPU → PSU` 顺序轮播已启用的模式。若无风扇转速传感器（`fan_rpm == 0`），CPU 模式会保持显示频率（`0x02`）而非交替显示 `0 RPM`。可通过 `cycle_cpu` / `cycle_gpu` / `cycle_psu`（或简写 `cycle_modes = "cpu,gpu"` / `--cycle-modes`）自定义轮播集合。
-- **诊断与问题反馈**：在 `deeprust-gui` 中切换至 **诊断与日志** 标签页点击 **Copy Log** 或 **Open Log**，或运行 `deeprustd --dump-log`，即可导出版本号、系统信息、配置、USB VID/PID/序列号/协议、遥测后端、最近一次 TX 报文 hex 以及 `deeprust.log` 末尾日志。
+- **诊断与问题反馈**：在 `deeprust-gui` 中打开 **设置与诊断** 并点击 **Copy Log** 或 **Open Log**，或运行 `deeprustd --dump-log`，即可导出版本号、系统信息、配置、USB VID/PID/序列号/协议、遥测后端、最近一次 TX 报文 hex 以及 `deeprust.log` 末尾日志。
 
 ## MCP 服务器（可选）
 
-DeepRust 内置零依赖的 stdio JSON-RPC 2.0 **MCP 服务器**（`deeprustd --mcp`），提供 `list_devices`、`get_status`、`get_config`、`set_mode`、`set_power` 和 `get_log` 六个工具，便于 AI 助手和自动化脚本安全查询或控制数显屏。客户端配置示例与 Linux 快捷键配置请见 [docs/MCP.md](docs/MCP.md)。
+DeepRust 内置零依赖的 stdio JSON-RPC 2.0 **MCP 服务器**（`deeprustd --mcp`），提供 **7 个工具**：`list_devices`、`get_status`、`get_config`、`set_mode`、`set_power`、`get_log` 和 `get_specs`，便于 AI 助手和自动化脚本安全查询遥测、硬件配置或控制数显屏。客户端配置示例与 Linux 快捷键配置请见 [docs/MCP.md](docs/MCP.md)。
 
 ## 参与贡献
 

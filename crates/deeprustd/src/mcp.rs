@@ -10,6 +10,7 @@ use deeprust_core::logger;
 use deeprust_core::protocol::{
     active_frame_len, build_close_report, build_update_report_with_alert, format_hex,
 };
+use deeprust_core::sysinfo::SystemSpecs;
 use deeprust_core::telemetry::TelemetryCollector;
 use deeprust_core::{DeviceInfo, ProtocolFamily};
 use std::io::{self, BufRead, Write};
@@ -433,6 +434,7 @@ impl<'a> JsonParser<'a> {
 pub struct McpServer {
     config_path: PathBuf,
     collector: TelemetryCollector,
+    demo: bool,
 }
 
 impl McpServer {
@@ -440,6 +442,7 @@ impl McpServer {
         Self {
             config_path,
             collector: TelemetryCollector::new(demo),
+            demo,
         }
     }
 
@@ -530,6 +533,7 @@ impl McpServer {
             "set_mode" => self.tool_set_mode(args),
             "set_power" => self.tool_set_power(args),
             "get_log" => self.tool_get_log(args),
+            "get_specs" => self.tool_get_specs(),
             other => tool_error(&format!("unknown tool: {other}")),
         }
     }
@@ -551,6 +555,8 @@ impl McpServer {
         let mut snap = self.collector.sample();
         snap.apply_psu_rating(cfg.psu_rated_w);
 
+        let round1 = |v: f32| ((v as f64) * 10.0).round() / 10.0;
+
         let fans: Vec<JsonValue> = snap
             .fans
             .iter()
@@ -559,6 +565,37 @@ impl McpServer {
                     ("id", JsonValue::str(&f.id)),
                     ("label", JsonValue::str(&f.label)),
                     ("rpm", JsonValue::int(f.rpm as i64)),
+                ])
+            })
+            .collect();
+
+        let gpus: Vec<JsonValue> = snap
+            .gpus
+            .iter()
+            .map(|g| {
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str(&g.name)),
+                    ("temp_c", JsonValue::Number(g.temp_c as f64)),
+                    ("usage_pct", JsonValue::Number(g.usage_pct as f64)),
+                    ("power_w", JsonValue::Number(g.power_w as f64)),
+                    ("clock_mhz", JsonValue::Number(g.clock_mhz as f64)),
+                    ("vram_used_mb", JsonValue::int(g.vram_used_mb as i64)),
+                    ("vram_total_mb", JsonValue::int(g.vram_total_mb as i64)),
+                    ("discrete", JsonValue::Bool(g.discrete)),
+                ])
+            })
+            .collect();
+
+        let disks: Vec<JsonValue> = snap
+            .disks
+            .iter()
+            .map(|d| {
+                JsonValue::obj(vec![
+                    ("label", JsonValue::str(&d.label)),
+                    ("mount", JsonValue::str(&d.mount)),
+                    ("used_gb", JsonValue::Number(round1(d.used_gb))),
+                    ("total_gb", JsonValue::Number(round1(d.total_gb))),
+                    ("usage_pct", JsonValue::Number(round1(d.usage_pct))),
                 ])
             })
             .collect();
@@ -580,6 +617,7 @@ impl McpServer {
                 }),
             ),
             ("needs_admin", JsonValue::Bool(snap.needs_admin)),
+            ("cpu_name", JsonValue::str(&snap.cpu_name)),
             (
                 "cpu",
                 JsonValue::obj(vec![
@@ -598,6 +636,7 @@ impl McpServer {
                     ("clock_mhz", JsonValue::Number(snap.gpu_clock_mhz as f64)),
                 ]),
             ),
+            ("gpus", JsonValue::Array(gpus)),
             (
                 "psu",
                 JsonValue::obj(vec![
@@ -615,6 +654,12 @@ impl McpServer {
                     ("total_mb", JsonValue::int(snap.ram_total_mb as i64)),
                 ]),
             ),
+            ("ram_speed_mhz", JsonValue::int(snap.ram_speed_mhz as i64)),
+            ("disks", JsonValue::Array(disks)),
+            ("disk_read_mb_s", JsonValue::Number(round1(snap.disk_read_mb_s))),
+            ("disk_write_mb_s", JsonValue::Number(round1(snap.disk_write_mb_s))),
+            ("net_up_kb_s", JsonValue::Number(round1(snap.net_up_kb_s))),
+            ("net_down_kb_s", JsonValue::Number(round1(snap.net_down_kb_s))),
             ("fans", JsonValue::Array(fans)),
             (
                 "config",
@@ -745,6 +790,29 @@ impl McpServer {
             ("protocol", JsonValue::str(proto.as_str())),
             ("tx_packet_hex", JsonValue::str(pkt_hex)),
             ("log", JsonValue::str(tail)),
+        ]);
+        tool_text(&payload.to_json_string())
+    }
+
+    fn tool_get_specs(&self) -> JsonValue {
+        let specs = SystemSpecs::collect(self.demo);
+        let payload = JsonValue::obj(vec![
+            ("device_name", JsonValue::str(&specs.device_name)),
+            ("os_name", JsonValue::str(&specs.os_name)),
+            ("cpu_name", JsonValue::str(&specs.cpu_name)),
+            (
+                "gpus",
+                JsonValue::Array(specs.gpus.iter().map(JsonValue::str).collect()),
+            ),
+            ("motherboard", JsonValue::str(&specs.motherboard)),
+            (
+                "memory_modules",
+                JsonValue::Array(specs.memory_modules.iter().map(JsonValue::str).collect()),
+            ),
+            (
+                "storage_drives",
+                JsonValue::Array(specs.storage_drives.iter().map(JsonValue::str).collect()),
+            ),
         ]);
         tool_text(&payload.to_json_string())
     }
@@ -886,7 +954,7 @@ fn tools_list_result() -> JsonValue {
             (
                 "description",
                 JsonValue::str(
-                    "Sample current CPU/GPU/PSU/RAM telemetry, fan RPMs, active config, and connected device/protocol.",
+                    "Sample current CPU/GPU/PSU/RAM telemetry, multi-GPU/VRAM, disk capacity & I/O, network rates, fan RPMs, active config, and connected device/protocol.",
                 ),
             ),
             ("inputSchema", empty_schema()),
@@ -982,6 +1050,16 @@ fn tools_list_result() -> JsonValue {
                     ("additionalProperties", JsonValue::Bool(false)),
                 ]),
             ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::str("get_specs")),
+            (
+                "description",
+                JsonValue::str(
+                    "Collect static hardware and OS specifications (device name, OS, CPU, GPUs, motherboard, memory modules, storage drives).",
+                ),
+            ),
+            ("inputSchema", empty_schema()),
         ]),
     ];
     JsonValue::obj(vec![("tools", JsonValue::Array(tools))])
@@ -1100,7 +1178,8 @@ mod tests {
                 "get_config",
                 "set_mode",
                 "set_power",
-                "get_log"
+                "get_log",
+                "get_specs"
             ]
         );
         for t in tools {
@@ -1236,6 +1315,118 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"does_not_exist"}}"#,
         );
         assert!(extract_text(&unknown).1);
+
+        let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn tools_call_get_specs_and_enriched_status() {
+        let cfg_path = temp_config_path("specs-status");
+        let _ = fs::remove_file(&cfg_path);
+        let mut server = McpServer::new(cfg_path.clone(), true);
+
+        let extract_text = |resp: &JsonValue| -> (String, bool) {
+            let res = resp.get("result").expect("tool result");
+            let is_err = res
+                .get("isError")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let content = match res.get("content") {
+                Some(JsonValue::Array(arr)) => arr,
+                other => panic!("expected content array, got {other:?}"),
+            };
+            let text = content[0]
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .expect("text content")
+                .to_string();
+            (text, is_err)
+        };
+
+        // Enriched get_status (demo mode).
+        let r = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#,
+        );
+        let (text, is_err) = extract_text(&r);
+        assert!(!is_err);
+        let status = parse_json(&text).expect("valid status JSON");
+        assert_eq!(
+            status.get("cpu_name").and_then(JsonValue::as_str),
+            Some("AMD Ryzen 5 7600X3D")
+        );
+        assert_eq!(
+            status.get("ram_speed_mhz").and_then(JsonValue::as_f64),
+            Some(6000.0)
+        );
+        assert!(status.get("disk_read_mb_s").and_then(JsonValue::as_f64).is_some());
+        assert!(status.get("disk_write_mb_s").and_then(JsonValue::as_f64).is_some());
+        assert!(status.get("net_up_kb_s").and_then(JsonValue::as_f64).is_some());
+        assert!(status.get("net_down_kb_s").and_then(JsonValue::as_f64).is_some());
+
+        let gpus = match status.get("gpus") {
+            Some(JsonValue::Array(arr)) => arr,
+            other => panic!("expected gpus array, got {other:?}"),
+        };
+        assert_eq!(gpus.len(), 2);
+        let g0 = &gpus[0];
+        assert_eq!(
+            g0.get("name").and_then(JsonValue::as_str),
+            Some("AMD Radeon RX 9070 XT")
+        );
+        assert!(g0.get("temp_c").and_then(JsonValue::as_f64).is_some());
+        assert!(g0.get("usage_pct").and_then(JsonValue::as_f64).is_some());
+        assert!(g0.get("power_w").and_then(JsonValue::as_f64).is_some());
+        assert!(g0.get("clock_mhz").and_then(JsonValue::as_f64).is_some());
+        assert!(g0.get("vram_used_mb").and_then(JsonValue::as_f64).is_some());
+        assert_eq!(
+            g0.get("vram_total_mb").and_then(JsonValue::as_f64),
+            Some(16384.0)
+        );
+        assert_eq!(g0.get("discrete").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            gpus[1].get("discrete").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let disks = match status.get("disks") {
+            Some(JsonValue::Array(arr)) => arr,
+            other => panic!("expected disks array, got {other:?}"),
+        };
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].get("label").and_then(JsonValue::as_str), Some("Disk 1"));
+        assert!(disks[0].get("mount").and_then(JsonValue::as_str).is_some());
+        assert!(disks[0].get("used_gb").and_then(JsonValue::as_f64).is_some());
+        assert!(disks[0].get("total_gb").and_then(JsonValue::as_f64).is_some());
+        assert!(disks[0].get("usage_pct").and_then(JsonValue::as_f64).is_some());
+
+        // get_specs (demo mode).
+        let r = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_specs","arguments":{}}}"#,
+        );
+        let (text, is_err) = extract_text(&r);
+        assert!(!is_err);
+        let specs = parse_json(&text).expect("valid specs JSON");
+        assert_eq!(specs.get("device_name").and_then(JsonValue::as_str), Some("PC"));
+        assert!(specs
+            .get("os_name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.contains("Windows 11")));
+        assert_eq!(
+            specs.get("cpu_name").and_then(JsonValue::as_str),
+            Some("AMD Ryzen 5 7600X3D")
+        );
+        assert_eq!(
+            specs.get("motherboard").and_then(JsonValue::as_str),
+            Some("ASUS TUF GAMING A620M-PLUS WIFI")
+        );
+        for key in ["gpus", "memory_modules", "storage_drives"] {
+            match specs.get(key) {
+                Some(JsonValue::Array(arr)) => assert_eq!(arr.len(), 2, "{key} len"),
+                other => panic!("expected {key} array, got {other:?}"),
+            }
+        }
 
         let _ = fs::remove_file(&cfg_path);
     }
