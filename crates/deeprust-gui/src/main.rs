@@ -9,7 +9,7 @@
 mod platform;
 mod render;
 
-use deeprust_core::config::{Config, DisplayMode, RotateInterval, TempUnit};
+use deeprust_core::config::{Config, DisplayMode, RotateInterval, TempUnit, Theme};
 use deeprust_core::hid::{list_devices, HidDeviceHandle, HidError};
 use deeprust_core::ipc;
 use deeprust_core::protocol::{
@@ -34,23 +34,101 @@ use winit::window::{Icon, Window, WindowId};
 // Embedded 64x64 RGBA icon (DeepCool-inspired obsidian + teal DeepRust emblem, 16 KB raw).
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/deeprust_64.rgba");
 
-// Color palette (DeepCool-inspired dark industrial theme)
-const BG: u32 = 0x0d1115;
-const CARD: u32 = 0x141a20;
-const CARD_BORDER: u32 = 0x24303a;
-const PANEL_BG: u32 = 0x0a0e12;
-const PANEL_BORDER: u32 = 0x1e2831;
-const BTN_BG: u32 = 0x1b242c;
-const BTN_HOVER: u32 = 0x25323d;
-const ACCENT: u32 = 0x009a9a;
-const ACCENT_BRIGHT: u32 = 0x00d1c1;
-const TEXT: u32 = 0xedf3f7;
-const TEXT_DIM: u32 = 0x8a9aa8;
-const TEXT_MUTED: u32 = 0x526270;
-const SEG_DIM: u32 = 0x19222a;
-const AMBER: u32 = 0xf59e0b;
-const RED: u32 = 0xef4444;
-const GREEN: u32 = 0x10b981;
+// Impeccable DeepRust color palettes: DeepCool charcoal/neutral foundation + Rust Orange accent.
+// No pure #000000 or #ffffff, no gradients — subtly warm-tinted matte surfaces (hue ~42°).
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    card: u32,
+    card_border: u32,
+    panel_bg: u32,
+    panel_border: u32,
+    panel_slot: u32,
+    panel_slot_border: u32,
+    panel_track: u32,
+    panel_text: u32,
+    panel_muted: u32,
+    btn_bg: u32,
+    btn_hover: u32,
+    accent: u32,
+    accent_bright: u32,
+    on_accent: u32,
+    text: u32,
+    text_dim: u32,
+    text_muted: u32,
+    seg_dim: u32,
+    amber: u32,
+    amber_hover: u32,
+    on_amber: u32,
+    red: u32,
+    green: u32,
+}
+
+impl Palette {
+    // Warm matte charcoal (oklch(16.5% 0.008 42)) + Rust Orange (oklch(66% 0.195 38))
+    const DARK: Self = Self {
+        bg: 0x110e0c,
+        card: 0x191513,
+        card_border: 0x2f2926,
+        panel_bg: 0x0c0a09,
+        panel_border: 0x292421,
+        panel_slot: 0x14110f,
+        panel_slot_border: 0x29221e,
+        panel_track: 0x211c19,
+        panel_text: 0xf2eeea,
+        panel_muted: 0x827770,
+        btn_bg: 0x221d1a,
+        btn_hover: 0x2f2824,
+        accent: 0xd95826,
+        accent_bright: 0xef6c34,
+        on_accent: 0xfbf7f4,
+        text: 0xf2eeea,
+        text_dim: 0xa39891,
+        text_muted: 0x6b625d,
+        seg_dim: 0x241d19,
+        amber: 0xe08e26,
+        amber_hover: 0xf0a23c,
+        on_amber: 0x17120e,
+        red: 0xd9483b,
+        green: 0x2e9e6e,
+    };
+
+    // Warm matte alabaster (oklch(95.5% 0.006 55)) + deep Rust Orange (oklch(55% 0.175 36))
+    // Display bezel stays dark charcoal so the 7-segment hardware preview reads accurately.
+    const LIGHT: Self = Self {
+        bg: 0xf4f0ec,
+        card: 0xfaf7f4,
+        card_border: 0xdcd4cd,
+        panel_bg: 0x161210,
+        panel_border: 0xcfc6be,
+        panel_slot: 0x201b18,
+        panel_slot_border: 0x362d28,
+        panel_track: 0x2b2420,
+        panel_text: 0xf2eeea,
+        panel_muted: 0x91857d,
+        btn_bg: 0xe9e2dc,
+        btn_hover: 0xddd4cc,
+        accent: 0xc44818,
+        accent_bright: 0xef6c34,
+        on_accent: 0xfbf7f4,
+        text: 0x1b1614,
+        text_dim: 0x5a5049,
+        text_muted: 0x877b73,
+        seg_dim: 0x2a211d,
+        amber: 0xb86a0c,
+        amber_hover: 0xcf7c14,
+        on_amber: 0xfbf7f4,
+        red: 0xc23429,
+        green: 0x1c7d54,
+    };
+
+    const fn for_theme(theme: Theme) -> Self {
+        match theme {
+            Theme::Dark => Self::DARK,
+            Theme::Light => Self::LIGHT,
+        }
+    }
+}
 
 const BASE_W: i32 = 820;
 const BASE_H: i32 = 564;
@@ -71,6 +149,7 @@ enum Action {
     TogglePriority,
     ToggleDemo,
     ToggleHex,
+    ToggleTheme,
     SaveConfig,
     #[cfg(target_os = "windows")]
     RunAsAdmin,
@@ -510,6 +589,9 @@ impl App {
             Action::ToggleHex => {
                 self.show_hex = !self.show_hex;
             }
+            Action::ToggleTheme => {
+                self.cfg.theme = self.cfg.theme.toggled();
+            }
             Action::SaveConfig => {
                 if self.cfg.save(&self.cfg_path).is_ok() {
                     self.saved_until = Some(Instant::now() + Duration::from_secs(2));
@@ -582,8 +664,9 @@ impl App {
         let oy = ((uh as i32) - s(BASE_H)) / 2;
         let r = |x: i32, y: i32, rw: i32, rh: i32| Rect::new(ox + s(x), oy + s(y), s(rw), s(rh));
 
+        let p = Palette::for_theme(self.cfg.theme);
         let mut fb = Canvas::new(&mut buffer, uw, uh);
-        fb.clear(BG);
+        fb.clear(p.bg);
         self.hits.clear();
 
         // Top header with embedded DeepRust icon
@@ -594,7 +677,7 @@ impl App {
             (oy + s(14)) as f32,
             "DeepRust",
             sf(21.0),
-            TEXT,
+            p.text,
         );
         self.text.draw(
             &mut fb,
@@ -602,11 +685,11 @@ impl App {
             (oy + s(38)) as f32,
             &dev_subtitle,
             sf(10.5),
-            TEXT_DIM,
+            p.text_dim,
         );
 
         let (badge_txt, badge_dot) = match &self.conn {
-            ConnectionMode::Daemon if !self.demo_mode => ("DAEMON LIVE".to_string(), GREEN),
+            ConnectionMode::Daemon if !self.demo_mode => ("DAEMON LIVE".to_string(), p.green),
             ConnectionMode::Direct(d) if !self.demo_mode => {
                 if self.devices.len() > 1 {
                     (
@@ -616,29 +699,29 @@ impl App {
                             self.devices.len(),
                             d.info.pid
                         ),
-                        GREEN,
+                        p.green,
                     )
                 } else {
-                    (format!("USB {:04x}:{:04x}", d.info.vid, d.info.pid), GREEN)
+                    (format!("USB {:04x}:{:04x}", d.info.vid, d.info.pid), p.green)
                 }
             }
-            _ if self.demo_mode => ("DEMO TELEMETRY".to_string(), AMBER),
+            _ if self.demo_mode => ("DEMO TELEMETRY".to_string(), p.amber),
             ConnectionMode::None(_) => {
                 if let Some(d) = self.devices.first() {
-                    (format!("BUSY ({:04x})", d.pid), AMBER)
+                    (format!("BUSY ({:04x})", d.pid), p.amber)
                 } else {
-                    ("RESCAN USB".to_string(), RED)
+                    ("RESCAN USB".to_string(), p.red)
                 }
             }
-            _ => ("DEMO TELEMETRY".to_string(), AMBER),
+            _ => ("DEMO TELEMETRY".to_string(), p.amber),
         };
         let badge_rect = r(596, 19, 200, 30);
         let badge_hov = self.hovered == Some(Action::CycleDevice);
         fb.fill_rounded_rect(
             badge_rect,
             sf(15.0),
-            if badge_hov { BTN_HOVER } else { CARD },
-            Some(CARD_BORDER),
+            if badge_hov { p.btn_hover } else { p.card },
+            Some(p.card_border),
         );
         fb.fill_circle(
             (badge_rect.x + s(15)) as f32,
@@ -652,15 +735,15 @@ impl App {
             (badge_rect.y + s(8)) as f32,
             &badge_txt,
             sf(11.5),
-            TEXT,
+            p.text,
         );
         self.hits.push(badge_rect, Action::CycleDevice);
 
         // Left card: Adaptive Universal Display Preview
         let left_card = r(24, 66, 308, 434);
-        fb.fill_rounded_rect(left_card, sf(14.0), CARD, Some(CARD_BORDER));
+        fb.fill_rounded_rect(left_card, sf(14.0), p.card, Some(p.card_border));
         let panel = r(44, 84, 268, 344);
-        fb.fill_rounded_rect(panel, sf(12.0), PANEL_BG, Some(PANEL_BORDER));
+        fb.fill_rounded_rect(panel, sf(12.0), p.panel_bg, Some(p.panel_border));
 
         let disp_mode = if self.cfg.auto_cycle {
             self.cycle_mode
@@ -700,16 +783,16 @@ impl App {
         let disp_temp = convert_temp(temp_c, self.cfg.unit).max(0.0).round() as u32;
         let on = self.cfg.screen_on;
         let temp_color = if !on {
-            SEG_DIM
+            p.seg_dim
         } else if temp_c >= 88.0 {
-            RED
+            p.red
         } else if temp_c >= 75.0 {
-            AMBER
+            p.amber
         } else {
-            TEXT
+            p.panel_text
         };
-        let lit = if on { TEXT } else { SEG_DIM };
-        let accent_lit = if on { ACCENT_BRIGHT } else { SEG_DIM };
+        let lit = if on { p.panel_text } else { p.seg_dim };
+        let accent_lit = if on { p.accent_bright } else { p.seg_dim };
 
         // Top mode indicators: 3-mode selector for CH-Digital, family pill for AK/LQ
         if is_ch_family {
@@ -720,8 +803,8 @@ impl App {
                 fb.fill_rounded_rect(
                     mr,
                     sf(5.0),
-                    if active { ACCENT } else { 0x11171c },
-                    Some(if active { ACCENT_BRIGHT } else { 0x1f2830 }),
+                    if active { p.accent } else { p.panel_slot },
+                    Some(if active { p.accent_bright } else { p.panel_slot_border }),
                 );
                 let tw = self.text.measure(m.label(), sf(11.0));
                 self.text.draw(
@@ -730,7 +813,7 @@ impl App {
                     (mr.y + s(6)) as f32,
                     m.label(),
                     sf(11.0),
-                    if active { 0xffffff } else { TEXT_MUTED },
+                    if active { p.on_accent } else { p.panel_muted },
                 );
             }
         } else {
@@ -742,7 +825,7 @@ impl App {
                 ProtocolFamily::ChDigital06 => "CH DIGITAL",
             };
             let mr = r(68, 102, 220, 24);
-            fb.fill_rounded_rect(mr, sf(5.0), ACCENT, Some(ACCENT_BRIGHT));
+            fb.fill_rounded_rect(mr, sf(5.0), p.accent, Some(p.accent_bright));
             let tw = self.text.measure(fam_label, sf(11.0));
             self.text.draw(
                 &mut fb,
@@ -750,7 +833,7 @@ impl App {
                 (mr.y + s(6)) as f32,
                 fam_label,
                 sf(11.0),
-                0xffffff,
+                p.on_accent,
             );
         }
 
@@ -768,7 +851,7 @@ impl App {
                 None
             },
             temp_color,
-            SEG_DIM,
+            p.seg_dim,
         );
         self.text.draw(
             &mut fb,
@@ -776,7 +859,7 @@ impl App {
             (oy + s(148)) as f32,
             self.cfg.unit.symbol(),
             sf(22.0),
-            if on { ACCENT_BRIGHT } else { SEG_DIM },
+            if on { p.accent_bright } else { p.seg_dim },
         );
         self.text.draw(
             &mut fb,
@@ -784,12 +867,12 @@ impl App {
             (oy + s(178)) as f32,
             "TEMP",
             sf(10.5),
-            if on { TEXT_DIM } else { TEXT_MUTED },
+            if on { p.panel_muted } else { p.seg_dim },
         );
 
         // Middle row: Power (W) and Usage (%)
         let p_rect = r(60, 220, 114, 60);
-        fb.fill_rounded_rect(p_rect, sf(8.0), 0x10151a, Some(0x1b232b));
+        fb.fill_rounded_rect(p_rect, sf(8.0), p.panel_slot, Some(p.panel_slot_border));
         fb.draw_7seg_number(
             ox + s(70),
             oy + s(231),
@@ -803,7 +886,7 @@ impl App {
                 None
             },
             lit,
-            SEG_DIM,
+            p.seg_dim,
         );
         self.text.draw(
             &mut fb,
@@ -819,11 +902,11 @@ impl App {
             (oy + s(264)) as f32,
             "POWER",
             sf(9.5),
-            TEXT_MUTED,
+            p.panel_muted,
         );
 
         let u_rect = r(182, 220, 114, 60);
-        fb.fill_rounded_rect(u_rect, sf(8.0), 0x10151a, Some(0x1b232b));
+        fb.fill_rounded_rect(u_rect, sf(8.0), p.panel_slot, Some(p.panel_slot_border));
         fb.draw_7seg_number(
             ox + s(192),
             oy + s(231),
@@ -837,7 +920,7 @@ impl App {
                 None
             },
             lit,
-            SEG_DIM,
+            p.seg_dim,
         );
         self.text.draw(
             &mut fb,
@@ -853,12 +936,12 @@ impl App {
             (oy + s(264)) as f32,
             "USAGE",
             sf(9.5),
-            TEXT_MUTED,
+            p.panel_muted,
         );
 
         // Rotating bottom slot: GHz <-> RPM
         let rot_rect = r(60, 290, 236, 56);
-        fb.fill_rounded_rect(rot_rect, sf(8.0), 0x10151a, Some(0x1b232b));
+        fb.fill_rounded_rect(rot_rect, sf(8.0), p.panel_slot, Some(p.panel_slot_border));
         let fan_rpm = if effective_preview_mode == DisplayMode::Psu {
             self.snap.psu_fan_rpm.min(u16::MAX as u32) as u16
         } else {
@@ -876,7 +959,7 @@ impl App {
                 s(5),
                 if on { Some(fan_rpm as u32) } else { None },
                 lit,
-                SEG_DIM,
+                p.seg_dim,
             );
             self.text.draw(
                 &mut fb,
@@ -892,7 +975,7 @@ impl App {
                 (oy + s(311)) as f32,
                 "FAN",
                 sf(10.0),
-                TEXT_DIM,
+                p.panel_muted,
             );
         } else {
             let ghz10 = (clock_mhz / 100.0).round().clamp(0.0, 99.0) as u32;
@@ -905,7 +988,7 @@ impl App {
                 s(12),
                 if on { Some(ghz10) } else { None },
                 lit,
-                SEG_DIM,
+                p.seg_dim,
             );
             fb.fill_circle((ox + s(94)) as f32, (oy + s(325)) as f32, sf(2.2), lit);
             self.text.draw(
@@ -922,7 +1005,7 @@ impl App {
                 (oy + s(311)) as f32,
                 "CLOCK",
                 sf(10.0),
-                TEXT_DIM,
+                p.panel_muted,
             );
         }
 
@@ -934,23 +1017,23 @@ impl App {
             (oy + s(358)) as f32,
             &format!("RAM  {:.0}%", ram_pct),
             sf(10.5),
-            if on { TEXT_DIM } else { TEXT_MUTED },
+            if on { p.panel_muted } else { p.seg_dim },
         );
         let bar_bg = r(132, 360, 162, 10);
-        fb.fill_rounded_rect(bar_bg, sf(5.0), 0x161d24, None);
+        fb.fill_rounded_rect(bar_bg, sf(5.0), p.panel_track, None);
         let fill_w = ((bar_bg.w as f32) * (ram_pct / 100.0)).round() as i32;
         if fill_w > 2 && on {
             fb.fill_rounded_rect(
                 Rect::new(bar_bg.x, bar_bg.y, fill_w, bar_bg.h),
                 sf(5.0),
-                ACCENT_BRIGHT,
+                p.accent_bright,
                 None,
             );
         }
 
         // Auto-cycle status badge inside preview panel
         let cycle_pill = r(60, 384, 236, 26);
-        fb.fill_rounded_rect(cycle_pill, sf(6.0), 0x10161c, Some(0x1f2b35));
+        fb.fill_rounded_rect(cycle_pill, sf(6.0), p.panel_slot, Some(p.panel_slot_border));
         let cycle_txt = if !on {
             "DISPLAY STANDBY".to_string()
         } else if is_ch_family && self.cfg.auto_cycle {
@@ -970,9 +1053,9 @@ impl App {
             &cycle_txt,
             sf(10.5),
             if on && self.cfg.auto_cycle {
-                ACCENT_BRIGHT
+                p.accent_bright
             } else {
-                TEXT_DIM
+                p.panel_muted
             },
         );
 
@@ -983,7 +1066,7 @@ impl App {
             (oy + s(446)) as f32,
             &dev_caption,
             sf(11.5),
-            TEXT,
+            p.text,
         );
         let src_label = if self.demo_mode {
             "DEMO"
@@ -996,15 +1079,15 @@ impl App {
             (oy + s(468)) as f32,
             &format!("Source: {src_label}"),
             sf(10.5),
-            TEXT_MUTED,
+            p.text_muted,
         );
 
         // Right card: Universal Controls
         let right_card = r(350, 66, 446, 434);
-        fb.fill_rounded_rect(right_card, sf(14.0), CARD, Some(CARD_BORDER));
+        fb.fill_rounded_rect(right_card, sf(14.0), p.card, Some(p.card_border));
 
         // Row 1: Display Power
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(92), "Display Power", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(92), "Display Power", sf(12.5), &p);
         draw_toggle(
             &mut self.text,
             &mut self.hits,
@@ -1014,11 +1097,12 @@ impl App {
             self.cfg.screen_on,
             if self.cfg.screen_on { "ON" } else { "OFF" },
             Action::TogglePower,
+            &p,
             sf,
         );
 
         // Row 2: Telemetry Mode (CPU / GPU / PSU / AUTO)
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(136), "Telemetry Mode", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(136), "Telemetry Mode", sf(12.5), &p);
         for (i, m) in DisplayMode::ALL.iter().enumerate() {
             draw_chip(
                 &mut self.text,
@@ -1029,6 +1113,7 @@ impl App {
                 m.label(),
                 !self.cfg.auto_cycle && self.cfg.mode == *m,
                 Action::SetMode(*m),
+                &p,
                 sf,
             );
         }
@@ -1041,11 +1126,12 @@ impl App {
             "AUTO",
             self.cfg.auto_cycle,
             Action::ToggleAutoCycle,
+            &p,
             sf,
         );
 
         // Row 3: Cycle Interval
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(180), "Cycle Interval", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(180), "Cycle Interval", sf(12.5), &p);
         for (i, rot) in RotateInterval::ALL.iter().enumerate() {
             let lbl = match rot {
                 RotateInterval::ThreeSec => "3 s",
@@ -1061,12 +1147,13 @@ impl App {
                 lbl,
                 self.cfg.rotate_interval == *rot,
                 Action::SetRotate(*rot),
+                &p,
                 sf,
             );
         }
 
         // Row 4: Temp Unit
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(224), "Temp Unit", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(224), "Temp Unit", sf(12.5), &p);
         draw_chip(
             &mut self.text,
             &mut self.hits,
@@ -1076,6 +1163,7 @@ impl App {
             "Celsius (°C)",
             self.cfg.unit == TempUnit::Celsius,
             Action::SetUnit(TempUnit::Celsius),
+            &p,
             sf,
         );
         draw_chip(
@@ -1087,11 +1175,12 @@ impl App {
             "Fahrenheit (°F)",
             self.cfg.unit == TempUnit::Fahrenheit,
             Action::SetUnit(TempUnit::Fahrenheit),
+            &p,
             sf,
         );
 
         // Row 5: Poll Rate
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(268), "Poll Rate", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(268), "Poll Rate", sf(12.5), &p);
         for (i, ms) in [500u64, 1000, 2000].iter().enumerate() {
             let lbl = if *ms == 500 {
                 "500 ms"
@@ -1109,12 +1198,13 @@ impl App {
                 lbl,
                 self.cfg.poll_ms == *ms,
                 Action::SetPollMs(*ms),
+                &p,
                 sf,
             );
         }
 
         // Row 6: PSU Rated wattage
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(312), "PSU Rated", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(312), "PSU Rated", sf(12.5), &p);
         let psu_lbl = if self.cfg.psu_rated_w == 0 {
             "Off (click to set)".to_string()
         } else {
@@ -1129,11 +1219,12 @@ impl App {
             &psu_lbl,
             self.cfg.psu_rated_w > 0,
             Action::CyclePsuWatts,
+            &p,
             sf,
         );
 
         // Row 7: Fan Header selector
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(356), "Fan Header", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(356), "Fan Header", sf(12.5), &p);
         let cur_fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
         let fan_lbl = if self.cfg.fan_sensor.is_empty() {
             format!("Auto ({} RPM)", cur_fan_rpm)
@@ -1149,11 +1240,12 @@ impl App {
             &fan_lbl,
             cur_fan_rpm > 0,
             Action::CycleFan,
+            &p,
             sf,
         );
 
         // Row 8: System options (Autostart, Tray, Priority)
-        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(400), "System", sf(12.5));
+        draw_row_label(&mut self.text, &mut fb, ox + s(372), oy + s(400), "System", sf(12.5), &p);
         draw_chip(
             &mut self.text,
             &mut self.hits,
@@ -1163,6 +1255,7 @@ impl App {
             if self.autostart_on { "Start: ON" } else { "Start: OFF" },
             self.autostart_on,
             Action::ToggleAutostart,
+            &p,
             sf,
         );
         draw_chip(
@@ -1174,6 +1267,7 @@ impl App {
             if self.cfg.hide_to_tray { "Tray: ON" } else { "Tray: OFF" },
             self.cfg.hide_to_tray,
             Action::ToggleTray,
+            &p,
             sf,
         );
         draw_chip(
@@ -1185,6 +1279,7 @@ impl App {
             if self.cfg.high_priority { "Prio: Fast" } else { "Prio: Norm" },
             self.cfg.high_priority,
             Action::TogglePriority,
+            &p,
             sf,
         );
 
@@ -1194,10 +1289,11 @@ impl App {
             &mut self.hits,
             self.hovered,
             &mut fb,
-            r(372, 444, 124, 34),
+            r(372, 444, 96, 34),
             if self.demo_mode { "Mode: Demo" } else { "Mode: Live" },
             self.demo_mode,
             Action::ToggleDemo,
+            &p,
             sf,
         );
         draw_chip(
@@ -1205,13 +1301,26 @@ impl App {
             &mut self.hits,
             self.hovered,
             &mut fb,
-            r(506, 444, 124, 34),
+            r(476, 444, 96, 34),
             "Packet Hex",
             self.show_hex,
             Action::ToggleHex,
+            &p,
             sf,
         );
-        let save_btn = r(640, 444, 134, 34);
+        draw_chip(
+            &mut self.text,
+            &mut self.hits,
+            self.hovered,
+            &mut fb,
+            r(580, 444, 84, 34),
+            self.cfg.theme.label(),
+            self.cfg.theme == Theme::Light,
+            Action::ToggleTheme,
+            &p,
+            sf,
+        );
+        let save_btn = r(672, 444, 102, 34);
         let save_lbl = if self.saved_until.is_some() {
             "Saved!"
         } else {
@@ -1222,28 +1331,28 @@ impl App {
             save_btn,
             sf(8.0),
             if self.saved_until.is_some() {
-                GREEN
+                p.green
             } else if save_hov {
-                ACCENT_BRIGHT
+                p.accent_bright
             } else {
-                ACCENT
+                p.accent
             },
             None,
         );
-        let sw = self.text.measure(save_lbl, sf(12.0));
+        let sw = self.text.measure(save_lbl, sf(11.5));
         self.text.draw(
             &mut fb,
             save_btn.x as f32 + (save_btn.w as f32 - sw) * 0.5,
-            (save_btn.y + s(9)) as f32,
+            (save_btn.y + s(10)) as f32,
             save_lbl,
-            sf(12.0),
-            0xffffff,
+            sf(11.5),
+            p.on_accent,
         );
         self.hits.push(save_btn, Action::SaveConfig);
 
         // Bottom status / Packet Inspector bar
         let foot = r(24, 512, 772, 40);
-        fb.fill_rounded_rect(foot, sf(10.0), CARD, Some(CARD_BORDER));
+        fb.fill_rounded_rect(foot, sf(10.0), p.card, Some(p.card_border));
         if self.show_hex {
             let hex = format_hex(&self.last_packet[..self.last_active_len.min(30)]);
             let chk = if self.last_active_len >= 2 {
@@ -1260,7 +1369,7 @@ impl App {
                     self.last_active_len, chk, hex
                 ),
                 sf(10.5),
-                ACCENT_BRIGHT,
+                p.accent_bright,
             );
         } else if self.snap.needs_admin && !self.demo_mode {
             self.text.draw(
@@ -1269,13 +1378,13 @@ impl App {
                 (foot.y + s(12)) as f32,
                 "CPU temp/power/fan require Admin (PawnIO) or HWiNFO64",
                 sf(11.0),
-                AMBER,
+                p.amber,
             );
             #[cfg(target_os = "windows")]
             {
                 let ab = r(656, 517, 126, 30);
                 let ah = self.hovered == Some(Action::RunAsAdmin);
-                fb.fill_rounded_rect(ab, sf(7.0), if ah { 0xffb224 } else { AMBER }, None);
+                fb.fill_rounded_rect(ab, sf(7.0), if ah { p.amber_hover } else { p.amber }, None);
                 let al = "Run as Admin";
                 let aw = self.text.measure(al, sf(11.0));
                 self.text.draw(
@@ -1284,7 +1393,7 @@ impl App {
                     (ab.y + s(8)) as f32,
                     al,
                     sf(11.0),
-                    0x111519,
+                    p.on_amber,
                 );
                 self.hits.push(ab, Action::RunAsAdmin);
             }
@@ -1330,7 +1439,7 @@ impl App {
                 (foot.y + s(12)) as f32,
                 &status_line,
                 sf(10.5),
-                TEXT_DIM,
+                p.text_dim,
             );
         }
 
@@ -1345,8 +1454,9 @@ fn draw_row_label(
     y: i32,
     label: &str,
     size: f32,
+    p: &Palette,
 ) {
-    text.draw(fb, x as f32, y as f32, label, size, TEXT);
+    text.draw(fb, x as f32, y as f32, label, size, p.text);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1359,25 +1469,26 @@ fn draw_toggle(
     on: bool,
     label: &str,
     action: Action,
+    p: &Palette,
     sf: impl Fn(f32) -> f32,
 ) {
     let is_hovered = hovered == Some(action);
     let fill = if on {
         if is_hovered {
-            ACCENT_BRIGHT
+            p.accent_bright
         } else {
-            ACCENT
+            p.accent
         }
     } else if is_hovered {
-        BTN_HOVER
+        p.btn_hover
     } else {
-        BTN_BG
+        p.btn_bg
     };
     fb.fill_rounded_rect(
         rect,
         sf(15.0),
         fill,
-        Some(if on { ACCENT_BRIGHT } else { CARD_BORDER }),
+        Some(if on { p.accent_bright } else { p.card_border }),
     );
     let tx = if on {
         rect.x + rect.w - rect.h / 2
@@ -1388,7 +1499,7 @@ fn draw_toggle(
         tx as f32,
         (rect.y + rect.h / 2) as f32,
         (rect.h as f32) * 0.34,
-        0xffffff,
+        p.on_accent,
     );
     let lx = if on {
         rect.x + (rect.h / 2) - 4
@@ -1401,7 +1512,7 @@ fn draw_toggle(
         (rect.y as f32) + (rect.h as f32) * 0.28,
         label,
         sf(10.5),
-        TEXT,
+        if on { p.on_accent } else { p.text },
     );
     hits.push(rect, action);
 }
@@ -1416,21 +1527,22 @@ fn draw_chip(
     label: &str,
     active: bool,
     action: Action,
+    p: &Palette,
     sf: impl Fn(f32) -> f32,
 ) {
     let is_hovered = hovered == Some(action);
     let fill = if active {
         if is_hovered {
-            ACCENT_BRIGHT
+            p.accent_bright
         } else {
-            ACCENT
+            p.accent
         }
     } else if is_hovered {
-        BTN_HOVER
+        p.btn_hover
     } else {
-        BTN_BG
+        p.btn_bg
     };
-    let border = if active { ACCENT_BRIGHT } else { CARD_BORDER };
+    let border = if active { p.accent_bright } else { p.card_border };
     fb.fill_rounded_rect(rect, sf(7.0), fill, Some(border));
     let lw = text.measure(label, sf(10.8));
     text.draw(
@@ -1439,7 +1551,7 @@ fn draw_chip(
         rect.y as f32 + (rect.h as f32) * 0.28,
         label,
         sf(10.8),
-        if active { 0xffffff } else { TEXT },
+        if active { p.on_accent } else { p.text },
     );
     hits.push(rect, action);
 }

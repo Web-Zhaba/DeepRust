@@ -81,7 +81,7 @@ Run `deeprustd --list-supported` to print the full catalog from the binary.
 
 > **Keepalive note:** CH270-DIGITAL auto-blanks if no HID report arrives for several seconds. Keep `deeprustd` (or `deeprust-gui`) running — `deeprustd` sends a lightweight keepalive every `2s` even when sensor values are unchanged.
 
-See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire-protocol details.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire-protocol details and [docs/DESIGN.md](docs/DESIGN.md) for the Dark/Light palette and typography guidelines.
 
 ## Prebuilt Releases
 
@@ -177,6 +177,7 @@ device_serial = ""
 psu_rated_w = 0
 hide_to_tray = true
 high_priority = false
+theme = "dark" # or "light"
 ```
 
 - **Auto-cycle (`auto_cycle = true`)**: enabled by default — rotates through `CPU (GHz) → CPU (RPM, when > 0) → GPU → PSU`. Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.

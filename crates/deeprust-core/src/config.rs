@@ -100,6 +100,44 @@ impl RotateInterval {
     }
 }
 
+/// UI color theme for `deeprust-gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    Light,
+}
+
+impl Theme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+}
+
 /// Persisted DeepRust settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -115,6 +153,7 @@ pub struct Config {
     pub psu_rated_w: u16,
     pub hide_to_tray: bool,
     pub high_priority: bool,
+    pub theme: Theme,
 }
 
 impl Default for Config {
@@ -132,6 +171,7 @@ impl Default for Config {
             psu_rated_w: 0,
             hide_to_tray: cfg!(target_os = "windows"),
             high_priority: false,
+            theme: Theme::Dark,
         }
     }
 }
@@ -217,6 +257,11 @@ impl Config {
                 }
                 "hide_to_tray" => cfg.hide_to_tray = parse_bool(val, cfg.hide_to_tray),
                 "high_priority" => cfg.high_priority = parse_bool(val, cfg.high_priority),
+                "theme" => {
+                    if let Some(t) = Theme::parse(val) {
+                        cfg.theme = t;
+                    }
+                }
                 _ => {}
             }
         }
@@ -238,7 +283,8 @@ impl Config {
              device_serial = \"{}\"\n\
              psu_rated_w = {}\n\
              hide_to_tray = {}\n\
-             high_priority = {}\n",
+             high_priority = {}\n\
+             theme = \"{}\"\n",
             self.screen_on,
             self.mode.as_str(),
             self.auto_cycle,
@@ -251,6 +297,7 @@ impl Config {
             self.psu_rated_w,
             self.hide_to_tray,
             self.high_priority,
+            self.theme.as_str(),
         )
     }
 
@@ -296,6 +343,7 @@ mod tests {
             psu_rated_w: 750,
             hide_to_tray: true,
             high_priority: true,
+            theme: Theme::Light,
         };
         let text = orig.to_toml();
         let parsed = Config::parse_toml(&text);

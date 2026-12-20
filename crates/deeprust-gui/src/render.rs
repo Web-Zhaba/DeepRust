@@ -45,6 +45,9 @@ impl TextRenderer {
     pub fn load_system_font() -> Self {
         let candidates: &[&str] = if cfg!(target_os = "windows") {
             &[
+                r"C:\Windows\Fonts\Barlow-Regular.ttf",
+                r"C:\Windows\Fonts\Barlow-Medium.ttf",
+                r"C:\Windows\Fonts\Barlow-SemiBold.ttf",
                 r"C:\Windows\Fonts\segoeui.ttf",
                 r"C:\Windows\Fonts\arial.ttf",
                 r"C:\Windows\Fonts\calibri.ttf",
@@ -52,6 +55,9 @@ impl TextRenderer {
             ]
         } else {
             &[
+                "/usr/share/fonts/truetype/barlow/Barlow-Regular.ttf",
+                "/usr/share/fonts/TTF/Barlow-Regular.ttf",
+                "/usr/share/fonts/barlow/Barlow-Regular.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 "/usr/share/fonts/TTF/DejaVuSans.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
