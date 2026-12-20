@@ -3,11 +3,16 @@
 //! Designed for near-zero RAM (~1.5–3 MB RSS on Linux), instant startup (<10 ms),
 //! and near-zero CPU (<0.05%) with zero external runtime dependencies.
 
+mod mcp;
+
 use deeprust_core::config::{Config, DisplayMode, RotateInterval, TempUnit};
 use deeprust_core::hid::{list_devices, HidDeviceHandle, HidError};
-#[cfg(target_os = "linux")]
 use deeprust_core::ipc;
-use deeprust_core::protocol::{active_frame_len, build_close_report, build_init_report, build_update_report, format_hex};
+use deeprust_core::logger;
+use deeprust_core::protocol::{
+    active_frame_len, build_close_report, build_init_report, build_update_report_with_alert,
+    format_hex,
+};
 use deeprust_core::telemetry::TelemetryCollector;
 use std::env;
 use std::path::PathBuf;
@@ -56,6 +61,10 @@ struct CliOptions {
     list: bool,
     list_supported: bool,
     status: bool,
+    dump_log: bool,
+    toggle_power: bool,
+    next_mode: bool,
+    mcp: bool,
     once: bool,
     off: bool,
     save: bool,
@@ -65,6 +74,7 @@ struct CliOptions {
     pid_filter: Option<u16>,
     mode: Option<DisplayMode>,
     auto_cycle: Option<bool>,
+    cycle_modes: Option<(bool, bool, bool)>,
     unit: Option<TempUnit>,
     rotate_secs: Option<u64>,
     poll_ms: Option<u64>,
@@ -74,12 +84,44 @@ struct CliOptions {
     blank_on_exit: Option<bool>,
 }
 
+fn parse_cycle_modes(csv: &str) -> Result<(bool, bool, bool), String> {
+    let trimmed = csv.trim();
+    if trimmed.is_empty() {
+        return Err("empty value for --cycle-modes (expected comma-separated cpu,gpu,psu)".to_string());
+    }
+    let (mut cpu, mut gpu, mut psu) = (false, false, false);
+    for raw in trimmed.split(',') {
+        let tok = raw.trim().to_ascii_lowercase();
+        match tok.as_str() {
+            "cpu" => cpu = true,
+            "gpu" => gpu = true,
+            "psu" => psu = true,
+            "" => {
+                return Err(
+                    "empty mode token in --cycle-modes (expected comma-separated cpu,gpu,psu)"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "invalid mode '{other}' in --cycle-modes (expected cpu, gpu, or psu)"
+                ));
+            }
+        }
+    }
+    Ok((cpu, gpu, psu))
+}
+
 fn parse_args() -> Result<Option<CliOptions>, String> {
     let mut opts = CliOptions {
         config_path: Config::default_path(),
         list: false,
         list_supported: false,
         status: false,
+        dump_log: false,
+        toggle_power: false,
+        next_mode: false,
+        mcp: false,
         once: false,
         off: false,
         save: false,
@@ -89,6 +131,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         pid_filter: None,
         mode: None,
         auto_cycle: None,
+        cycle_modes: None,
         unit: None,
         rotate_secs: None,
         poll_ms: None,
@@ -112,6 +155,10 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
             "--list" => opts.list = true,
             "--list-supported" => opts.list_supported = true,
             "--status" => opts.status = true,
+            "--dump-log" => opts.dump_log = true,
+            "--toggle-power" => opts.toggle_power = true,
+            "--next-mode" => opts.next_mode = true,
+            "--mcp" => opts.mcp = true,
             "--once" => opts.once = true,
             "--off" => opts.off = true,
             "--save" => opts.save = true,
@@ -119,6 +166,10 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
             "--dry-run" => opts.dry_run = true,
             "--packet-hex" => opts.packet_hex = true,
             "--blank-on-exit" => opts.blank_on_exit = Some(true),
+            "--cycle-modes" => {
+                let v = args.next().ok_or("missing csv after --cycle-modes")?;
+                opts.cycle_modes = Some(parse_cycle_modes(&v)?);
+            }
             "--config" => {
                 let p = args.next().ok_or("missing path after --config")?;
                 opts.config_path = PathBuf::from(p);
@@ -186,8 +237,13 @@ fn print_help() {
          \t--list                 List connected DeepCool Digital HID devices (VID 0x3633)\n\
          \t--list-supported       Print known DeepCool Digital USB PID catalog & protocols\n\
          \t--status               Print current telemetry snapshot & discovered fans\n\
-         \t--mode <cpu|gpu|psu|auto> Select display mode (auto cycles CPU -> GPU -> PSU)\n\
-         \t--auto                 Auto-cycle CPU -> GPU -> PSU every --interval seconds\n\
+         \t--dump-log             Print diagnostic report (devices, sensors, packet, log tail)\n\
+         \t--mode <cpu|gpu|psu|auto> Select display mode (auto cycles enabled modes)\n\
+         \t--auto                 Auto-cycle enabled modes every --interval seconds\n\
+         \t--cycle-modes <csv>    Modes included in auto-cycle (e.g. cpu,gpu,psu)\n\
+         \t--toggle-power         Toggle display power via running Linux daemon IPC\n\
+         \t--next-mode            Advance display mode via running Linux daemon IPC\n\
+         \t--mcp                  Run stdio JSON-RPC 2.0 MCP server\n\
          \t--unit <c|f>           Temperature unit (Celsius or Fahrenheit)\n\
          \t--interval <3|5|7>     Secondary metric rotation interval in seconds\n\
          \t--poll-ms <ms>         Polling interval in milliseconds (default 1000, min 250)\n\
@@ -236,7 +292,30 @@ fn spawn_ipc_server(shared: Arc<Mutex<Config>>, config_path: PathBuf) {
                             } else if let Some(rest) = cmd.strip_prefix("SET ") {
                                 let mut cfg = shared.lock().unwrap();
                                 if ipc::apply_set_command(&mut cfg, rest) {
-                                    let _ = cfg.save(&config_path);
+                                    if let Err(e) = cfg.save(&config_path) {
+                                        logger::log_warn(&format!("IPC SET save failed: {e}"));
+                                    }
+                                    logger::log_info(&format!(
+                                        "IPC SET applied: screen_on={} mode={} auto_cycle={} unit={}",
+                                        cfg.screen_on,
+                                        cfg.mode.as_str(),
+                                        cfg.auto_cycle,
+                                        cfg.unit.as_str()
+                                    ));
+                                }
+                                ipc::format_state_reply(&cfg)
+                            } else if matches!(cmd, "TOGGLE_POWER" | "NEXT_MODE") {
+                                let mut cfg = shared.lock().unwrap();
+                                if ipc::apply_action_command(&mut cfg, cmd) {
+                                    if let Err(e) = cfg.save(&config_path) {
+                                        logger::log_warn(&format!("IPC {cmd} save failed: {e}"));
+                                    }
+                                    logger::log_info(&format!(
+                                        "IPC {cmd}: screen_on={} mode={} auto_cycle={}",
+                                        cfg.screen_on,
+                                        cfg.mode.as_str(),
+                                        cfg.auto_cycle
+                                    ));
                                 }
                                 ipc::format_state_reply(&cfg)
                             } else if cmd == "SAVE" {
@@ -265,6 +344,42 @@ fn spawn_ipc_server(shared: Arc<Mutex<Config>>, config_path: PathBuf) {
 #[cfg(not(target_os = "linux"))]
 fn spawn_ipc_server(_shared: Arc<Mutex<Config>>, _config_path: PathBuf) {}
 
+fn send_ipc_action(cmd: &str) {
+    match ipc::send_command(cmd) {
+        Some(reply) => {
+            print!("{reply}");
+            if !reply.ends_with('\n') {
+                println!();
+            }
+        }
+        None => {
+            eprintln!(
+                "error: could not send {cmd} to deeprustd (Linux daemon IPC socket unavailable; is deeprustd running?)"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn log_discovered_devices(devices: &[deeprust_core::DeviceInfo]) {
+    if devices.is_empty() {
+        logger::log_info("USB devices found: none (VID 0x3633)");
+        return;
+    }
+    for d in devices {
+        let serial = if d.serial.is_empty() { "-" } else { &d.serial };
+        logger::log_info(&format!(
+            "USB device: {} {:04x}:{:04x} serial={} proto={} path={}",
+            d.display_name(),
+            d.vid,
+            d.pid,
+            serial,
+            d.protocol.as_str(),
+            d.path
+        ));
+    }
+}
+
 fn main() {
     let opts = match parse_args() {
         Ok(Some(o)) => o,
@@ -274,6 +389,21 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if opts.mcp {
+        mcp::run_stdio_mcp(opts.config_path, opts.demo);
+        return;
+    }
+
+    if opts.toggle_power {
+        send_ipc_action("TOGGLE_POWER");
+        return;
+    }
+
+    if opts.next_mode {
+        send_ipc_action("NEXT_MODE");
+        return;
+    }
 
     if opts.list_supported {
         for spec in deeprust_core::devices::KNOWN_DEVICES {
@@ -316,6 +446,11 @@ fn main() {
     if let Some(ac) = opts.auto_cycle {
         cfg.auto_cycle = ac;
     }
+    if let Some((cpu, gpu, psu)) = opts.cycle_modes {
+        cfg.cycle_cpu = cpu;
+        cfg.cycle_gpu = gpu;
+        cfg.cycle_psu = psu;
+    }
     if let Some(u) = opts.unit {
         cfg.unit = u;
     }
@@ -357,6 +492,47 @@ fn main() {
     }
 
     let mut collector = TelemetryCollector::new(opts.demo);
+    if opts.dump_log {
+        let devices = list_devices();
+        let _ = collector.sample();
+        if !opts.demo {
+            thread::sleep(Duration::from_millis(200));
+        }
+        let mut snap = collector.sample();
+        snap.apply_psu_rating(cfg.psu_rated_w);
+        let proto = devices
+            .first()
+            .map(|d| d.protocol)
+            .unwrap_or(deeprust_core::ProtocolFamily::ChDigital06);
+        let fan_rpm = snap.fan_rpm(&cfg.fan_sensor);
+        let pkt = if cfg.screen_on {
+            build_update_report_with_alert(
+                proto,
+                &snap,
+                cfg.mode,
+                cfg.unit,
+                false,
+                fan_rpm,
+                cfg.crit_temp_c as f32,
+            )
+        } else {
+            build_close_report(proto)
+        };
+        let last_pkt_hex = format_hex(&pkt[..active_frame_len(proto)]);
+        print!(
+            "{}",
+            logger::format_diagnostic_report(
+                env!("CARGO_PKG_VERSION"),
+                &cfg,
+                &devices,
+                &snap,
+                &last_pkt_hex,
+                80
+            )
+        );
+        return;
+    }
+
     if opts.status {
         // Take a second sample after 250ms so CPU usage delta is non-zero.
         let _ = collector.sample();
@@ -444,6 +620,18 @@ fn main() {
 
     install_signal_handlers();
 
+    let discovered = list_devices();
+    logger::log_info(&format!(
+        "deeprustd {} starting (os={}, arch={}, demo={}, dry_run={}, once={})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        opts.demo,
+        opts.dry_run,
+        opts.once
+    ));
+    log_discovered_devices(&discovered);
+
     let mut device = if opts.dry_run {
         eprintln!("deeprustd: dry-run mode (HID hardware untouched)");
         None
@@ -451,7 +639,9 @@ fn main() {
         match HidDeviceHandle::open_matching(&cfg.device_serial, opts.pid_filter) {
             Ok(mut dev) => {
                 if let Some(init_pkt) = build_init_report(dev.info.protocol) {
-                    let _ = dev.write_report(&init_pkt);
+                    if let Err(e) = dev.write_report(&init_pkt) {
+                        logger::log_warn(&format!("HID init write failed: {e}"));
+                    }
                 }
                 eprintln!(
                     "deeprustd: connected {} ({:04x}:{:04x}, proto={}, path={})",
@@ -461,17 +651,28 @@ fn main() {
                     dev.info.protocol.as_str(),
                     dev.info.path
                 );
+                logger::log_info(&format!(
+                    "HID connected: {} ({:04x}:{:04x}, proto={}, path={})",
+                    dev.info.display_name(),
+                    dev.info.vid,
+                    dev.info.pid,
+                    dev.info.protocol.as_str(),
+                    dev.info.path
+                ));
                 Some(dev)
             }
             Err(HidError::NotFound) if opts.demo => {
                 eprintln!("deeprustd: no device found, running in demo dry-run mode");
+                logger::log_info("HID not found; running in demo dry-run mode");
                 None
             }
             Err(e) if opts.once && opts.packet_hex => {
                 eprintln!("deeprustd: dry-run ({e})");
+                logger::log_warn(&format!("HID open failed (dry-run once): {e}"));
                 None
             }
             Err(e) => {
+                logger::log_error(&format!("HID open failed: {e}"));
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -494,7 +695,12 @@ fn main() {
     let mut reconnect_at = Instant::now();
 
     // Warm up delta-based sensors (CPU usage / RAPL power) before sending first packet.
-    let _ = collector.sample();
+    let warmup = collector.sample();
+    logger::log_info(&format!(
+        "telemetry backend initialized: source={} psu_source={}",
+        if warmup.source_note.is_empty() { "-" } else { warmup.source_note },
+        if warmup.psu_source.is_empty() { "estimated" } else { warmup.psu_source }
+    ));
     if opts.once && !opts.demo {
         thread::sleep(Duration::from_millis(200));
     }
@@ -508,22 +714,11 @@ fn main() {
         let rot = Duration::from_secs(cur_cfg.rotate_interval.secs());
         if cur_cfg.auto_cycle {
             if last_rotate.elapsed() >= rot {
-                match cycle_mode {
-                    DisplayMode::Cpu if !alt_phase && fan_rpm > 0 => {
-                        alt_phase = true;
-                    }
-                    DisplayMode::Cpu => {
-                        alt_phase = false;
-                        cycle_mode = DisplayMode::Gpu;
-                    }
-                    DisplayMode::Gpu => {
-                        alt_phase = false;
-                        cycle_mode = DisplayMode::Psu;
-                    }
-                    DisplayMode::Psu => {
-                        alt_phase = false;
-                        cycle_mode = DisplayMode::Cpu;
-                    }
+                if cycle_mode == DisplayMode::Cpu && !alt_phase && fan_rpm > 0 {
+                    alt_phase = true;
+                } else {
+                    alt_phase = false;
+                    cycle_mode = cur_cfg.next_cycle_mode(cycle_mode);
                 }
                 last_rotate = Instant::now();
             }
@@ -546,7 +741,15 @@ fn main() {
             alt_phase
         };
         let pkt = if cur_cfg.screen_on {
-            build_update_report(proto, &snap, cycle_mode, cur_cfg.unit, effective_alt, fan_rpm)
+            build_update_report_with_alert(
+                proto,
+                &snap,
+                cycle_mode,
+                cur_cfg.unit,
+                effective_alt,
+                fan_rpm,
+                cur_cfg.crit_temp_c as f32,
+            )
         } else {
             build_close_report(proto)
         };
@@ -570,6 +773,7 @@ fn main() {
                         last_send = Instant::now();
                     }
                     Err(e) => {
+                        logger::log_error(&format!("HID write failed ({e}), will retry reconnect"));
                         eprintln!("HID write failed ({e}), will retry reconnect");
                         device = None;
                         has_sent = false;
@@ -582,13 +786,23 @@ fn main() {
                 HidDeviceHandle::open_matching(&cur_cfg.device_serial, opts.pid_filter)
             {
                 if let Some(init_pkt) = build_init_report(dev.info.protocol) {
-                    let _ = dev.write_report(&init_pkt);
+                    if let Err(e) = dev.write_report(&init_pkt) {
+                        logger::log_warn(&format!("HID init write failed on reconnect: {e}"));
+                    }
                 }
                 eprintln!(
                     "deeprustd: reconnected {} ({})",
                     dev.info.display_name(),
                     dev.info.path
                 );
+                logger::log_info(&format!(
+                    "HID reconnected: {} ({:04x}:{:04x}, proto={}, path={})",
+                    dev.info.display_name(),
+                    dev.info.vid,
+                    dev.info.pid,
+                    dev.info.protocol.as_str(),
+                    dev.info.path
+                ));
                 device = Some(dev);
                 has_sent = false;
             } else {
@@ -612,9 +826,33 @@ fn main() {
     }
 
     let final_cfg = shared_cfg.lock().unwrap().clone();
+    let mut blanked = false;
     if final_cfg.blank_on_exit {
         if let Some(ref mut dev) = device {
-            let _ = dev.write_report(&build_close_report(dev.info.protocol));
+            match dev.write_report(&build_close_report(dev.info.protocol)) {
+                Ok(()) => blanked = true,
+                Err(e) => logger::log_warn(&format!("HID close write failed on exit: {e}")),
+            }
         }
+    }
+    logger::log_info(&format!(
+        "deeprustd shutting down (blank_on_exit={}, blanked={blanked})",
+        final_cfg.blank_on_exit
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cycle_modes;
+
+    #[test]
+    fn parse_cycle_modes_valid_and_invalid() {
+        assert_eq!(parse_cycle_modes("cpu"), Ok((true, false, false)));
+        assert_eq!(parse_cycle_modes("CPU, Psu"), Ok((true, false, true)));
+        assert_eq!(parse_cycle_modes("gpu,psu,cpu"), Ok((true, true, true)));
+        assert!(parse_cycle_modes("").is_err());
+        assert!(parse_cycle_modes("   ").is_err());
+        assert!(parse_cycle_modes("cpu,").is_err());
+        assert!(parse_cycle_modes("cpu,ram").is_err());
     }
 }
