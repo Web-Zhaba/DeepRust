@@ -7,13 +7,15 @@ on:
 
 jobs:
   linux:
-    name: Linux (build, test, clippy, size)
+    name: Linux (fmt, build, test, clippy, size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
       - name: Run unit tests
         run: cargo test --workspace
       - name: Run clippy
@@ -28,13 +30,17 @@ jobs:
           ./target/release/deeprustd --demo --dry-run --once --packet-hex
 
   windows:
-    name: Windows (build & test)
+    name: Windows (build, test, clippy)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Run unit tests
         run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release binaries
         run: cargo build --workspace --release
       - name: Print binary sizes
