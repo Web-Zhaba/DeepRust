@@ -833,18 +833,24 @@ struct PawnIoReader {
     prev_time: Option<Instant>,
 }
 
+const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+
 impl PawnIoReader {
-    fn new() -> Option<Self> {
+    fn new() -> (Option<Self>, bool) {
         let vendor = detect_cpu_vendor();
         let mod_name = match vendor {
             CpuVendor::Amd => "AMDFamily17.bin",
             CpuVendor::Intel => "IntelMSR.bin",
-            CpuVendor::Other => return None,
+            CpuVendor::Other => return (None, false),
         };
-        let mod_path = find_pawnio_module(mod_name)?;
-        let blob = fs::read(&mod_path).ok()?;
+        let Some(mod_path) = find_pawnio_module(mod_name) else {
+            return (None, false);
+        };
+        let Ok(blob) = fs::read(&mod_path) else {
+            return (None, false);
+        };
         if blob.is_empty() {
-            return None;
+            return (None, false);
         }
 
         let dll_candidates = [
@@ -864,7 +870,7 @@ impl PawnIoReader {
                 }
             }
             if lib.is_null() {
-                return None;
+                return (None, false);
             }
             let (Some(open), Some(load), Some(exec), Some(close)) = (
                 load_sym::<PawnOpenFn>(lib, b"pawnio_open\0"),
@@ -873,18 +879,19 @@ impl PawnIoReader {
                 load_sym::<PawnCloseFn>(lib, b"pawnio_close\0"),
             ) else {
                 FreeLibrary(lib);
-                return None;
+                return (None, false);
             };
 
             let mut handle: *mut c_void = ptr::null_mut();
-            if open(&mut handle) != 0 || handle.is_null() {
+            let hr = open(&mut handle);
+            if hr != 0 || handle.is_null() {
                 FreeLibrary(lib);
-                return None;
+                return (None, hr == E_ACCESSDENIED);
             }
             if load(handle, blob.as_ptr(), blob.len()) != 0 {
                 let _ = close(handle);
                 FreeLibrary(lib);
-                return None;
+                return (None, false);
             }
 
             let pci_name = wide_z(r"Global\Access_PCI");
@@ -931,7 +938,7 @@ impl PawnIoReader {
 
             // Prime energy counter baseline.
             let _ = reader.read_power_w();
-            Some(reader)
+            (Some(reader), false)
         }
     }
 
@@ -1035,6 +1042,257 @@ impl Drop for PawnIoReader {
         unsafe {
             if !self.pci_mutex.is_null() {
                 CloseHandle(self.pci_mutex as isize);
+            }
+            if !self.handle.is_null() {
+                let _ = (self.close)(self.handle);
+            }
+            if !self.lib.is_null() {
+                FreeLibrary(self.lib);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PawnIO LpcIO reader (read-only Nuvoton NCT677x/679x motherboard fan RPMs)
+// ---------------------------------------------------------------------------
+
+struct LpcIoReader {
+    lib: *mut c_void,
+    handle: *mut c_void,
+    isa_mutex: *mut c_void,
+    exec: PawnExecFn,
+    close: PawnCloseFn,
+    hwm_base: u16,
+    fan_count: usize,
+    last_good: [u32; 7],
+    miss_count: [u8; 7],
+}
+
+impl LpcIoReader {
+    fn new() -> Option<Self> {
+        let mod_path = find_pawnio_module("LpcIO.bin")?;
+        let blob = fs::read(&mod_path).ok()?;
+        if blob.is_empty() {
+            return None;
+        }
+        let dll_candidates = [
+            std::env::var("ProgramFiles")
+                .ok()
+                .map(|pf| format!(r"{pf}\PawnIO\PawnIOLib.dll")),
+            Some("PawnIOLib.dll".to_string()),
+        ];
+
+        unsafe {
+            let mut lib: *mut c_void = ptr::null_mut();
+            for cand in dll_candidates.into_iter().flatten() {
+                let h = load_lib(&cand);
+                if !h.is_null() {
+                    lib = h;
+                    break;
+                }
+            }
+            if lib.is_null() {
+                return None;
+            }
+            let (Some(open), Some(load), Some(exec), Some(close)) = (
+                load_sym::<PawnOpenFn>(lib, b"pawnio_open\0"),
+                load_sym::<PawnLoadFn>(lib, b"pawnio_load\0"),
+                load_sym::<PawnExecFn>(lib, b"pawnio_execute\0"),
+                load_sym::<PawnCloseFn>(lib, b"pawnio_close\0"),
+            ) else {
+                FreeLibrary(lib);
+                return None;
+            };
+
+            let mut handle: *mut c_void = ptr::null_mut();
+            if open(&mut handle) != 0 || handle.is_null() {
+                FreeLibrary(lib);
+                return None;
+            }
+            if load(handle, blob.as_ptr(), blob.len()) != 0 {
+                let _ = close(handle);
+                FreeLibrary(lib);
+                return None;
+            }
+
+            let mtx_name = wide_z(r"Global\Access_ISABUS.HTP.Method");
+            let isa_mutex = CreateMutexW(ptr::null_mut(), 0, mtx_name.as_ptr());
+
+            let mut reader = Self {
+                lib,
+                handle,
+                isa_mutex,
+                exec,
+                close,
+                hwm_base: 0,
+                fan_count: 0,
+                last_good: [0; 7],
+                miss_count: [0; 7],
+            };
+
+            let found = {
+                let _guard = ScopedMutex::lock(reader.isa_mutex, 150);
+                reader.probe_nuvoton()
+            };
+            if found {
+                Some(reader)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn exec_n(&self, fn_name: &[u8], args: &[u64], want_out: bool) -> Option<u64> {
+        let mut out = 0u64;
+        let mut ret = 0usize;
+        let in_ptr = if args.is_empty() {
+            ptr::null()
+        } else {
+            args.as_ptr()
+        };
+        let out_ptr = if want_out { &mut out } else { ptr::null_mut() };
+        let rc = (self.exec)(
+            self.handle,
+            fn_name.as_ptr() as *const c_char,
+            in_ptr,
+            args.len(),
+            out_ptr,
+            usize::from(want_out),
+            &mut ret,
+        );
+        if rc == 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn pio_inb(&self, port: u16) -> Option<u8> {
+        self.exec_n(b"ioctl_pio_inb\0", &[port as u64], true)
+            .map(|v| (v & 0xFF) as u8)
+    }
+
+    unsafe fn pio_outb(&self, port: u16, val: u8) {
+        let _ = self.exec_n(b"ioctl_pio_outb\0", &[port as u64, val as u64], false);
+    }
+
+    unsafe fn sio_inb(&self, reg: u8) -> Option<u8> {
+        self.exec_n(b"ioctl_superio_inb\0", &[reg as u64], true)
+            .map(|v| (v & 0xFF) as u8)
+    }
+
+    unsafe fn sio_outb(&self, reg: u8, val: u8) {
+        let _ = self.exec_n(b"ioctl_superio_outb\0", &[reg as u64, val as u64], false);
+    }
+
+    unsafe fn probe_nuvoton(&mut self) -> bool {
+        for (slot, port) in [(0u64, 0x2Eu16), (1u64, 0x4Eu16)] {
+            if self.exec_n(b"ioctl_select_slot\0", &[slot], false).is_none() {
+                continue;
+            }
+            // Nuvoton/Winbond extended function entry sequence.
+            self.pio_outb(port, 0x87);
+            self.pio_outb(port, 0x87);
+            let hi = self.sio_inb(0x20).unwrap_or(0);
+            let lo = self.sio_inb(0x21).unwrap_or(0);
+            let supported = matches!(
+                hi,
+                0xC3 | 0xC5 | 0xC8 | 0xC9 | 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8
+            );
+            if supported
+                && lo != 0xFF
+                && self.exec_n(b"ioctl_find_bars\0", &[], false).is_some()
+            {
+                self.sio_outb(0x07, 0x0B); // LDN 0x0B = Hardware Monitor
+                let b_hi = self.sio_inb(0x60).unwrap_or(0) as u16;
+                let b_lo = self.sio_inb(0x61).unwrap_or(0) as u16;
+                let bar = ((b_hi << 8) | b_lo) & 0xFFF8;
+                self.pio_outb(port, 0xAA);
+                if bar >= 0x100 {
+                    self.hwm_base = bar;
+                    self.fan_count = if matches!(hi, 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8) {
+                        7
+                    } else {
+                        5
+                    };
+                    return true;
+                }
+                continue;
+            }
+            self.pio_outb(port, 0xAA);
+        }
+        false
+    }
+
+    fn read_fans(&mut self) -> Vec<FanReading> {
+        let mut out = Vec::new();
+        if self.hwm_base < 0x100 || self.fan_count == 0 {
+            return out;
+        }
+        unsafe {
+            let _guard = ScopedMutex::lock(self.isa_mutex, 80);
+            let addr = self.hwm_base + 5;
+            let data = self.hwm_base + 6;
+            self.pio_outb(addr, 0x4E);
+            let old_bank = self.pio_inb(data);
+            self.pio_outb(addr, 0x4E);
+            self.pio_outb(data, 4);
+
+            for i in 0..self.fan_count {
+                let reg_hi = 0xC0 + (i as u8) * 2;
+                let reg_lo = reg_hi + 1;
+                self.pio_outb(addr, reg_hi);
+                let hi = self.pio_inb(data);
+                self.pio_outb(addr, reg_lo);
+                let lo = self.pio_inb(data);
+
+                let rpm = match (hi, lo) {
+                    (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
+                        self.miss_count[i] = self.miss_count[i].saturating_add(1);
+                        if self.miss_count[i] <= 2 {
+                            self.last_good[i]
+                        } else {
+                            0
+                        }
+                    }
+                    (Some(h), Some(l)) => {
+                        let raw = ((h as u32) << 8) | (l as u32);
+                        if (1..=15_000).contains(&raw) {
+                            self.last_good[i] = raw;
+                            self.miss_count[i] = 0;
+                            raw
+                        } else {
+                            self.last_good[i] = 0;
+                            self.miss_count[i] = 0;
+                            0
+                        }
+                    }
+                };
+                if rpm > 0 {
+                    let ch = i + 1;
+                    out.push(FanReading {
+                        id: format!("lpcio/fan{ch}"),
+                        label: format!("Fan #{ch}"),
+                        rpm,
+                    });
+                }
+            }
+
+            if let Some(b) = old_bank {
+                self.pio_outb(addr, 0x4E);
+                self.pio_outb(data, b);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for LpcIoReader {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.isa_mutex.is_null() {
+                CloseHandle(self.isa_mutex as isize);
             }
             if !self.handle.is_null() {
                 let _ = (self.close)(self.handle);
@@ -1316,6 +1574,8 @@ pub struct WindowsCollector {
     adlx: Option<AdlxReader>,
     nvml: Option<NvmlReader>,
     pawnio: Option<PawnIoReader>,
+    lpcio: Option<LpcIoReader>,
+    pawnio_needs_admin: bool,
     pdh: Option<PdhReader>,
     last_hwinfo_probe: Option<Instant>,
     cached_fans: Vec<(String, String)>,
@@ -1335,7 +1595,12 @@ impl WindowsCollector {
         };
         let want_pdh_gpu = adlx.is_none() && nvml.is_none();
         let pdh = PdhReader::new(want_pdh_gpu);
-        let pawnio = PawnIoReader::new();
+        let (pawnio, pawnio_needs_admin) = PawnIoReader::new();
+        let lpcio = if pawnio_needs_admin {
+            None
+        } else {
+            LpcIoReader::new()
+        };
 
         let mut c = Self {
             prev_idle: 0,
@@ -1344,6 +1609,8 @@ impl WindowsCollector {
             adlx,
             nvml,
             pawnio,
+            lpcio,
+            pawnio_needs_admin,
             pdh,
             last_hwinfo_probe: None,
             cached_fans: Vec::new(),
@@ -1378,7 +1645,11 @@ impl WindowsCollector {
         let mut gpu_usage_pct = pdh_gpu_usage.unwrap_or(0.0);
         let mut gpu_power_w = 0.0f32;
         let mut gpu_clock_mhz = 0.0f32;
-        let mut fans = Vec::new();
+        let mut fans = self
+            .lpcio
+            .as_mut()
+            .map(LpcIoReader::read_fans)
+            .unwrap_or_default();
 
         if let Some(ref adlx) = self.adlx {
             if let Some(g) = adlx.sample() {
@@ -1486,6 +1757,7 @@ impl WindowsCollector {
             ram_total_mb,
             fans,
             source_note,
+            needs_admin: self.pawnio_needs_admin && !used_hwinfo,
         }
     }
 

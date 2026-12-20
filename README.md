@@ -126,8 +126,9 @@ Both `deeprustd` and `deeprust-gui` run natively on Windows with **zero external
   - **Other GPUs**: fallback 3D utilization % via PDH (`\GPU Engine(*)\Utilization Percentage`).
   - **PSU estimate**: `cpu_power + gpu_power` and load `%` with `--psu-watts <W>`.
 - **Optional CPU temperature, CPU package power, motherboard fans & digital PSU on Windows:**
-  - **PawnIO** (optional, not bundled in DeepRust): if [PawnIO](https://pawnio.eu) is installed (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), place the official signed CPU module from [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT) or `IntelMSR.bin` (Intel DTS + RAPL) — into `%ProgramData%\deeprust\pawnio\`, `%APPDATA%\DeepRust\pawnio\`, `%ProgramFiles%\PawnIO\modules\`, or `<exe_dir>\pawnio\`.
+  - **PawnIO** (optional, not bundled in DeepRust; **requires Administrator rights**): if [PawnIO](https://pawnio.eu) is installed (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), place official signed modules from [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT), `IntelMSR.bin` (Intel DTS + RAPL), and/or `LpcIO.bin` (Nuvoton NCT677x/679x motherboard fan RPMs) — into `%ProgramData%\deeprust\pawnio\`, `%APPDATA%\DeepRust\pawnio\`, `%ProgramFiles%\PawnIO\modules\`, or `<exe_dir>\pawnio\`.
+  - When `PawnIO` needs elevation, `deeprust-gui` shows a one-click **Run as Admin** button (standard Windows UAC prompt).
   - **HWiNFO64 Shared Memory** (optional): enable *Shared Memory Support* in HWiNFO64 to expose CPU temp/power, motherboard/case fan RPMs, and digital PSU sensors (`Global\HWiNFO_SENS_SM2`).
-  - Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.
+  - **Auto-cycle (`AUTO` / `--auto` / `--mode auto`)**: automatically rotates through `CPU (GHz) → CPU (RPM, when > 0) → GPU → PSU`. Without a fan RPM sensor (`fan_rpm == 0`), CPU mode stays on clock speed (`0x02`) instead of alternating to `0 RPM`.
 
 On **Linux**, all CPU/GPU/motherboard/PSU sensors work natively out of the box through `hwmon`/`RAPL`/`drm` with no extra setup.

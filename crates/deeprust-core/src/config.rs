@@ -105,6 +105,7 @@ impl RotateInterval {
 pub struct Config {
     pub screen_on: bool,
     pub mode: DisplayMode,
+    pub auto_cycle: bool,
     pub unit: TempUnit,
     pub rotate_interval: RotateInterval,
     pub poll_ms: u64,
@@ -119,6 +120,7 @@ impl Default for Config {
         Self {
             screen_on: true,
             mode: DisplayMode::Cpu,
+            auto_cycle: false,
             unit: TempUnit::Celsius,
             rotate_interval: RotateInterval::ThreeSec,
             poll_ms: 1000,
@@ -179,10 +181,13 @@ impl Config {
             match key {
                 "screen_on" => cfg.screen_on = parse_bool(val, cfg.screen_on),
                 "mode" => {
-                    if let Some(m) = DisplayMode::parse(val) {
+                    if val.trim().eq_ignore_ascii_case("auto") {
+                        cfg.auto_cycle = true;
+                    } else if let Some(m) = DisplayMode::parse(val) {
                         cfg.mode = m;
                     }
                 }
+                "auto_cycle" => cfg.auto_cycle = parse_bool(val, cfg.auto_cycle),
                 "unit" => {
                     if let Some(u) = TempUnit::parse(val) {
                         cfg.unit = u;
@@ -218,6 +223,7 @@ impl Config {
             "# DeepRust configuration\n\
              screen_on = {}\n\
              mode = \"{}\"\n\
+             auto_cycle = {}\n\
              unit = \"{}\"\n\
              rotate_secs = {}\n\
              poll_ms = {}\n\
@@ -227,6 +233,7 @@ impl Config {
              psu_rated_w = {}\n",
             self.screen_on,
             self.mode.as_str(),
+            self.auto_cycle,
             self.unit.as_str(),
             self.rotate_interval.secs(),
             self.poll_ms.clamp(250, 10_000),
@@ -269,6 +276,7 @@ mod tests {
         let orig = Config {
             screen_on: false,
             mode: DisplayMode::Gpu,
+            auto_cycle: true,
             unit: TempUnit::Fahrenheit,
             rotate_interval: RotateInterval::FiveSec,
             poll_ms: 750,

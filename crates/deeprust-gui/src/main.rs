@@ -47,19 +47,23 @@ const RED: u32 = 0xef4444;
 const GREEN: u32 = 0x10b981;
 
 const BASE_W: i32 = 780;
-const BASE_H: i32 = 476;
+const BASE_H: i32 = 522;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     TogglePower,
     SetMode(DisplayMode),
+    ToggleAutoCycle,
     SetRotate(RotateInterval),
     SetUnit(TempUnit),
     CycleFan,
+    CyclePsuWatts,
     SetPollMs(u64),
     ToggleDemo,
     ToggleHex,
     SaveConfig,
+    #[cfg(target_os = "windows")]
+    RunAsAdmin,
 }
 
 #[derive(Default)]
@@ -102,6 +106,7 @@ struct App {
     conn: ConnectionMode,
     demo_mode: bool,
     show_hex: bool,
+    cycle_mode: DisplayMode,
     alt_phase: bool,
     last_rotate: Instant,
     next_tick: Instant,
@@ -126,6 +131,7 @@ impl App {
         let mut collector = TelemetryCollector::new(demo_mode);
         let mut snap = collector.sample();
         snap.apply_psu_rating(cfg.psu_rated_w);
+        let initial_mode = cfg.mode;
         let now = Instant::now();
 
         let mut app = Self {
@@ -141,6 +147,7 @@ impl App {
             conn,
             demo_mode,
             show_hex: false,
+            cycle_mode: initial_mode,
             alt_phase: false,
             last_rotate: now,
             next_tick: now + Duration::from_millis(250),
@@ -166,10 +173,19 @@ impl App {
         }
     }
 
+    fn active_mode(&self) -> DisplayMode {
+        if self.cfg.auto_cycle {
+            self.cycle_mode
+        } else {
+            self.cfg.mode
+        }
+    }
+
     fn push_packet(&mut self) {
         let proto = self.current_protocol();
         let fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
-        let effective_alt = if self.cfg.mode == DisplayMode::Cpu && fan_rpm == 0 {
+        let active_mode = self.active_mode();
+        let effective_alt = if active_mode == DisplayMode::Cpu && fan_rpm == 0 {
             false
         } else {
             self.alt_phase
@@ -178,7 +194,7 @@ impl App {
             build_update_report(
                 proto,
                 &self.snap,
-                self.cfg.mode,
+                active_mode,
                 self.cfg.unit,
                 effective_alt,
                 fan_rpm,
@@ -201,9 +217,10 @@ impl App {
     fn notify_daemon_if_active(&mut self) {
         if matches!(self.conn, ConnectionMode::Daemon) {
             let cmd = format!(
-                "SET screen_on={} mode={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={}",
+                "SET screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={}",
                 if self.cfg.screen_on { 1 } else { 0 },
                 self.cfg.mode.as_str(),
+                if self.cfg.auto_cycle { 1 } else { 0 },
                 self.cfg.unit.as_str(),
                 self.cfg.rotate_interval.secs(),
                 self.cfg.poll_ms,
@@ -219,13 +236,35 @@ impl App {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        if self.last_rotate.elapsed() >= Duration::from_secs(self.cfg.rotate_interval.secs()) {
-            self.alt_phase = !self.alt_phase;
-            self.last_rotate = now;
-        }
         let mut next = self.collector.sample();
         next.apply_psu_rating(self.cfg.psu_rated_w);
         self.snap = next;
+        let fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
+        if self.last_rotate.elapsed() >= Duration::from_secs(self.cfg.rotate_interval.secs()) {
+            if self.cfg.auto_cycle {
+                match self.cycle_mode {
+                    DisplayMode::Cpu if !self.alt_phase && fan_rpm > 0 => {
+                        self.alt_phase = true;
+                    }
+                    DisplayMode::Cpu => {
+                        self.alt_phase = false;
+                        self.cycle_mode = DisplayMode::Gpu;
+                    }
+                    DisplayMode::Gpu => {
+                        self.alt_phase = false;
+                        self.cycle_mode = DisplayMode::Psu;
+                    }
+                    DisplayMode::Psu => {
+                        self.alt_phase = false;
+                        self.cycle_mode = DisplayMode::Cpu;
+                    }
+                }
+            } else {
+                self.cycle_mode = self.cfg.mode;
+                self.alt_phase = !self.alt_phase;
+            }
+            self.last_rotate = now;
+        }
         self.push_packet();
         self.next_tick = now + Duration::from_millis(self.cfg.poll_ms.clamp(250, 10_000));
         if let Some(until) = self.saved_until {
@@ -247,7 +286,38 @@ impl App {
             }
             Action::SetMode(m) => {
                 self.cfg.mode = m;
+                self.cfg.auto_cycle = false;
+                self.cycle_mode = m;
+                self.alt_phase = false;
+                self.last_rotate = Instant::now();
                 sync_hw = true;
+            }
+            Action::ToggleAutoCycle => {
+                self.cfg.auto_cycle = !self.cfg.auto_cycle;
+                self.cycle_mode = self.cfg.mode;
+                self.alt_phase = false;
+                self.last_rotate = Instant::now();
+                sync_hw = true;
+            }
+            Action::CyclePsuWatts => {
+                const PRESETS: [u16; 7] = [0, 550, 650, 750, 850, 1000, 1200];
+                let next_w = match PRESETS.iter().position(|&w| w == self.cfg.psu_rated_w) {
+                    Some(i) => PRESETS[(i + 1) % PRESETS.len()],
+                    None => 750,
+                };
+                self.cfg.psu_rated_w = next_w;
+                if next_w == 0 {
+                    self.snap.psu_usage_pct = 0.0;
+                } else {
+                    self.snap.apply_psu_rating(next_w);
+                }
+                sync_hw = true;
+            }
+            #[cfg(target_os = "windows")]
+            Action::RunAsAdmin => {
+                if relaunch_elevated() {
+                    std::process::exit(0);
+                }
             }
             Action::SetRotate(r) => {
                 self.cfg.rotate_interval = r;
@@ -394,13 +464,18 @@ impl App {
         );
 
         // Left card: Live CH270 Digital Display Preview
-        let left_card = r(24, 62, 300, 344);
+        let left_card = r(24, 62, 300, 390);
         fb.fill_rounded_rect(left_card, sf(14.0), CARD, Some(CARD_BORDER));
-        let panel = r(44, 80, 260, 274);
+        let panel = r(44, 80, 260, 290);
         fb.fill_rounded_rect(panel, sf(12.0), PANEL_BG, Some(PANEL_BORDER));
 
-        // Active telemetry metrics for selected mode
-        let (temp_c, usage_pct, power_w, clock_mhz) = match self.cfg.mode {
+        // Active telemetry metrics for currently displayed mode
+        let disp_mode = if self.cfg.auto_cycle {
+            self.cycle_mode
+        } else {
+            self.cfg.mode
+        };
+        let (temp_c, usage_pct, power_w, clock_mhz) = match disp_mode {
             DisplayMode::Cpu => (
                 self.snap.cpu_temp_c,
                 self.snap.cpu_usage_pct,
@@ -441,7 +516,7 @@ impl App {
         // Top mode indicators on simulated screen
         for (i, m) in DisplayMode::ALL.iter().enumerate() {
             let mx = 74 + (i as i32) * 72;
-            let active = on && self.cfg.mode == *m;
+            let active = on && disp_mode == *m;
             let mr = r(mx, 96, 56, 22);
             fb.fill_rounded_rect(
                 mr,
@@ -468,7 +543,7 @@ impl App {
             s(28),
             s(52),
             s(9),
-            if on && (self.cfg.mode != DisplayMode::Psu || temp_c > 0.0) {
+            if on && (disp_mode != DisplayMode::Psu || temp_c > 0.0) {
                 Some(disp_temp)
             } else {
                 None
@@ -537,7 +612,7 @@ impl App {
             s(15),
             s(28),
             s(5),
-            if on && (self.cfg.mode != DisplayMode::Psu || usage_pct > 0.0) {
+            if on && (disp_mode != DisplayMode::Psu || usage_pct > 0.0) {
                 Some(usage_pct.clamp(0.0, 100.0).round() as u32)
             } else {
                 None
@@ -565,12 +640,12 @@ impl App {
         // Rotating bottom slot: GHz <-> RPM
         let rot_rect = r(58, 270, 230, 54);
         fb.fill_rounded_rect(rot_rect, sf(8.0), 0x10151a, Some(0x1b232b));
-        let fan_rpm = if self.cfg.mode == DisplayMode::Psu && self.snap.psu_fan_rpm > 0 {
+        let fan_rpm = if disp_mode == DisplayMode::Psu && self.snap.psu_fan_rpm > 0 {
             self.snap.psu_fan_rpm.min(u16::MAX as u32) as u16
         } else {
             self.snap.fan_rpm(&self.cfg.fan_sensor)
         };
-        let show_fan = (self.alt_phase && fan_rpm > 0) || self.cfg.mode == DisplayMode::Psu;
+        let show_fan = (self.alt_phase && fan_rpm > 0) || disp_mode == DisplayMode::Psu;
         if show_fan {
             fb.draw_7seg_number(
                 ox + s(72),
@@ -608,7 +683,7 @@ impl App {
                 s(14),
                 s(26),
                 s(10),
-                if on && self.cfg.mode != DisplayMode::Psu {
+                if on && disp_mode != DisplayMode::Psu {
                     Some(ghz10)
                 } else {
                     None
@@ -661,11 +736,13 @@ impl App {
         self.text.draw(
             &mut fb,
             (ox + s(46)) as f32,
-            (oy + s(368)) as f32,
-            if on {
-                "LIVE CH270 PANEL PREVIEW"
-            } else {
+            (oy + s(392)) as f32,
+            if !on {
                 "DISPLAY STANDBY (OFF)"
+            } else if self.cfg.auto_cycle {
+                "LIVE CH270  •  AUTO CYCLE"
+            } else {
+                "LIVE CH270 PANEL PREVIEW"
             },
             sf(11.0),
             TEXT_DIM,
@@ -675,14 +752,14 @@ impl App {
         self.text.draw(
             &mut fb,
             (ox + s(304)) as f32 - src_w,
-            (oy + s(368)) as f32,
+            (oy + s(392)) as f32,
             src_label,
             sf(10.5),
             TEXT_MUTED,
         );
 
         // Right card: Controls
-        let right_card = r(342, 62, 414, 344);
+        let right_card = r(342, 62, 414, 390);
         fb.fill_rounded_rect(right_card, sf(14.0), CARD, Some(CARD_BORDER));
 
         // Row 1: Display Power
@@ -700,10 +777,10 @@ impl App {
             sf,
         );
 
-        // Row 2: Mode selector
+        // Row 2: Mode selector (CPU / GPU / PSU / AUTO)
         draw_row_label(&mut self.text, &mut fb, ox + s(364), oy + s(134), "Telemetry Mode", sf(13.0));
         for (i, m) in DisplayMode::ALL.iter().enumerate() {
-            let br = r(526 + (i as i32) * 70, 126, 66, 32);
+            let br = r(526 + (i as i32) * 52, 126, 49, 32);
             draw_chip(
                 &mut self.text,
                 &mut self.hits,
@@ -711,11 +788,22 @@ impl App {
                 &mut fb,
                 br,
                 m.label(),
-                self.cfg.mode == *m,
+                !self.cfg.auto_cycle && self.cfg.mode == *m,
                 Action::SetMode(*m),
                 sf,
             );
         }
+        draw_chip(
+            &mut self.text,
+            &mut self.hits,
+            self.hovered,
+            &mut fb,
+            r(682, 126, 50, 32),
+            "AUTO",
+            self.cfg.auto_cycle,
+            Action::ToggleAutoCycle,
+            sf,
+        );
 
         // Row 3: Rotation interval
         draw_row_label(&mut self.text, &mut fb, ox + s(364), oy + s(180), "Rotate Interval", sf(13.0));
@@ -788,18 +876,37 @@ impl App {
             );
         }
 
-        // Row 6: Fan sensor selector
-        draw_row_label(&mut self.text, &mut fb, ox + s(364), oy + s(318), "Fan Header", sf(13.0));
+        // Row 6: PSU Rated wattage selector
+        draw_row_label(&mut self.text, &mut fb, ox + s(364), oy + s(318), "PSU Rated", sf(13.0));
+        let psu_lbl = if self.cfg.psu_rated_w == 0 {
+            "Off (click to set)".to_string()
+        } else {
+            format!("{} W ({:.0}%)", self.cfg.psu_rated_w, self.snap.psu_usage_pct)
+        };
+        draw_chip(
+            &mut self.text,
+            &mut self.hits,
+            self.hovered,
+            &mut fb,
+            r(526, 310, 206, 32),
+            &psu_lbl,
+            self.cfg.psu_rated_w > 0,
+            Action::CyclePsuWatts,
+            sf,
+        );
+
+        // Row 7: Fan sensor selector
+        draw_row_label(&mut self.text, &mut fb, ox + s(364), oy + s(364), "Fan Header", sf(13.0));
         let fan_lbl = if self.cfg.fan_sensor.is_empty() {
             format!("Auto ({} RPM)", fan_rpm)
         } else {
             format!("{} ({})", self.cfg.fan_sensor, fan_rpm)
         };
-        let fan_btn = r(526, 310, 206, 32);
+        let fan_btn = r(526, 356, 206, 32);
         draw_chip(&mut self.text, &mut self.hits, self.hovered, &mut fb, fan_btn, &fan_lbl, false, Action::CycleFan, sf);
 
         // Bottom action buttons inside right card
-        let demo_btn = r(364, 356, 114, 34);
+        let demo_btn = r(364, 404, 114, 34);
         draw_chip(
             &mut self.text,
             &mut self.hits,
@@ -812,7 +919,7 @@ impl App {
             sf,
         );
 
-        let hex_btn = r(488, 356, 114, 34);
+        let hex_btn = r(488, 404, 114, 34);
         draw_chip(
             &mut self.text,
             &mut self.hits,
@@ -825,7 +932,7 @@ impl App {
             sf,
         );
 
-        let save_btn = r(612, 356, 120, 34);
+        let save_btn = r(612, 404, 120, 34);
         let save_lbl = if self.saved_until.is_some() {
             "Saved!"
         } else {
@@ -856,7 +963,7 @@ impl App {
         self.hits.push(save_btn, Action::SaveConfig);
 
         // Bottom status / Packet Inspector bar
-        let foot = r(24, 418, 732, 42);
+        let foot = r(24, 464, 732, 42);
         fb.fill_rounded_rect(foot, sf(10.0), CARD, Some(CARD_BORDER));
         if self.show_hex {
             let hex = format_hex(&self.last_packet[..self.last_active_len.min(28)]);
@@ -876,6 +983,37 @@ impl App {
                 sf(11.0),
                 ACCENT_BRIGHT,
             );
+        } else if self.snap.needs_admin && !self.demo_mode {
+            self.text.draw(
+                &mut fb,
+                (foot.x + s(14)) as f32,
+                (foot.y + s(13)) as f32,
+                "CPU temp/power/fan require Admin (PawnIO) or HWiNFO64",
+                sf(11.0),
+                AMBER,
+            );
+            #[cfg(target_os = "windows")]
+            {
+                let ab = r(626, 470, 118, 30);
+                let ah = self.hovered == Some(Action::RunAsAdmin);
+                fb.fill_rounded_rect(
+                    ab,
+                    sf(7.0),
+                    if ah { 0xffb224 } else { AMBER },
+                    None,
+                );
+                let al = "Run as Admin";
+                let aw = self.text.measure(al, sf(11.0));
+                self.text.draw(
+                    &mut fb,
+                    ab.x as f32 + (ab.w as f32 - aw) * 0.5,
+                    (ab.y + s(8)) as f32,
+                    al,
+                    sf(11.0),
+                    0x111519,
+                );
+                self.hits.push(ab, Action::RunAsAdmin);
+            }
         } else {
             let status_line = match &self.conn {
                 ConnectionMode::Daemon => {
@@ -1079,6 +1217,32 @@ impl ApplicationHandler for App {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
     }
+}
+
+#[cfg(target_os = "windows")]
+fn relaunch_elevated() -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let op: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+    rc > 32
 }
 
 fn main() {

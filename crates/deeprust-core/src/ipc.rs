@@ -37,11 +37,23 @@ pub fn apply_set_command(cfg: &mut Config, args: &str) -> bool {
                 }
             }
             "mode" => {
-                if let Some(m) = DisplayMode::parse(v) {
+                if v.eq_ignore_ascii_case("auto") {
+                    if !cfg.auto_cycle {
+                        cfg.auto_cycle = true;
+                        changed = true;
+                    }
+                } else if let Some(m) = DisplayMode::parse(v) {
                     if cfg.mode != m {
                         cfg.mode = m;
                         changed = true;
                     }
+                }
+            }
+            "auto_cycle" => {
+                let ac = matches!(v, "1" | "true" | "on");
+                if cfg.auto_cycle != ac {
+                    cfg.auto_cycle = ac;
+                    changed = true;
                 }
             }
             "unit" => {
@@ -94,9 +106,10 @@ pub fn apply_set_command(cfg: &mut Config, args: &str) -> bool {
 /// Format config state for a `GET` IPC reply.
 pub fn format_state_reply(cfg: &Config) -> String {
     format!(
-        "OK screen_on={} mode={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={}\n",
+        "OK screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={}\n",
         if cfg.screen_on { 1 } else { 0 },
         cfg.mode.as_str(),
+        if cfg.auto_cycle { 1 } else { 0 },
         cfg.unit.as_str(),
         cfg.rotate_interval.secs(),
         cfg.poll_ms,
@@ -147,6 +160,6 @@ mod tests {
         assert_eq!(cfg.poll_ms, 500);
         assert_eq!(cfg.fan_sensor, "nct/fan1");
         let rep = format_state_reply(&cfg);
-        assert!(rep.starts_with("OK screen_on=0 mode=gpu unit=f rotate_secs=7 poll_ms=500"));
+        assert!(rep.starts_with("OK screen_on=0 mode=gpu auto_cycle=0 unit=f rotate_secs=7 poll_ms=500"));
     }
 }

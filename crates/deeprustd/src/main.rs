@@ -64,6 +64,7 @@ struct CliOptions {
     packet_hex: bool,
     pid_filter: Option<u16>,
     mode: Option<DisplayMode>,
+    auto_cycle: Option<bool>,
     unit: Option<TempUnit>,
     rotate_secs: Option<u64>,
     poll_ms: Option<u64>,
@@ -87,6 +88,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         packet_hex: false,
         pid_filter: None,
         mode: None,
+        auto_cycle: None,
         unit: None,
         rotate_secs: None,
         poll_ms: None,
@@ -121,9 +123,17 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 let p = args.next().ok_or("missing path after --config")?;
                 opts.config_path = PathBuf::from(p);
             }
+            "--auto" => opts.auto_cycle = Some(true),
             "--mode" => {
                 let v = args.next().ok_or("missing value after --mode")?;
-                opts.mode = Some(DisplayMode::parse(&v).ok_or("expected cpu, gpu, or psu")?);
+                if v.trim().eq_ignore_ascii_case("auto") {
+                    opts.auto_cycle = Some(true);
+                } else {
+                    opts.mode = Some(
+                        DisplayMode::parse(&v).ok_or("expected cpu, gpu, psu, or auto")?,
+                    );
+                    opts.auto_cycle = Some(false);
+                }
             }
             "--unit" => {
                 let v = args.next().ok_or("missing value after --unit")?;
@@ -176,7 +186,8 @@ fn print_help() {
          \t--list                 List connected DeepCool Digital HID devices (VID 0x3633)\n\
          \t--list-supported       Print known DeepCool Digital USB PID catalog & protocols\n\
          \t--status               Print current telemetry snapshot & discovered fans\n\
-         \t--mode <cpu|gpu|psu>   Select display mode (CH270/CH170/CH160/CH690/CH760)\n\
+         \t--mode <cpu|gpu|psu|auto> Select display mode (auto cycles CPU -> GPU -> PSU)\n\
+         \t--auto                 Auto-cycle CPU -> GPU -> PSU every --interval seconds\n\
          \t--unit <c|f>           Temperature unit (Celsius or Fahrenheit)\n\
          \t--interval <3|5|7>     Secondary metric rotation interval in seconds\n\
          \t--poll-ms <ms>         Polling interval in milliseconds (default 1000, min 250)\n\
@@ -302,6 +313,9 @@ fn main() {
     if let Some(m) = opts.mode {
         cfg.mode = m;
     }
+    if let Some(ac) = opts.auto_cycle {
+        cfg.auto_cycle = ac;
+    }
     if let Some(u) = opts.unit {
         cfg.unit = u;
     }
@@ -357,6 +371,9 @@ fn main() {
             s.ram_used_mb,
             s.ram_total_mb
         );
+        if s.needs_admin {
+            println!("note: PawnIO module found but Administrator rights are required for CPU temp/power/fan RPM (or enable HWiNFO64 Shared Memory).");
+        }
         if !s.fans.is_empty() {
             println!("fans:");
             for f in &s.fans {
@@ -459,6 +476,7 @@ fn main() {
     let mut last_send = Instant::now();
     // CH270-DIGITAL auto-blanks if it receives no reports for several seconds.
     const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+    let mut cycle_mode = cfg.mode;
     let mut alt_phase = false;
     let mut last_rotate = Instant::now();
     let mut reconnect_at = Instant::now();
@@ -471,27 +489,52 @@ fn main() {
 
     while RUNNING.load(Ordering::Relaxed) {
         let cur_cfg = shared_cfg.lock().unwrap().clone();
-        let rot = Duration::from_secs(cur_cfg.rotate_interval.secs());
-        if last_rotate.elapsed() >= rot {
-            alt_phase = !alt_phase;
-            last_rotate = Instant::now();
-        }
-
         let mut snap = collector.sample();
         snap.apply_psu_rating(cur_cfg.psu_rated_w);
         let fan_rpm = snap.fan_rpm(&cur_cfg.fan_sensor);
+
+        let rot = Duration::from_secs(cur_cfg.rotate_interval.secs());
+        if cur_cfg.auto_cycle {
+            if last_rotate.elapsed() >= rot {
+                match cycle_mode {
+                    DisplayMode::Cpu if !alt_phase && fan_rpm > 0 => {
+                        alt_phase = true;
+                    }
+                    DisplayMode::Cpu => {
+                        alt_phase = false;
+                        cycle_mode = DisplayMode::Gpu;
+                    }
+                    DisplayMode::Gpu => {
+                        alt_phase = false;
+                        cycle_mode = DisplayMode::Psu;
+                    }
+                    DisplayMode::Psu => {
+                        alt_phase = false;
+                        cycle_mode = DisplayMode::Cpu;
+                    }
+                }
+                last_rotate = Instant::now();
+            }
+        } else {
+            cycle_mode = cur_cfg.mode;
+            if last_rotate.elapsed() >= rot {
+                alt_phase = !alt_phase;
+                last_rotate = Instant::now();
+            }
+        }
+
         let proto = device
             .as_ref()
             .map(|d| d.info.protocol)
             .unwrap_or(deeprust_core::ProtocolFamily::ChDigital06);
 
-        let effective_alt = if cur_cfg.mode == DisplayMode::Cpu && fan_rpm == 0 {
+        let effective_alt = if cycle_mode == DisplayMode::Cpu && fan_rpm == 0 {
             false
         } else {
             alt_phase
         };
         let pkt = if cur_cfg.screen_on {
-            build_update_report(proto, &snap, cur_cfg.mode, cur_cfg.unit, effective_alt, fan_rpm)
+            build_update_report(proto, &snap, cycle_mode, cur_cfg.unit, effective_alt, fan_rpm)
         } else {
             build_close_report(proto)
         };

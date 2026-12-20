@@ -46,6 +46,8 @@ pub struct TelemetrySnapshot {
     pub ram_total_mb: u64,
     pub fans: Vec<FanReading>,
     pub source_note: &'static str,
+    /// True on Windows when PawnIO + module are installed, but Administrator rights are required.
+    pub needs_admin: bool,
 }
 
 impl TelemetrySnapshot {
@@ -112,6 +114,7 @@ impl TelemetrySnapshot {
                 },
             ],
             source_note: "demo",
+            needs_admin: false,
         }
     }
 }
@@ -536,6 +539,7 @@ mod linux {
                 ram_total_mb,
                 fans,
                 source_note: "linux-sysfs",
+                needs_admin: false,
             }
         }
 
