@@ -31,6 +31,21 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 | `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC | `deeprust-core` only |
 | `deeprust-gui` | Adaptive display preview, device switcher, system tray, autostart & priority mode | `winit`, `softbuffer`, `fontdue` |
 
+### Measured Resource Usage (Windows x86_64)
+
+Measured on release builds (`target/release/`): **225 KB** (`deeprustd.exe`) and **645 KB** (`deeprust-gui.exe`) are the **on-disk binary sizes**; runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` system font cache.
+
+| Mode | Binary Size | Working Set (RAM) | Private Bytes | CPU (first 4–5s) |
+|---|---:|---:|---:|---:|
+| `deeprustd.exe --demo --dry-run` | 225 KB | 4.6 MB | 0.8 MB | 0.000 s |
+| `deeprustd.exe --dry-run` *(live telemetry)* | 225 KB | **15.3 MB** | **3.4 MB** | 0.062 s |
+| `deeprust-gui.exe --demo --minimized` | 645 KB | 36.0 MB | 23.1 MB | 0.062 s |
+| `deeprust-gui.exe --demo` *(window open)* | 645 KB | 40.9 MB | 27.1 MB | 0.172 s |
+| `deeprust-gui.exe --minimized` *(live)* | 645 KB | **36.0 MB** | **23.1 MB** | 0.031 s |
+| `deeprust-gui.exe` *(live, window open)* | 645 KB | **41.0 MB** | **27.2 MB** | 0.156 s |
+
+> Compared to the ~750 MB official DeepCool Electron suite and its background services on Windows, `deeprustd` uses **~3.4 MB private / ~15.3 MB working set** and `deeprust-gui` uses **~23–27 MB private / ~36–41 MB working set**.
+
 ## Supported Devices
 
 Only **CH270-DIGITAL** (`3633:0016`) is confirmed working on physical hardware. Other devices share the same DeepCool `0x3633` USB Vendor ID and protocol families mapped from DeepCool 1.2.18 static analysis, and still need community testing.
