@@ -31,7 +31,7 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Icon, Window, WindowId};
 
-// Embedded 64x64 RGBA icon (DeepCool-inspired obsidian + teal DeepRust emblem, 16 KB raw).
+// Embedded 64x64 RGBA icon (warm charcoal + Rust Orange DeepRust emblem, 16 KB raw).
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/deeprust_64.rgba");
 
 // Impeccable DeepRust color palettes: DeepCool charcoal/neutral foundation + Rust Orange accent.
