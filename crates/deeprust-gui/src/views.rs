@@ -47,12 +47,11 @@ pub const FAN_SLIDER_DOWN_Y: i32 = 600;
 
 pub const STORAGE_CARD_RECT: Rect = Rect::new(408, 382, 304, 266);
 pub const STORAGE_VP_RECT: Rect = Rect::new(424, 496, 268, 138);
-pub const SPECS_VP_RECT: Rect = Rect::new(112, 152, 892, 480);
-pub const SETTINGS_VP_RECT: Rect = Rect::new(108, 92, 900, 540);
-pub const FAN_STRIP_VP_RECT: Rect = Rect::new(92, 156, 936, 98);
+pub const SPECS_VP_RECT: Rect = Rect::new(112, 134, 892, 504);
+pub const SETTINGS_VP_RECT: Rect = Rect::new(108, 88, 900, 548);
+pub const FAN_STRIP_VP_RECT: Rect = Rect::new(92, 166, 936, 94);
 
 pub const FAN_CARD_W: i32 = 176;
-pub const FAN_CARD_H: i32 = 92;
 pub const FAN_CARD_GAP: i32 = 14;
 
 /// State snapshot passed to pure screen renderers.
@@ -95,6 +94,7 @@ pub struct ViewContext<'a> {
     pub scale: f32,
     pub ox: i32,
     pub oy: i32,
+    pub resolved_lang: crate::i18n::ResolvedLang,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -587,7 +587,7 @@ fn draw_dual_arc_gauge(
         );
     }
 
-    // Range labels (0 °C .. 120 °C or °F)
+    // Range labels (0 °C .. 120 °C or °F) placed cleanly outside arc endpoints
     let lo_lbl = if unit == TempUnit::Fahrenheit {
         "32 °F"
     } else {
@@ -602,18 +602,19 @@ fn draw_dual_arc_gauge(
     let lo_w = text.measure(lo_lbl, lbl_fs);
     let end_left = START_DEG.to_radians();
     let end_right = (START_DEG + SWEEP_DEG).to_radians();
+    let arc_end_y = cy + end_left.sin() * outer_r - sf(8.0);
     text.draw(
         fb,
-        cx + end_left.cos() * (outer_r + sf(16.0)) - lo_w * 0.65,
-        cy + end_left.sin() * (outer_r - sf(12.0)) - sf(10.0),
+        cx + end_left.cos() * outer_r - sf(12.0) - lo_w,
+        arc_end_y,
         lo_lbl,
         lbl_fs,
         p.text_muted,
     );
     text.draw(
         fb,
-        cx + end_right.cos() * (outer_r + sf(12.0)) - sf(6.0),
-        cy + end_right.sin() * (outer_r - sf(12.0)) - sf(10.0),
+        cx + end_right.cos() * outer_r + sf(12.0),
+        arc_end_y,
         hi_lbl,
         lbl_fs,
         p.text_muted,
@@ -1223,59 +1224,60 @@ pub fn render_specs(
         (s.specs_storage, multi(&ctx.specs.storage_drives)),
     ];
 
-    let mut total_h = 0i32;
+    let mut total_h = 6i32;
     for (_, lines) in &sections {
-        total_h += 24 + (lines.len() as i32) * 23 + 22;
+        total_h += 20 + (lines.len() as i32) * 19 + 14;
     }
     scrolls.specs_max = (total_h - SPECS_VP_RECT.h).max(0) as f32;
     let scroll = ctx.specs_scroll.clamp(0.0, scrolls.specs_max);
 
-    let mut cur_y = SPECS_VP_RECT.y + 8 - scroll.round() as i32;
+    let mut cur_y = SPECS_VP_RECT.y + 6 - scroll.round() as i32;
     for (heading, lines) in &sections {
-        if cur_y + 20 >= SPECS_VP_RECT.y - 4 && cur_y <= SPECS_VP_RECT.y + SPECS_VP_RECT.h + 4 {
-            let hd = truncate_to_width(text, heading, sf(860.0), sf(14.5));
+        if cur_y + 18 >= SPECS_VP_RECT.y - 4 && cur_y <= SPECS_VP_RECT.y + SPECS_VP_RECT.h + 4 {
+            let hd = truncate_to_width(text, heading, sf(860.0), sf(14.0));
             text.draw(
                 fb,
                 (ctx.ox + si(120)) as f32,
                 (ctx.oy + si(cur_y)) as f32,
                 &hd,
-                sf(14.5),
+                sf(14.0),
                 p.text,
             );
         }
-        cur_y += 24;
+        cur_y += 20;
         for line in lines {
-            if cur_y + 18 >= SPECS_VP_RECT.y - 4 && cur_y <= SPECS_VP_RECT.y + SPECS_VP_RECT.h + 4 {
-                let ld = truncate_to_width(text, line, sf(840.0), sf(13.5));
+            if cur_y + 16 >= SPECS_VP_RECT.y - 4 && cur_y <= SPECS_VP_RECT.y + SPECS_VP_RECT.h + 4 {
+                let ld = truncate_to_width(text, line, sf(840.0), sf(12.5));
                 text.draw(
                     fb,
                     (ctx.ox + si(136)) as f32,
                     (ctx.oy + si(cur_y)) as f32,
                     &ld,
-                    sf(13.5),
+                    sf(12.5),
                     p.text_dim,
                 );
             }
-            cur_y += 23;
+            cur_y += 19;
         }
-        cur_y += 22;
+        cur_y += 14;
     }
 
-    // Mask top/bottom scroll overflow cleanly
-    fill_rect(fb, r(86, 78, 948, 72), p.card);
-    fill_rect(fb, r(86, 634, 948, 14), p.card);
+    // Mask top/bottom scroll overflow cleanly (inside card and bottom bg band)
+    fill_rect(fb, r(86, 78, 948, 54), p.card);
+    fill_rect(fb, r(86, 638, 948, 12), p.card);
+    fill_rect(fb, r(82, 650, 956, 24), p.bg);
     fb.stroke_rounded_rect(card, sf(12.0), sf(1.2).max(1.0), p.card_border);
 
-    let title = truncate_to_width(text, s.specs_title, sf(860.0), sf(23.0));
+    let title = truncate_to_width(text, s.specs_title, sf(860.0), sf(22.0));
     text.draw(
         fb,
         (ctx.ox + si(118)) as f32,
-        (ctx.oy + si(98)) as f32,
+        (ctx.oy + si(90)) as f32,
         &title,
-        sf(23.0),
+        sf(22.0),
         p.text,
     );
-    fill_rect(fb, r(118, 138, 884, 1), p.card_border);
+    fill_rect(fb, r(118, 124, 884, 1), p.card_border);
 
     draw_scrollbar(
         fb,
@@ -1429,17 +1431,27 @@ pub fn render_devices(
             Some(if hov { p.accent } else { p.card_border }),
         );
 
-        // Large segmented index `01`, `02`, ...
-        fb.draw_7seg_number(
+        // Crisp two-digit 7-seg index `01`, `02`, ... (explicit leading zero, zero ghost `8`)
+        let idx_num = (pos + 1).min(99) as u8;
+        let idx_lit = if hov { p.accent } else { p.text };
+        let idx_dim = mix_rgb(p.card, p.panel_track, 0.25);
+        fb.draw_7seg_digit(
             ctx.ox + si(118),
             ctx.oy + si(cy + 54),
-            2,
             si(21),
             si(44),
-            si(8),
-            Some((pos + 1) as u32),
-            if hov { p.accent } else { p.text_dim },
-            mix_rgb(p.card, p.panel_track, 0.35),
+            Some(idx_num / 10),
+            idx_lit,
+            idx_dim,
+        );
+        fb.draw_7seg_digit(
+            ctx.ox + si(147),
+            ctx.oy + si(cy + 54),
+            si(21),
+            si(44),
+            Some(idx_num % 10),
+            idx_lit,
+            idx_dim,
         );
 
         let name_disp = truncate_to_width(text, item.name, sf(380.0), sf(27.0));
@@ -1974,12 +1986,13 @@ pub fn render_device_detail(
         sf(14.5),
         p.text,
     );
+    let sec_unit = if ctx.resolved_lang == crate::i18n::ResolvedLang::Ru {
+        "с"
+    } else {
+        "s"
+    };
     for (i, rot) in RotateInterval::ALL.iter().enumerate() {
-        let lbl = match rot {
-            RotateInterval::ThreeSec => "3s",
-            RotateInterval::FiveSec => "5s",
-            RotateInterval::SevenSec => "7s",
-        };
+        let lbl = format!("{}{sec_unit}", rot.secs());
         draw_radio(
             text,
             hits,
@@ -1989,7 +2002,7 @@ pub fn render_device_detail(
             ctx.oy + si(524),
             si(82),
             si(30),
-            lbl,
+            &lbl,
             ctx.cfg.rotate_interval == *rot,
             Action::SetRotate(*rot),
             p,
@@ -2113,28 +2126,28 @@ pub fn render_fans(
 ) {
     let locked = ctx.fan_cfg.motherboard_control;
 
-    // Header
-    let title = truncate_to_width(text, s.fans_title, sf(690.0), sf(23.0));
+    // Header (shifted slightly up so locked tooltip pill sits cleanly in whitespace above the amber frame)
+    let title = truncate_to_width(text, s.fans_title, sf(690.0), sf(22.5));
     text.draw(
         fb,
         (ctx.ox + si(88)) as f32,
-        (ctx.oy + si(78)) as f32,
+        (ctx.oy + si(66)) as f32,
         &title,
-        sf(23.0),
+        sf(22.5),
         p.text,
     );
     let sub = truncate_to_width(text, s.fans_subtitle, sf(690.0), sf(12.5));
     text.draw(
         fb,
         (ctx.ox + si(88)) as f32,
-        (ctx.oy + si(110)) as f32,
+        (ctx.oy + si(95)) as f32,
         &sub,
         sf(12.5),
         p.text_dim,
     );
 
     // Motherboard control toggle button (top right — ON subtle accent, OFF crisp amber outline!)
-    let mb_btn = r(808, 82, 228, 40);
+    let mb_btn = r(808, 72, 228, 38);
     let mb_hov = ctx.hovered == Some(Action::ToggleMotherboardControl);
     let (mb_fill, mb_border, mb_fg) = if locked {
         (
@@ -2181,7 +2194,7 @@ pub fn render_fans(
     hits.push(mb_btn, Action::ToggleMotherboardControl);
 
     // Outer frame (delicate amber hairline when locked, matching Screen 5)
-    let body_rect = r(84, 144, 952, 506);
+    let body_rect = r(84, 154, 952, 496);
     fb.fill_rounded_rect(
         body_rect,
         sf(10.0),
@@ -2192,12 +2205,12 @@ pub fn render_fans(
     // Live hardware unavailable notice (unlocked + non-demo)
     let show_notice = !locked && !ctx.demo_mode && !ctx.fan_status.available;
     let (strip_y, card_h, top_h) = if show_notice {
-        (181, 84, 44)
+        (190, 78, 40)
     } else {
-        (158, FAN_CARD_H, 48)
+        (166, 88, 46)
     };
     if show_notice {
-        let notice = r(96, 149, 928, 26);
+        let notice = r(96, 160, 928, 25);
         fb.fill_rounded_rect(notice, sf(6.0), p.amber_tint, Some(p.amber));
         let msg = if ctx.fan_status.needs_admin {
             s.fans_admin_note
@@ -2230,7 +2243,7 @@ pub fn render_fans(
                 hits,
                 ctx.hovered,
                 fb,
-                r(892, 151, 124, 22),
+                r(892, 162, 124, 21),
                 s.btn_run_admin,
                 true,
                 Action::RunAsAdmin,
@@ -2682,10 +2695,10 @@ pub fn render_fans(
         }
     }
 
-    // Locked overlay scrim + centered hint pill (Screen 5!)
+    // Locked overlay scrim + centered hint pill placed ABOVE the amber frame (zero overlap!)
     if locked {
         fb.fill_rect_alpha(
-            r(86, 146, 948, 502),
+            r(86, 156, 948, 492),
             p.scrim,
             if p.is_dark { 150 } else { 160 },
         );
@@ -2693,11 +2706,11 @@ pub fn render_fans(
         hits.push(body_rect, Action::FlashMbUnlockHint);
 
         let hint_txt = s.fans_mb_unlock_hint;
-        let hw = text.measure(hint_txt, sf(12.5)) + sf(34.0);
+        let hw = text.measure(hint_txt, sf(12.0)) + sf(32.0);
         let pill_w = hw.clamp(sf(240.0), sf(520.0)).round() as i32;
         let pill_x = ctx.ox + si(560) - pill_w / 2;
-        let pill_y = ctx.oy + si(134);
-        let pill = Rect::new(pill_x, pill_y, pill_w, si(32));
+        let pill_y = ctx.oy + si(118);
+        let pill = Rect::new(pill_x, pill_y, pill_w, si(28));
         fb.fill_rounded_rect(
             pill,
             sf(6.0),
@@ -2708,14 +2721,14 @@ pub fn render_fans(
                 p.card_border
             }),
         );
-        let disp = truncate_to_width(text, hint_txt, (pill_w as f32 - sf(20.0)).max(20.0), sf(12.5));
-        let dw = text.measure(&disp, sf(12.5));
+        let disp = truncate_to_width(text, hint_txt, (pill_w as f32 - sf(20.0)).max(20.0), sf(12.0));
+        let dw = text.measure(&disp, sf(12.0));
         text.draw(
             fb,
             pill.x as f32 + (pill.w as f32 - dw) * 0.5,
-            pill.y as f32 + sf(9.0),
+            pill.y as f32 + sf(7.5),
             &disp,
-            sf(12.5),
+            sf(12.0),
             if ctx.flash_mb_hint {
                 p.on_accent
             } else {
@@ -2804,7 +2817,7 @@ pub fn render_settings(
         SETTINGS_VP_RECT.w,
         SETTINGS_VP_RECT.h,
     );
-    let total_content_h = 858;
+    let total_content_h = 776;
     scrolls.settings_max = (total_content_h - SETTINGS_VP_RECT.h).max(0) as f32;
     let scroll = ctx.settings_scroll.clamp(0.0, scrolls.settings_max);
     let base_y = SETTINGS_VP_RECT.y + 10 - scroll.round() as i32;
@@ -2815,33 +2828,33 @@ pub fn render_settings(
 
     // 1. Startup settings
     let y1 = base_y;
-    if vis(y1, 76) {
+    if vis(y1, 64) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y1)) as f32,
             s.set_startup_title,
-            sf(15.0),
+            sf(14.5),
             p.text,
         );
         draw_switch(
             hits,
             ctx.hovered,
             fb,
-            r(120, y1 + 32, 44, 24),
+            r(120, y1 + 26, 44, 24),
             ctx.autostart_on,
             Action::ToggleAutostart,
             p,
             sf,
             Some(vp),
         );
-        let auto_lbl = truncate_to_width(text, s.set_autostart_label, sf(380.0), sf(13.0));
+        let auto_lbl = truncate_to_width(text, s.set_autostart_label, sf(380.0), sf(12.5));
         text.draw(
             fb,
             (ctx.ox + si(176)) as f32,
-            (ctx.oy + si(y1 + 35)) as f32,
+            (ctx.oy + si(y1 + 29)) as f32,
             &auto_lbl,
-            sf(13.0),
+            sf(12.5),
             p.text_dim,
         );
         draw_chip_action(
@@ -2849,7 +2862,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(640, y1 + 29, 130, 30),
+            r(640, y1 + 23, 130, 30),
             &format!("{}: {}", s.sys_tray, if ctx.cfg.hide_to_tray { s.on } else { s.off }),
             ctx.cfg.hide_to_tray,
             Action::ToggleTray,
@@ -2862,7 +2875,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(782, y1 + 29, 180, 30),
+            r(782, y1 + 23, 180, 30),
             &format!(
                 "{}: {}",
                 s.sys_prio,
@@ -2878,18 +2891,18 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
-        fill_rect(fb, r(120, y1 + 74, 868, 1), p.card_border);
+        fill_rect(fb, r(120, y1 + 61, 868, 1), p.card_border);
     }
 
     // 2. Temperature Unit
-    let y2 = base_y + 92;
-    if vis(y2, 76) {
+    let y2 = base_y + 72;
+    if vis(y2, 64) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y2)) as f32,
             s.set_temp_unit_title,
-            sf(15.0),
+            sf(14.5),
             p.text,
         );
         draw_radio(
@@ -2898,9 +2911,9 @@ pub fn render_settings(
             ctx.hovered,
             fb,
             ctx.ox + si(120),
-            ctx.oy + si(y2 + 30),
+            ctx.oy + si(y2 + 24),
             si(190),
-            si(30),
+            si(28),
             s.set_celsius_full,
             ctx.cfg.unit == TempUnit::Celsius,
             Action::SetUnit(TempUnit::Celsius),
@@ -2914,9 +2927,9 @@ pub fn render_settings(
             ctx.hovered,
             fb,
             ctx.ox + si(336),
-            ctx.oy + si(y2 + 30),
+            ctx.oy + si(y2 + 24),
             si(210),
-            si(30),
+            si(28),
             s.set_fahrenheit_full,
             ctx.cfg.unit == TempUnit::Fahrenheit,
             Action::SetUnit(TempUnit::Fahrenheit),
@@ -2924,18 +2937,18 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
-        fill_rect(fb, r(120, y2 + 74, 868, 1), p.card_border);
+        fill_rect(fb, r(120, y2 + 60, 868, 1), p.card_border);
     }
 
     // 3. Language
-    let y3 = base_y + 184;
-    if vis(y3, 76) {
+    let y3 = base_y + 144;
+    if vis(y3, 66) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y3)) as f32,
             s.set_language_title,
-            sf(15.0),
+            sf(14.5),
             p.text,
         );
         let langs = [
@@ -2950,7 +2963,7 @@ pub fn render_settings(
                 hits,
                 ctx.hovered,
                 fb,
-                r(120 + (i as i32) * 126, y3 + 30, 116, 32),
+                r(120 + (i as i32) * 126, y3 + 24, 116, 30),
                 lbl,
                 ctx.cfg.language == *lang,
                 Action::SetLanguage(*lang),
@@ -2959,18 +2972,18 @@ pub fn render_settings(
                 Some(vp),
             );
         }
-        fill_rect(fb, r(120, y3 + 76, 868, 1), p.card_border);
+        fill_rect(fb, r(120, y3 + 62, 868, 1), p.card_border);
     }
 
     // 4. Appearance (Theme + Pin + Compact)
-    let y4 = base_y + 278;
-    if vis(y4, 76) {
+    let y4 = base_y + 218;
+    if vis(y4, 66) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y4)) as f32,
             s.set_appearance_title,
-            sf(15.0),
+            sf(14.5),
             p.text,
         );
         let themes = [
@@ -2984,7 +2997,7 @@ pub fn render_settings(
                 hits,
                 ctx.hovered,
                 fb,
-                r(120 + (i as i32) * 126, y4 + 30, 116, 32),
+                r(120 + (i as i32) * 126, y4 + 24, 116, 30),
                 lbl,
                 ctx.cfg.theme == *th,
                 Action::SetTheme(*th),
@@ -2998,7 +3011,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(640, y4 + 30, 150, 32),
+            r(640, y4 + 24, 150, 30),
             if ctx.cfg.always_on_top {
                 s.btn_pinned
             } else {
@@ -3015,7 +3028,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(802, y4 + 30, 160, 32),
+            r(802, y4 + 24, 160, 30),
             s.btn_compact,
             false,
             Action::ToggleCompact,
@@ -3023,28 +3036,28 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
-        fill_rect(fb, r(120, y4 + 76, 868, 1), p.card_border);
+        fill_rect(fb, r(120, y4 + 62, 868, 1), p.card_border);
     }
 
     // 5. Monitoring & Protection
-    let y5 = base_y + 372;
-    if vis(y5, 134) {
+    let y5 = base_y + 292;
+    if vis(y5, 114) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y5)) as f32,
             s.set_protection_title,
-            sf(15.0),
+            sf(14.5),
             p.text,
         );
         // Warn & Crit steppers
-        let al_lbl = truncate_to_width(text, s.row_alerts, sf(150.0), sf(12.5));
+        let al_lbl = truncate_to_width(text, s.row_alerts, sf(150.0), sf(12.0));
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
-            (ctx.oy + si(y5 + 37)) as f32,
+            (ctx.oy + si(y5 + 31)) as f32,
             &al_lbl,
-            sf(12.5),
+            sf(12.0),
             p.text_dim,
         );
         draw_stepper(
@@ -3053,7 +3066,7 @@ pub fn render_settings(
             ctx.hovered,
             fb,
             278,
-            y5 + 30,
+            y5 + 24,
             &format!("{} {}°", s.alert_warn, ctx.cfg.warn_temp_c),
             p.amber,
             Action::AdjustWarnTemp(-ALERT_STEP_C),
@@ -3069,7 +3082,7 @@ pub fn render_settings(
             ctx.hovered,
             fb,
             420,
-            y5 + 30,
+            y5 + 24,
             &format!("{} {}°", s.alert_crit, ctx.cfg.crit_temp_c),
             p.red,
             Action::AdjustCritTemp(-ALERT_STEP_C),
@@ -3080,13 +3093,13 @@ pub fn render_settings(
             vp,
         );
         // Poll Rate
-        let pr_lbl = truncate_to_width(text, s.row_poll_rate, sf(130.0), sf(12.5));
+        let pr_lbl = truncate_to_width(text, s.row_poll_rate, sf(130.0), sf(12.0));
         text.draw(
             fb,
             (ctx.ox + si(594)) as f32,
-            (ctx.oy + si(y5 + 37)) as f32,
+            (ctx.oy + si(y5 + 31)) as f32,
             &pr_lbl,
-            sf(12.5),
+            sf(12.0),
             p.text_dim,
         );
         for (i, ms) in [500u64, 1000, 2000].iter().enumerate() {
@@ -3100,7 +3113,7 @@ pub fn render_settings(
                 hits,
                 ctx.hovered,
                 fb,
-                r(736 + (i as i32) * 78, y5 + 30, 70, 30),
+                r(736 + (i as i32) * 78, y5 + 24, 70, 29),
                 lbl,
                 ctx.cfg.poll_ms == *ms,
                 Action::SetPollMs(*ms),
@@ -3110,13 +3123,13 @@ pub fn render_settings(
             );
         }
         // Auto-Blank + Hotkeys row
-        let ab_lbl = truncate_to_width(text, s.row_auto_blank, sf(150.0), sf(12.5));
+        let ab_lbl = truncate_to_width(text, s.row_auto_blank, sf(150.0), sf(12.0));
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
-            (ctx.oy + si(y5 + 83)) as f32,
+            (ctx.oy + si(y5 + 70)) as f32,
             &ab_lbl,
-            sf(12.5),
+            sf(12.0),
             p.text_dim,
         );
         draw_chip_action(
@@ -3124,7 +3137,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(278, y5 + 76, 86, 30),
+            r(278, y5 + 63, 86, 29),
             s.blank_sleep,
             ctx.cfg.blank_on_sleep,
             Action::ToggleBlankSleep,
@@ -3137,7 +3150,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(372, y5 + 76, 86, 30),
+            r(372, y5 + 63, 86, 29),
             s.blank_lock,
             ctx.cfg.blank_on_lock,
             Action::ToggleBlankLock,
@@ -3150,7 +3163,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(466, y5 + 76, 86, 30),
+            r(466, y5 + 63, 86, 29),
             s.blank_exit,
             ctx.cfg.blank_on_exit,
             Action::ToggleBlankExit,
@@ -3158,13 +3171,13 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
-        let hk_lbl = truncate_to_width(text, s.row_hotkeys, sf(110.0), sf(12.5));
+        let hk_lbl = truncate_to_width(text, s.row_hotkeys, sf(110.0), sf(12.0));
         text.draw(
             fb,
             (ctx.ox + si(594)) as f32,
-            (ctx.oy + si(y5 + 83)) as f32,
+            (ctx.oy + si(y5 + 70)) as f32,
             &hk_lbl,
-            sf(12.5),
+            sf(12.0),
             p.text_dim,
         );
         draw_chip_action(
@@ -3172,7 +3185,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(736, y5 + 76, 70, 30),
+            r(736, y5 + 63, 70, 29),
             if ctx.cfg.hotkeys_enabled { s.on } else { s.off },
             ctx.cfg.hotkeys_enabled,
             Action::ToggleHotkeys,
@@ -3183,32 +3196,37 @@ pub fn render_settings(
         text.draw(
             fb,
             (ctx.ox + si(816)) as f32,
-            (ctx.oy + si(y5 + 83)) as f32,
+            (ctx.oy + si(y5 + 70)) as f32,
             s.hotkeys_hint_keys,
             sf(11.5),
             p.text_dim,
         );
-        fill_rect(fb, r(120, y5 + 124, 868, 1), p.card_border);
+        fill_rect(fb, r(120, y5 + 106, 868, 1), p.card_border);
     }
 
-    // 6. About & Diagnostics
-    let y6 = base_y + 514;
+    // 6. About & Diagnostics (heading + version + ALL 5 buttons fit cleanly above fold!)
+    let y6 = base_y + 412;
+    let about_heading = match ctx.resolved_lang {
+        crate::i18n::ResolvedLang::Ru => "О программе и диагностика".to_string(),
+        crate::i18n::ResolvedLang::Zh => format!("{}与{}", s.set_about_title, s.set_diag_title),
+        crate::i18n::ResolvedLang::En => format!("{} & {}", s.set_about_title, s.set_diag_title),
+    };
     if vis(y6, 320) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y6)) as f32,
-            &format!("{}  &  {}", s.set_about_title, s.set_diag_title),
-            sf(15.0),
+            &about_heading,
+            sf(14.5),
             p.text,
         );
         let ver_str = format!("{} : {}", s.set_version, env!("CARGO_PKG_VERSION"));
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
-            (ctx.oy + si(y6 + 28)) as f32,
+            (ctx.oy + si(y6 + 24)) as f32,
             &ver_str,
-            sf(12.5),
+            sf(12.0),
             p.text_muted,
         );
         // Screen 7-style outline buttons
@@ -3217,7 +3235,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(120, y6 + 56, 178, 36),
+            r(120, y6 + 50, 178, 34),
             s.set_github,
             p.accent,
             false,
@@ -3231,7 +3249,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(310, y6 + 56, 136, 36),
+            r(310, y6 + 50, 136, 34),
             if ctx.copied_flash {
                 s.btn_copied
             } else {
@@ -3249,7 +3267,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(458, y6 + 56, 136, 36),
+            r(458, y6 + 50, 136, 34),
             s.btn_open_log,
             p.accent,
             false,
@@ -3263,7 +3281,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(606, y6 + 56, 136, 36),
+            r(606, y6 + 50, 136, 34),
             s.btn_packet_hex,
             if ctx.show_hex { p.accent_bright } else { p.accent },
             false,
@@ -3277,7 +3295,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(754, y6 + 56, 118, 36),
+            r(754, y6 + 50, 118, 34),
             if ctx.demo_mode { s.mode_demo } else { s.mode_live },
             ctx.demo_mode,
             Action::ToggleDemo,
@@ -3320,7 +3338,7 @@ pub fn render_settings(
             (s.row_log_path, ctx.log_path_str.to_string()),
         ];
         for (i, (k, v)) in meta.iter().enumerate() {
-            let my = y6 + 106 + (i as i32) * 20;
+            let my = y6 + 132 + (i as i32) * 20;
             let kd = truncate_to_width(text, k, sf(120.0), sf(11.0));
             text.draw(
                 fb,
@@ -3342,7 +3360,7 @@ pub fn render_settings(
         }
 
         // Recessed TX packet hex & log tail box
-        let box_y = y6 + 212;
+        let box_y = y6 + 240;
         fb.fill_rounded_rect(r(120, box_y, 868, 108), sf(8.0), p.panel_bg, Some(p.panel_border));
         let tx_disp = truncate_to_width(text, ctx.tx_summary, sf(840.0), sf(10.5));
         text.draw(
@@ -3378,9 +3396,10 @@ pub fn render_settings(
         }
     }
 
-    // Mask top/bottom scroll overflow cleanly
-    fill_rect(fb, r(86, 78, 948, 12), p.card);
-    fill_rect(fb, r(86, 634, 948, 14), p.card);
+    // Mask top/bottom scroll overflow cleanly (inside card AND outside card over p.bg!)
+    fill_rect(fb, r(86, 78, 948, 10), p.card);
+    fill_rect(fb, r(86, 636, 948, 14), p.card);
+    fill_rect(fb, r(82, 650, 956, 24), p.bg);
     fb.stroke_rounded_rect(card, sf(12.0), sf(1.2).max(1.0), p.card_border);
 
     draw_scrollbar(
@@ -3591,6 +3610,7 @@ mod tests {
                     scale: 1.0,
                     ox: 0,
                     oy: 0,
+                    resolved_lang: ResolvedLang::Ru,
                 };
                 match page {
                     Page::Dashboard => {
