@@ -182,6 +182,14 @@ mod imp {
         u_callback_message: u32,
         h_icon: isize,
         sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u32; 4],
+        h_balloon_icon: isize,
     }
 
     #[link(name = "kernel32")]
@@ -507,20 +515,18 @@ mod imp {
                     hicon = LoadIconW(0, IDI_APPLICATION as *const u16);
                 }
 
-                let mut nid = NotifyIconDataW {
-                    cb_size: mem::size_of::<NotifyIconDataW>() as u32,
-                    h_wnd: hwnd,
-                    u_id: 1,
-                    u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                    u_callback_message: WM_TRAY,
-                    h_icon: hicon,
-                    sz_tip: [0u16; 128],
-                };
+                let mut nid = mem::zeroed::<NotifyIconDataW>();
+                nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
+                nid.h_wnd = hwnd;
+                nid.u_id = 1;
+                nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.u_callback_message = WM_TRAY;
+                nid.h_icon = hicon;
                 let tip = "DeepRust — Digital Display Controller";
                 for (dst, ch) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) {
                     *dst = ch;
                 }
-                Shell_NotifyIconW(NIM_ADD, &nid);
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
                 let _ = tx.send(hwnd);
 
                 let mut msg = mem::zeroed::<Msg>();
@@ -529,7 +535,7 @@ mod imp {
                     DispatchMessageW(&msg);
                 }
 
-                Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 if let Ok(mut g) = TRAY_PROXY.lock() {
                     *g = None;
                 }
@@ -804,6 +810,19 @@ mod imp {
             } else {
                 true
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn notify_icon_data_w_matches_win32_size() {
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(mem::size_of::<NotifyIconDataW>(), 976);
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(mem::size_of::<NotifyIconDataW>(), 956);
         }
     }
 }

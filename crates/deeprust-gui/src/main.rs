@@ -2513,9 +2513,7 @@ impl App {
         let backend_val = match &self.conn {
             ConnectionMode::Daemon => format!("deeprustd IPC  •  {}", self.snap.source_note),
             ConnectionMode::Direct(_) => format!("Direct HID  •  {}", self.snap.source_note),
-            ConnectionMode::None(reason) if self.demo_mode => {
-                format!("{}  •  {reason}", s.badge_demo)
-            }
+            ConnectionMode::None(_) if self.demo_mode => s.status_demo_active.to_string(),
             ConnectionMode::None(reason) => reason.clone(),
         };
         let device_val = if let Some(d) = self.current_device_info() {
