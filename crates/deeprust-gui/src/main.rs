@@ -1905,74 +1905,70 @@ impl App {
             }
             self.last_surface_size = Some((w.get(), h.get()));
         }
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            self.surface = Some(surface);
-            return;
-        };
+        if let Ok(mut buffer) = surface.buffer_mut() {
+            let uw = w.get() as usize;
+            let uh = h.get() as usize;
+            if uw.checked_mul(uh).is_some_and(|n| buffer.len() >= n) {
+                let scale = (uw as f32 / logical_w as f32)
+                    .min(uh as f32 / logical_h as f32)
+                    .max(0.5);
+                let si = |v: i32| (v as f32 * scale).round() as i32;
+                let sf = |v: f32| v * scale;
 
-        let uw = w.get() as usize;
-        let uh = h.get() as usize;
-        if !uw.checked_mul(uh).is_some_and(|n| buffer.len() >= n) {
-            self.surface = Some(surface);
-            return;
-        }
-        let scale = (uw as f32 / logical_w as f32)
-            .min(uh as f32 / logical_h as f32)
-            .max(0.5);
-        let si = |v: i32| (v as f32 * scale).round() as i32;
-        let sf = |v: f32| v * scale;
+                let ox = ((uw as i32) - si(logical_w)) / 2;
+                let oy = ((uh as i32) - si(logical_h)) / 2;
+                self.last_xform = (ox, oy, scale);
+                let r = |x: i32, y: i32, rw: i32, rh: i32| {
+                    Rect::new(ox + si(x), oy + si(y), si(rw), si(rh))
+                };
 
-        let ox = ((uw as i32) - si(logical_w)) / 2;
-        let oy = ((uh as i32) - si(logical_h)) / 2;
-        self.last_xform = (ox, oy, scale);
-        let r =
-            |x: i32, y: i32, rw: i32, rh: i32| Rect::new(ox + si(x), oy + si(y), si(rw), si(rh));
+                let sys_dark = if self.cfg.theme == Theme::System {
+                    if self.last_theme_check.elapsed() >= Duration::from_secs(2) {
+                        self.cached_sys_dark = platform::system_prefers_dark();
+                        self.last_theme_check = Instant::now();
+                    }
+                    self.cached_sys_dark
+                } else {
+                    self.cached_sys_dark
+                };
+                let p = Palette::for_theme(self.cfg.theme, sys_dark);
+                let mut fb = Canvas::new(&mut buffer, uw, uh);
+                fb.clear(p.bg);
+                self.hits.clear();
 
-        let sys_dark = if self.cfg.theme == Theme::System {
-            if self.last_theme_check.elapsed() >= Duration::from_secs(2) {
-                self.cached_sys_dark = platform::system_prefers_dark();
-                self.last_theme_check = Instant::now();
+                if compact {
+                    self.render_compact(
+                        &mut fb,
+                        ox,
+                        oy,
+                        resolved_lang,
+                        &p,
+                        s_tbl,
+                        cur_proto,
+                        next_lbl,
+                        r,
+                        si,
+                        sf,
+                    );
+                } else {
+                    self.render_full(
+                        &mut fb,
+                        ox,
+                        oy,
+                        scale,
+                        resolved_lang,
+                        &p,
+                        s_tbl,
+                        cur_proto,
+                        r,
+                        si,
+                        sf,
+                    );
+                }
+
+                let _ = buffer.present();
             }
-            self.cached_sys_dark
-        } else {
-            self.cached_sys_dark
-        };
-        let p = Palette::for_theme(self.cfg.theme, sys_dark);
-        let mut fb = Canvas::new(&mut buffer, uw, uh);
-        fb.clear(p.bg);
-        self.hits.clear();
-
-        if compact {
-            self.render_compact(
-                &mut fb,
-                ox,
-                oy,
-                resolved_lang,
-                &p,
-                s_tbl,
-                cur_proto,
-                next_lbl,
-                r,
-                si,
-                sf,
-            );
-        } else {
-            self.render_full(
-                &mut fb,
-                ox,
-                oy,
-                scale,
-                resolved_lang,
-                &p,
-                s_tbl,
-                cur_proto,
-                r,
-                si,
-                sf,
-            );
         }
-
-        let _ = buffer.present();
         self.surface = Some(surface);
     }
 
