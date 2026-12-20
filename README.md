@@ -48,6 +48,16 @@ Plus:
 - **Compact / Always-on-Top mini-widget** (`compact_mode`, `always_on_top`) with quick Pin, Expand, Power, and mode cycle controls.
 - **Optional stdio JSON-RPC MCP server** (`deeprustd --mcp`) — now with **7 tools**, including the new `get_specs` tool and enriched `get_status` payload (CPU name, multi-GPU/VRAM, RAM MHz, disk capacity & I/O, network rates). See [docs/MCP.md](docs/MCP.md).
 
+## Screenshots & Demo
+
+![DeepRust v0.3.0 Demo](assets/screenshots/demo.gif)
+
+| | |
+|---|---|
+| ![Monitoring Dashboard (Dark)](assets/screenshots/dashboard-dark.png)<br>**Monitoring Dashboard (Dark)** | ![Monitoring Dashboard (Light)](assets/screenshots/dashboard-light.png)<br>**Monitoring Dashboard (Light)** |
+| ![CH270-DIGITAL Display Control](assets/screenshots/device-ch270.png)<br>**Device Detail — CH270-DIGITAL** | ![Smart Fan Control](assets/screenshots/fan-control.png)<br>**Smart Fan Control & PWM Curve** |
+| ![System Configuration](assets/screenshots/specs.png)<br>**Computer Configuration (Zero-WMI)** | ![Settings & Diagnostics](assets/screenshots/settings.png)<br>**Settings & Diagnostics** |
+
 ## Why DeepRust?
 
 On Windows, the official DeepCool 1.2.18 Electron app plus its background services (`FanControlService`, `JZFSDisplayService`, `JZFSSensorBridgeServer`, `SensorWorker`) consumes **~750 MB of RAM** just to stream telemetry to a segment display. On Linux, there is no official DeepCool client at all.
@@ -68,20 +78,20 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 | `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC + stdio MCP server (7 tools) | `deeprust-core` only |
 | `deeprust-gui` | 6-screen suite (Monitoring, Specs, Devices, Detail, Fan Control, Settings & Diagnostics), mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` |
 
-### Measured Resource Usage (Windows x86_64 — v0.1.1 baseline)
+### Measured Resource Usage (Windows x86_64 — v0.3.0)
 
-Measured on **`v0.1.1`** release builds (`target/release/`): **225 KB** (`deeprustd.exe`) and **645 KB** (`deeprust-gui.exe`) are the **on-disk binary sizes**; runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache. `v0.3.0` adds zero new crate dependencies and has not yet been re-benchmarked.
+Measured on **`v0.3.0`** release builds (`target/release/`): **320 KB** (`deeprustd.exe`, 327,680 B) and **805 KB** (`deeprust-gui.exe`, 824,320 B) are the **on-disk binary sizes**. Runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache.
 
-| Mode | Binary Size | Working Set (RAM) | Private Bytes | CPU (first 4–5s) |
+| Mode | Binary Size | Working Set (RAM) | Private Bytes | CPU (first 4.5s) |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 225 KB | 4.6 MB | 0.8 MB | 0.000 s |
-| `deeprustd.exe --dry-run` *(live telemetry)* | 225 KB | **15.3 MB** | **3.4 MB** | 0.062 s |
-| `deeprust-gui.exe --demo --minimized` | 645 KB | 36.0 MB | 23.1 MB | 0.062 s |
-| `deeprust-gui.exe --demo` *(window open)* | 645 KB | 40.9 MB | 27.1 MB | 0.172 s |
-| `deeprust-gui.exe --minimized` *(live)* | 645 KB | **36.0 MB** | **23.1 MB** | 0.031 s |
-| `deeprust-gui.exe` *(live, window open)* | 645 KB | **41.0 MB** | **27.2 MB** | 0.156 s |
+| `deeprustd.exe --demo --dry-run` | 320 KB | 7.1 MB | 1.3 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *(live telemetry)* | 320 KB | **21.5 MB** | **9.1 MB** | 0.250 s |
+| `deeprust-gui.exe --demo --minimized` | 805 KB | 206.5 MB | 196.0 MB | 0.359 s |
+| `deeprust-gui.exe --demo` *(window open)* | 805 KB | 214.2 MB | 202.9 MB | 0.453 s |
+| `deeprust-gui.exe --minimized` *(live)* | 805 KB | **217.6 MB** | **203.3 MB** | 0.516 s |
+| `deeprust-gui.exe` *(live, window open)* | 805 KB | **225.0 MB** | **210.2 MB** | 0.625 s |
 
-> Compared to the ~750 MB official DeepCool Electron suite and its background services on Windows, the `v0.1.1` baseline uses **~3.4 MB private / ~15.3 MB working set** (`deeprustd`) and **~23–27 MB private / ~36–41 MB working set** (`deeprust-gui`).
+> Compared to the ~750 MB official DeepCool Electron suite and its background services on Windows, `deeprustd` uses only **~9.1 MB private / ~21.5 MB working set**. The `deeprust-gui` memory increase vs. `v0.1.1` (~36–41 MB) comes from eagerly loading the system CJK font (`msyh.ttc`) into `fontdue` for instant Simplified Chinese rendering (lazy CJK loading is planned for a future patch) — still over **3× lighter** than the official suite.
 
 ## Supported Devices
 

@@ -48,6 +48,16 @@ Windows 套件 (v0.3.0)    [█████████████████�
 - **紧凑 / 置顶迷你小组件**（`compact_mode`、`always_on_top`），内置快捷置顶、展开、电源与模式切换按钮。
 - **可选 stdio JSON-RPC MCP 服务器**（`deeprustd --mcp`）—— 现已提供 **7 个工具**，新增 `get_specs` 并增强 `get_status`（CPU 型号、多 GPU/VRAM、内存频率、磁盘容量与 I/O、网络速率）。详见 [docs/MCP.md](docs/MCP.md)。
 
+## 界面截图与演示
+
+![DeepRust v0.3.0 演示](assets/screenshots/demo.gif)
+
+| | |
+|---|---|
+| ![监控面板（深色主题）](assets/screenshots/dashboard-dark.png)<br>**监控面板（深色主题）** | ![监控面板（浅色主题）](assets/screenshots/dashboard-light.png)<br>**监控面板（浅色主题）** |
+| ![CH270-DIGITAL 数显控制](assets/screenshots/device-ch270.png)<br>**设备详情 — CH270-DIGITAL** | ![智能风扇控制](assets/screenshots/fan-control.png)<br>**智能风扇控制与 PWM 曲线** |
+| ![电脑配置](assets/screenshots/specs.png)<br>**电脑配置（零 WMI）** | ![设置与诊断](assets/screenshots/settings.png)<br>**设置与诊断** |
+
 ## 为什么选择 DeepRust？
 
 在 Windows 上，官方 DeepCool 1.2.18 Electron 应用及其后台服务（`FanControlService`、`JZFSDisplayService`、`JZFSSensorBridgeServer`、`SensorWorker`）仅为了向数显屏推送遥测数据就会占用 **~750 MB 内存**；而在 Linux 上则完全没有官方客户端。
@@ -68,20 +78,20 @@ Windows 套件 (v0.3.0)    [█████████████████�
 | `deeprustd` | 无头 CLI + 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（7 工具） | 仅 `deeprust-core` |
 | `deeprust-gui` | 6 屏套件（监控、配置、设备、详情、风扇控制、设置与诊断）、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue` |
 
-### 实测资源占用（Windows x86_64 — v0.1.1 基准）
+### 实测资源占用（Windows x86_64 — v0.3.0）
 
-以下数据测自 **`v0.1.1`** Release 构建（`target/release/`）：**225 KB**（`deeprustd.exe`）和 **645 KB**（`deeprust-gui.exe`）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。`v0.3.0` 未新增任何 crate 依赖，暂未重新基准测试。
+以下数据测自 **`v0.3.0`** Release 构建（`target/release/`）：**320 KB**（`deeprustd.exe`，327,680 B）和 **805 KB**（`deeprust-gui.exe`，824,320 B）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
 
-| 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（前 4–5 秒） |
+| 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（前 4.5 秒） |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 225 KB | 4.6 MB | 0.8 MB | 0.000 s |
-| `deeprustd.exe --dry-run` *（实时遥测）* | 225 KB | **15.3 MB** | **3.4 MB** | 0.062 s |
-| `deeprust-gui.exe --demo --minimized` | 645 KB | 36.0 MB | 23.1 MB | 0.062 s |
-| `deeprust-gui.exe --demo` *（窗口打开）* | 645 KB | 40.9 MB | 27.1 MB | 0.172 s |
-| `deeprust-gui.exe --minimized` *（实时）* | 645 KB | **36.0 MB** | **23.1 MB** | 0.031 s |
-| `deeprust-gui.exe` *（实时，窗口打开）* | 645 KB | **41.0 MB** | **27.2 MB** | 0.156 s |
+| `deeprustd.exe --demo --dry-run` | 320 KB | 7.1 MB | 1.3 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *（实时遥测）* | 320 KB | **21.5 MB** | **9.1 MB** | 0.250 s |
+| `deeprust-gui.exe --demo --minimized` | 805 KB | 206.5 MB | 196.0 MB | 0.359 s |
+| `deeprust-gui.exe --demo` *（窗口打开）* | 805 KB | 214.2 MB | 202.9 MB | 0.453 s |
+| `deeprust-gui.exe --minimized` *（实时）* | 805 KB | **217.6 MB** | **203.3 MB** | 0.516 s |
+| `deeprust-gui.exe` *（实时，窗口打开）* | 805 KB | **225.0 MB** | **210.2 MB** | 0.625 s |
 
-> 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，`v0.1.1` 基准中 `deeprustd` 仅占用 **~3.4 MB private / ~15.3 MB working set**，`deeprust-gui` 仅占用 **~23–27 MB private / ~36–41 MB working set**。
+> 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 仅占用 **~9.1 MB private / ~21.5 MB working set**。`deeprust-gui` 相比 `v0.1.1`（~36–41 MB）的内存上升是因为启动时预加载了系统中文字体（`msyh.ttc`）以即时渲染简体中文（后续版本计划改为按需懒加载）—— 但仍比官方套件**轻量 3 倍以上**。
 
 ## 支持设备列表
 
