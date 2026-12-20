@@ -5,7 +5,7 @@
 //! `fontdue` rasterizer backed by the OS system font (no bundled proprietary fonts).
 
 use fontdue::{Font, FontSettings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,63 +35,106 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// System-font text renderer with glyph caching.
+/// System-font text renderer with ordered fallback chain (Latin -> Cyrillic -> CJK)
+/// and per-`(char, size)` glyph caching.
 pub struct TextRenderer {
-    font: Option<Font>,
+    fonts: Vec<Font>,
     cache: HashMap<(char, u16), CachedGlyph>,
 }
 
 impl TextRenderer {
     pub fn load_system_font() -> Self {
-        let candidates: &[&str] = if cfg!(target_os = "windows") {
+        let tiers: &[&[&str]] = if cfg!(target_os = "windows") {
             &[
-                r"C:\Windows\Fonts\Barlow-Regular.ttf",
-                r"C:\Windows\Fonts\Barlow-Medium.ttf",
-                r"C:\Windows\Fonts\Barlow-SemiBold.ttf",
-                r"C:\Windows\Fonts\segoeui.ttf",
-                r"C:\Windows\Fonts\arial.ttf",
-                r"C:\Windows\Fonts\calibri.ttf",
-                r"C:\Windows\Fonts\consola.ttf",
+                // Tier 1: Primary Latin (Barlow per docs/DESIGN.md)
+                &[
+                    r"C:\Windows\Fonts\Barlow-Regular.ttf",
+                    r"C:\Windows\Fonts\Barlow-Medium.ttf",
+                    r"C:\Windows\Fonts\Barlow-SemiBold.ttf",
+                ],
+                // Tier 2: System Sans with Cyrillic
+                &[
+                    r"C:\Windows\Fonts\segoeui.ttf",
+                    r"C:\Windows\Fonts\arial.ttf",
+                    r"C:\Windows\Fonts\calibri.ttf",
+                    r"C:\Windows\Fonts\consola.ttf",
+                ],
+                // Tier 3: System CJK (Simplified Chinese)
+                &[
+                    r"C:\Windows\Fonts\msyh.ttc",
+                    r"C:\Windows\Fonts\msyh.ttf",
+                    r"C:\Windows\Fonts\simsun.ttc",
+                    r"C:\Windows\Fonts\simhei.ttf",
+                ],
             ]
         } else {
             &[
-                "/usr/share/fonts/truetype/barlow/Barlow-Regular.ttf",
-                "/usr/share/fonts/TTF/Barlow-Regular.ttf",
-                "/usr/share/fonts/barlow/Barlow-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                // Tier 1: Primary Latin (Barlow per docs/DESIGN.md)
+                &[
+                    "/usr/share/fonts/truetype/barlow/Barlow-Regular.ttf",
+                    "/usr/share/fonts/TTF/Barlow-Regular.ttf",
+                    "/usr/share/fonts/barlow/Barlow-Regular.ttf",
+                ],
+                // Tier 2: System Sans with Cyrillic
+                &[
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                ],
+                // Tier 3: System CJK (Simplified Chinese)
+                &[
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                ],
             ]
         };
 
-        let mut font = None;
-        for path in candidates {
-            if let Ok(bytes) = fs::read(path) {
-                if let Ok(f) = Font::from_bytes(bytes, FontSettings::default()) {
-                    font = Some(f);
-                    break;
+        let settings = FontSettings {
+            collection_index: 0,
+            ..FontSettings::default()
+        };
+        let mut fonts = Vec::with_capacity(3);
+        let mut seen = HashSet::new();
+        for tier in tiers {
+            for &path in *tier {
+                if seen.contains(path) {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(path) {
+                    if let Ok(f) = Font::from_bytes(bytes, settings) {
+                        seen.insert(path);
+                        fonts.push(f);
+                        break;
+                    }
                 }
             }
         }
         Self {
-            font,
+            fonts,
             cache: HashMap::with_capacity(192),
         }
     }
 
-    pub fn measure(&mut self, text: &str, size_px: f32) -> f32 {
-        let Some(ref font) = self.font else {
-            return (text.chars().count() as f32) * (size_px * 0.62);
-        };
-        let key_sz = (size_px.round().clamp(6.0, 96.0)) as u16;
-        let mut width = 0.0f32;
-        for ch in text.chars() {
-            let entry = self.cache.entry((ch, key_sz)).or_insert_with(|| {
-                let (metrics, bitmap) = font.rasterize(ch, key_sz as f32);
+    fn glyph_font(&self, ch: char) -> Option<&Font> {
+        self.fonts
+            .iter()
+            .find(|f| f.lookup_glyph_index(ch) != 0)
+            .or_else(|| self.fonts.first())
+    }
+
+    fn cached_glyph(&mut self, ch: char, key_sz: u16) -> Option<&CachedGlyph> {
+        let key = (ch, key_sz);
+        if !self.cache.contains_key(&key) {
+            let font = self.glyph_font(ch)?;
+            let (metrics, bitmap) = font.rasterize(ch, key_sz as f32);
+            self.cache.insert(
+                key,
                 CachedGlyph {
                     w: metrics.width,
                     h: metrics.height,
@@ -99,9 +142,22 @@ impl TextRenderer {
                     ymin: metrics.ymin,
                     advance: metrics.advance_width,
                     bitmap,
-                }
-            });
-            width += entry.advance;
+                },
+            );
+        }
+        self.cache.get(&key)
+    }
+
+    pub fn measure(&mut self, text: &str, size_px: f32) -> f32 {
+        if self.fonts.is_empty() {
+            return (text.chars().count() as f32) * (size_px * 0.62);
+        }
+        let key_sz = (size_px.round().clamp(6.0, 96.0)) as u16;
+        let mut width = 0.0f32;
+        for ch in text.chars() {
+            if let Some(entry) = self.cached_glyph(ch, key_sz) {
+                width += entry.advance;
+            }
         }
         width
     }
@@ -115,25 +171,17 @@ impl TextRenderer {
         size_px: f32,
         color: u32,
     ) {
-        let Some(ref font) = self.font else {
+        if self.fonts.is_empty() {
             return;
-        };
+        }
         let key_sz = (size_px.round().clamp(6.0, 96.0)) as u16;
         let baseline = y + key_sz as f32 * 0.82;
         let mut pen_x = x;
 
         for ch in text.chars() {
-            let g = self.cache.entry((ch, key_sz)).or_insert_with(|| {
-                let (metrics, bitmap) = font.rasterize(ch, key_sz as f32);
-                CachedGlyph {
-                    w: metrics.width,
-                    h: metrics.height,
-                    xmin: metrics.xmin,
-                    ymin: metrics.ymin,
-                    advance: metrics.advance_width,
-                    bitmap,
-                }
-            });
+            let Some(g) = self.cached_glyph(ch, key_sz) else {
+                continue;
+            };
             let gx = pen_x.round() as i32 + g.xmin;
             let gy = baseline.round() as i32 - g.ymin - g.h as i32;
             for row in 0..g.h {
@@ -401,5 +449,35 @@ impl<'a> Canvas<'a> {
                 dim_color,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_font_fallback_measures_latin_cyrillic_cjk() {
+        let mut tr = TextRenderer::load_system_font();
+        assert!(tr.measure("DeepRust", 14.0) > 0.0);
+        assert!(tr.measure("Настройки", 14.0) > 0.0);
+        assert!(tr.measure("设置", 14.0) > 0.0);
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                tr.fonts.iter().any(|f| f.lookup_glyph_index('Н') != 0),
+                "expected Cyrillic glyph in fallback chain"
+            );
+            assert!(
+                tr.fonts.iter().any(|f| f.lookup_glyph_index('设') != 0),
+                "expected CJK glyph in fallback chain"
+            );
+        }
+
+        let mut buf = vec![0x110e0cu32; 200 * 60];
+        let mut canvas = Canvas::new(&mut buf, 200, 60);
+        tr.draw(&mut canvas, 4.0, 4.0, "DeepRust Настройки 设置", 14.0, 0xf2eeea);
+        assert!(canvas.pixels.iter().any(|&px| px != 0x110e0c));
     }
 }
