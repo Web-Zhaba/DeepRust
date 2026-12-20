@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod devices;
+pub mod fan_control;
 pub mod hid;
 pub mod ipc;
 pub mod logger;
@@ -15,6 +16,10 @@ pub mod telemetry;
 
 pub use config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
 pub use devices::{DeviceInfo, DeviceSpec, ProtocolFamily, DEEPCOOL_VID};
+pub use fan_control::{
+    apply_smoothness, evaluate_curve, CurvePoint, FanChannelConfig, FanChannelState,
+    FanControlConfig, FanController, FanControllerStatus, FanPreset,
+};
 pub use hid::{HidDeviceHandle, HidError};
 pub use protocol::{
     build_close_report, build_init_report, build_update_report, build_update_report_with_alert,
