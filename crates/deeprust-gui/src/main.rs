@@ -58,7 +58,9 @@ struct Palette {
     text_muted: u32,
     seg_dim: u32,
     amber: u32,
+    #[cfg(target_os = "windows")]
     amber_hover: u32,
+    #[cfg(target_os = "windows")]
     on_amber: u32,
     red: u32,
     green: u32,
@@ -87,7 +89,9 @@ impl Palette {
         text_muted: 0x6b625d,
         seg_dim: 0x241d19,
         amber: 0xe08e26,
+        #[cfg(target_os = "windows")]
         amber_hover: 0xf0a23c,
+        #[cfg(target_os = "windows")]
         on_amber: 0x17120e,
         red: 0xd9483b,
         green: 0x2e9e6e,
@@ -116,7 +120,9 @@ impl Palette {
         text_muted: 0x877b73,
         seg_dim: 0x2a211d,
         amber: 0xb86a0c,
+        #[cfg(target_os = "windows")]
         amber_hover: 0xcf7c14,
+        #[cfg(target_os = "windows")]
         on_amber: 0xfbf7f4,
         red: 0xc23429,
         green: 0x1c7d54,
