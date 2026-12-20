@@ -17,27 +17,27 @@ These notes document the wire protocol derived from static analysis of DeepCool 
 
 ### Known PID Routing (from DeepCool 1.2.18 `WorkerService.updateDeviceParams`)
 
-| PID | Model | Protocol Family |
-|---|---|---|
-| `0x0016` | CH270-DIGITAL | `0x68 0x01 0x06 0x23` (42B active, 64B report) |
-| `0x0013` | CH170-DIGITAL | `0x68 0x01 0x06 0x23` |
-| `0x001b` | CH160-DIGITAL | `0x68 0x01 0x06 0x23` |
-| `0x001c` | CH760-DIGITAL | `0x68 0x01 0x06 0x23` |
-| `0x0020` | CH690-DIGITAL | `0x68 0x01 0x06 0x23` |
-| `0x0010` | AK400-DIGITAL-PRO | `0x68 0x01 0x01 0x0b` (18B active) |
-| `0x0011` | AK500-DIGITAL-PRO | `0x68 0x01 0x02 0x0b` (18B active) |
-| `0x0012` | AK620-DIGITAL-PRO | `0x68 0x01 0x04 0x0d` (20B active) |
-| `0x0001`, `0x003b` | AK400-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x003f` | Nebula AK400 DIGITAL SE | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0002` | AK620-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0003` | AK500-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0004` | AK500S-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0005` | LD-Series (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0006` | CH560-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0007` | CH360-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x0008` | MORPHEUS-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x000a` | LS-SE-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
-| `0x000d` | LQ-Series | `0x68 0x01 0x08 0x0c` (19B active) |
+| PID | Model | Protocol Family | Hardware Status |
+|---|---|---|---|
+| `0x0016` | **CH270-DIGITAL** | `0x68 0x01 0x06 0x23` (42B active, 64B report) | **Confirmed working** |
+| `0x0013` | CH170-DIGITAL | `0x68 0x01 0x06 0x23` | Unconfirmed (untested) |
+| `0x001b` | CH160-DIGITAL | `0x68 0x01 0x06 0x23` | Unconfirmed (untested) |
+| `0x001c` | CH760-DIGITAL | `0x68 0x01 0x06 0x23` | Unconfirmed (untested) |
+| `0x0020` | CH690-DIGITAL | `0x68 0x01 0x06 0x23` | Unconfirmed (untested) |
+| `0x0010` | AK400-DIGITAL-PRO | `0x68 0x01 0x01 0x0b` (18B active) | Unconfirmed (untested) |
+| `0x0011` | AK500-DIGITAL-PRO | `0x68 0x01 0x02 0x0b` (18B active) | Unconfirmed (untested) |
+| `0x0012` | AK620-DIGITAL-PRO | `0x68 0x01 0x04 0x0d` (20B active) | Unconfirmed (untested) |
+| `0x0001`, `0x003b` | AK400-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Unconfirmed (untested) |
+| `0x003f` | Nebula AK400 DIGITAL SE | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Unconfirmed (untested) |
+| `0x000d` | LQ-Series | `0x68 0x01 0x08 0x0c` (19B active) | Unconfirmed (untested) |
+| `0x0002` | AK620-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x0003` | AK500-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x0004` | AK500S-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x0005` | LD-Series | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x0006` | CH560-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x0007` | CH360-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x0008` | MORPHEUS-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
+| `0x000a` | LS-SE-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` | Experimental (untested) |
 
 ## `0x68` Framed Protocol Structure
 
@@ -122,7 +122,7 @@ Verified from DeepCool 1.2.18 `tests/ak400-003b.test.cjs`:
 
 ## Verification Status
 
-- **CH270-DIGITAL (`0x06`)**: verified live on physical `3633:0016` hardware across `CPU` (`0x02`/`0x03`), `GPU` (`0x04`), `PSU` (`0x05`/`0x06`), `°C`/`°F`, keepalive, and display-off (`0x93`).
-- **PSU block (`[28..38]`)**: CH270-DIGITAL supports PSU power (`[28..29]`), temp (`[30..33]`), load % (`[34]`), and two secondary slots (`[35..36]`, `[37..38]`) for **any** PSU. DeepRust populates these from Linux `hwmon` PSU drivers (`corsairpsu`, `dr_power`, etc.) when available, and otherwise estimates watts from `cpu_power + gpu_power` plus load % from configured `psu_rated_w`.
-- Checksum math and framing match DeepCool 1.2.18 static bytecode for `0x01`, `0x04`, `0x07`, and `0x08` (`LQ-Series`), plus classic `0x13`/`0x4c` (`tests/ak400-003b.test.cjs`).
-- **Classic PIDs `0x0002..0x000a`**: mapped from `WorkerService` constructor/dispatch order and marked experimental until visually verified on physical hardware.
+- **Confirmed working on physical hardware:** **CH270-DIGITAL (`3633:0016`, protocol `0x06`)** only — verified live across `CPU` (`0x02`/`0x03`), `GPU` (`0x04`), `PSU` (`0x05`/`0x06`), `°C`/`°F`, keepalive, and display-off (`0x93`).
+- **PSU block (`[28..38]`)**: CH270-DIGITAL supports PSU power (`[28..29]`), temp (`[30..33]`), load % (`[34]`), and two secondary slots (`[35..36]`, `[37..38]`) for **any** PSU. DeepRust populates these from Linux `hwmon` PSU drivers (`corsairpsu`, `dr_power`, etc.) or Windows HWiNFO64 Shared Memory when available, and otherwise estimates watts from `cpu_power + gpu_power` plus load % from configured `psu_rated_w`.
+- **Unconfirmed (static analysis only):** Checksum math and framing match DeepCool 1.2.18 static bytecode for `0x01`, `0x02`, `0x04`, `0x07`, and `0x08` (`LQ-Series`), plus classic `0x13`/`0x4c` (`tests/ak400-003b.test.cjs`), but none of those devices have been confirmed on physical hardware yet.
+- **Experimental (unconfirmed):** Classic PIDs `0x0002..0x000a` are mapped from `WorkerService` constructor/dispatch order and have not been tested on physical hardware.

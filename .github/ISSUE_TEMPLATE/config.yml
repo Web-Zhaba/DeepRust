@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Supported Devices Table
+    url: https://github.com/Web-Zhaba/DeepRust#supported-devices
+    about: Check which DeepCool Digital devices are confirmed working
+  - name: Protocol Documentation
+    url: https://github.com/Web-Zhaba/DeepRust/blob/main/docs/PROTOCOL.md
+    about: Wire-protocol notes for DeepCool 0x3633 HID devices

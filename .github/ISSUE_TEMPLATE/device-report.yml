@@ -1,0 +1,60 @@
+name: Device Compatibility Report
+description: Report test results for a DeepCool Digital device (confirmed working or broken)
+title: "[Device] <Model> (3633:XXXX)"
+labels: ["device-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping verify DeepCool Digital devices! Only **CH270-DIGITAL (`3633:0016`)** is currently confirmed working on physical hardware.
+  - type: input
+    id: model
+    attributes:
+      label: Device Model
+      placeholder: e.g. AK620-DIGITAL-PRO, CH170-DIGITAL, LQ360
+    validations:
+      required: true
+  - type: input
+    id: vid_pid
+    attributes:
+      label: USB VID:PID
+      placeholder: e.g. 3633:0012
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Arch / CachyOS / EndeavourOS)
+        - Linux (Fedora / RHEL)
+        - Linux (Ubuntu / Debian)
+        - Linux (NixOS / other)
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall Result
+      options:
+        - Works completely (all modes / values correct)
+        - Partially works (some digits, icons, or modes are wrong)
+        - Detected, but display stays blank or garbled
+        - Not detected by deeprustd --list
+    validations:
+      required: true
+  - type: textarea
+    id: list_output
+    attributes:
+      label: Output of `deeprustd --list` and `deeprustd --status`
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What worked / what looked wrong?
+      description: Feel free to drag and drop a photo of the display.
+      placeholder: Describe digits, temperature unit icon, bar graph, fan RPM, GPU/PSU mode, keepalive, etc.
