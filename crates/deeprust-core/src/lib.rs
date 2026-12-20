@@ -10,6 +10,7 @@ pub mod hid;
 pub mod ipc;
 pub mod logger;
 pub mod protocol;
+pub mod sysinfo;
 pub mod telemetry;
 
 pub use config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
@@ -19,4 +20,5 @@ pub use protocol::{
     build_close_report, build_init_report, build_update_report, build_update_report_with_alert,
     HID_REPORT_SIZE,
 };
-pub use telemetry::{FanReading, TelemetryCollector, TelemetrySnapshot};
+pub use sysinfo::SystemSpecs;
+pub use telemetry::{DiskReading, FanReading, GpuReading, TelemetryCollector, TelemetrySnapshot};

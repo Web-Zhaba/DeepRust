@@ -362,6 +362,7 @@ mod tests {
             }],
             source_note: "hwmon+nvml",
             needs_admin: false,
+            ..Default::default()
         };
 
         let report = format_diagnostic_report("1.2.3", &cfg, &devices, &snap, "10 68 01 06", 10);
