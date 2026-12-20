@@ -1,0 +1,19 @@
+[Unit]
+Description=DeepRust — ultra-lightweight DeepCool Digital display daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/deeprustd
+Restart=on-failure
+RestartSec=3
+MemoryMax=16M
+CPUQuota=5%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/deeprust %t
+
+[Install]
+WantedBy=default.target

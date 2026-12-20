@@ -1,0 +1,18 @@
+[package]
+name = "deeprust-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Ultra-lightweight software-rendered GUI for DeepCool Digital displays (zero OpenGL/WebView overhead)"
+
+[[bin]]
+name = "deeprust-gui"
+path = "src/main.rs"
+
+[dependencies]
+deeprust-core = { path = "../deeprust-core" }
+fontdue = "0.9"
+softbuffer = "0.4"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }

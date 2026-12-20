@@ -1,0 +1,7 @@
+# DeepCool Digital HID devices (Vendor ID 0x3633)
+# Install to: /etc/udev/rules.d/99-deeprust.rules
+# Reload with: sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# CH270-DIGITAL (verified) and CH-series digital cases
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3633", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="3633", MODE="0660", TAG+="uaccess"

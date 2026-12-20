@@ -1,0 +1,12 @@
+[package]
+name = "deeprust-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-bloat DeepCool Digital protocol encoder, device table, telemetry collectors, and HID transport"
+
+[dependencies]
+# Zero mandatory dependencies! Pure std + direct Linux hidraw/procfs/sysfs
+# and direct Windows hid.dll/setupapi.dll/kernel32.dll.

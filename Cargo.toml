@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/deeprust-core",
+    "crates/deeprustd",
+    "crates/deeprust-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Web-Zhaba"]
+repository = "https://github.com/Web-Zhaba/DeepRust"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
+
+[profile.release-fast]
+inherits = "release"
+opt-level = 3

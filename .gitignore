@@ -1,0 +1,18 @@
+# Build artifacts
+/target/
+*.rs.bk
+*.pdb
+
+# Proprietary installer / extracted binaries (never commit!)
+*.exe
+*.dll
+*.node
+*.asar
+*.jsc
+DeepCool-*-setup.exe
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
