@@ -30,7 +30,19 @@ Mapped from the same DeepCool 1.2.18 dispatch table:
 - `AK400-DIGITAL` (`3633:0001`, `3633:003b`), `Nebula AK400 DIGITAL SE` (`3633:003f`)
 - `LQ-Series` (`3633:000d`)
 
+Classic series (experimental, mapped from `WorkerService` constructor/dispatch order; untested on physical units):
+- `AK620-DIGITAL` (`3633:0002`), `AK500-DIGITAL` (`3633:0003`), `AK500S-DIGITAL` (`3633:0004`)
+- `LD-Series` (`3633:0005`), `CH560-DIGITAL` (`3633:0006`), `CH360-DIGITAL` (`3633:0007`), `MORPHEUS-DIGITAL` (`3633:0008`), `LS-SE-DIGITAL` (`3633:000a`)
+
+Run `deeprustd --list-supported` to print the full catalog.
+
+> **PSU mode note:** CH270-DIGITAL PSU mode does not require a DeepCool PSU. On Linux, DeepRust checks `/sys/class/hwmon/*` for digital PSU sensors (such as `corsairpsu`) and falls back to `cpu_power + gpu_power` when no PSU sensor is exposed.
+
 See [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire-protocol details.
+
+## Prebuilt Releases
+
+Download ready-to-run Linux (`x86_64`) and Windows (`x86_64`) archives plus SHA-256 checksums from the [GitHub Releases](https://github.com/Web-Zhaba/DeepRust/releases) page.
 
 ## Quick Start (Linux)
 
@@ -63,16 +75,18 @@ systemctl --user enable --now deeprustd.service
 
 ```bash
 deeprustd --list                           # List connected DeepCool devices
-deeprustd --status                         # Inspect live sensors & hwmon fan headers
+deeprustd --list-supported                 # Print full supported PID catalog
+deeprustd --status                         # Inspect live sensors, PSU & hwmon fans
 deeprustd --mode cpu --unit c --interval 3 # Run in CPU mode, °C, 3s clock/fan rotation
-deeprustd --demo --once --packet-hex       # Dry-run packet dump without hardware
+deeprustd --demo --dry-run --once --packet-hex # Inspect packets without writing HID
 deeprustd --off                            # Blank the display and exit
 ```
 
 ### 5. Launch GUI
 
 ```bash
-deeprust-gui
+deeprust-gui        # Auto-connect to daemon, USB device, or Demo mode
+deeprust-gui --demo # Launch with synthetic telemetry (does not touch HID)
 ```
 
 If `deeprustd` is already running, `deeprust-gui` automatically communicates with it over `$XDG_RUNTIME_DIR/deeprust.sock` without contending on `/dev/hidraw*`. If no daemon or device is active, the GUI seamlessly falls back to direct USB mode or Demo telemetry mode.

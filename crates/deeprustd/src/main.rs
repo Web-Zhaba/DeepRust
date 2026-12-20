@@ -54,6 +54,7 @@ fn install_signal_handlers() {}
 struct CliOptions {
     config_path: PathBuf,
     list: bool,
+    list_supported: bool,
     status: bool,
     once: bool,
     off: bool,
@@ -75,6 +76,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
     let mut opts = CliOptions {
         config_path: Config::default_path(),
         list: false,
+        list_supported: false,
         status: false,
         once: false,
         off: false,
@@ -104,6 +106,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 return Ok(None);
             }
             "--list" => opts.list = true,
+            "--list-supported" => opts.list_supported = true,
             "--status" => opts.status = true,
             "--once" => opts.once = true,
             "--off" => opts.off = true,
@@ -164,6 +167,7 @@ fn print_help() {
          \n\
          OPTIONS:\n\
          \t--list                 List connected DeepCool Digital HID devices (VID 0x3633)\n\
+         \t--list-supported       Print known DeepCool Digital USB PID catalog & protocols\n\
          \t--status               Print current telemetry snapshot & discovered fans\n\
          \t--mode <cpu|gpu|psu>   Select display mode (CH270/CH170/CH160/CH690/CH760)\n\
          \t--unit <c|f>           Temperature unit (Celsius or Fahrenheit)\n\
@@ -252,6 +256,20 @@ fn main() {
         }
     };
 
+    if opts.list_supported {
+        for spec in deeprust_core::devices::KNOWN_DEVICES {
+            println!(
+                "{:04x}:{:04x}  {:<24}  proto={:<14}  {}",
+                spec.vid,
+                spec.pid,
+                spec.name,
+                spec.protocol.as_str(),
+                spec.category
+            );
+        }
+        return;
+    }
+
     if opts.list {
         let devs = list_devices();
         if devs.is_empty() {
@@ -308,7 +326,7 @@ fn main() {
         thread::sleep(Duration::from_millis(250));
         let s = collector.sample();
         println!(
-            "source={} | CPU {:.0}C {:.0}% {:.0}W {:.0}MHz | GPU {:.0}C {:.0}% {:.0}W {:.0}MHz | RAM {:.0}% ({}/{} MB)",
+            "source={} | CPU {:.0}C {:.0}% {:.0}W {:.0}MHz | GPU {:.0}C {:.0}% {:.0}W {:.0}MHz | PSU {:.0}W ({}) | RAM {:.0}% ({}/{} MB)",
             s.source_note,
             s.cpu_temp_c,
             s.cpu_usage_pct,
@@ -318,6 +336,8 @@ fn main() {
             s.gpu_usage_pct,
             s.gpu_power_w,
             s.gpu_clock_mhz,
+            s.psu_power_w,
+            if s.psu_source.is_empty() { "est" } else { s.psu_source },
             s.ram_usage_pct,
             s.ram_used_mb,
             s.ram_total_mb

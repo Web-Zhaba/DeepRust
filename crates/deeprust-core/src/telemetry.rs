@@ -33,6 +33,8 @@ pub struct TelemetrySnapshot {
     pub gpu_usage_pct: f32,
     pub gpu_power_w: f32,
     pub gpu_clock_mhz: f32,
+    pub psu_power_w: f32,
+    pub psu_source: &'static str,
     pub ram_usage_pct: f32,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
@@ -73,6 +75,8 @@ impl TelemetrySnapshot {
             gpu_usage_pct: (58.0 + 24.0 * s.abs()).round(),
             gpu_power_w: (145.0 + 55.0 * c.abs()).round(),
             gpu_clock_mhz: (2420.0 + 180.0 * c).round(),
+            psu_power_w: (245.0 + 75.0 * s.abs()).round(),
+            psu_source: "demo",
             ram_usage_pct: (46.0 + 6.0 * s).round(),
             ram_used_mb: 14_800,
             ram_total_mb: 32_768,
@@ -190,6 +194,7 @@ mod linux {
         gpu_power_path: Option<PathBuf>,
         gpu_freq_path: Option<PathBuf>,
         gpu_sclk_path: Option<PathBuf>,
+        psu_power_path: Option<PathBuf>,
         has_nvidia: bool,
         fans: Vec<FanSource>,
         buf: [u8; 4096],
@@ -205,6 +210,7 @@ mod linux {
             let mut gpu_temp_path = None;
             let mut gpu_power_path = None;
             let mut gpu_freq_path = None;
+            let mut psu_power_path = None;
             let mut fans = Vec::new();
 
             if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
@@ -251,6 +257,21 @@ mod linux {
                         let f1 = dir.join("freq1_input");
                         if f1.exists() {
                             gpu_freq_path = Some(f1);
+                        }
+                    }
+
+                    // Optional digital PSU hwmon (e.g. corsairpsu, gigabyte/nzxt PSU drivers)
+                    if psu_power_path.is_none()
+                        && (name_lc.contains("corsairpsu")
+                            || name_lc.contains("corsair-psu")
+                            || name_lc.contains("psu"))
+                    {
+                        let p1 = dir.join("power1_input");
+                        let p_avg = dir.join("power1_average");
+                        if p1.exists() {
+                            psu_power_path = Some(p1);
+                        } else if p_avg.exists() {
+                            psu_power_path = Some(p_avg);
                         }
                     }
 
@@ -357,6 +378,7 @@ mod linux {
                 gpu_power_path,
                 gpu_freq_path,
                 gpu_sclk_path,
+                psu_power_path,
                 has_nvidia,
                 fans,
                 buf: [0u8; 4096],
@@ -431,6 +453,15 @@ mod linux {
                 });
             }
 
+            let (psu_power_w, psu_source) = match self
+                .psu_power_path
+                .as_deref()
+                .and_then(|p| self.read_u64_file(p))
+            {
+                Some(uw) if uw > 0 => ((uw as f32) / 1_000_000.0, "hwmon-psu"),
+                _ => ((cpu_power_w + gpu_power_w).max(0.0), "est(cpu+gpu)"),
+            };
+
             TelemetrySnapshot {
                 cpu_temp_c,
                 cpu_usage_pct,
@@ -440,6 +471,8 @@ mod linux {
                 gpu_usage_pct,
                 gpu_power_w,
                 gpu_clock_mhz,
+                psu_power_w,
+                psu_source,
                 ram_usage_pct,
                 ram_used_mb,
                 ram_total_mb,
@@ -737,6 +770,8 @@ mod windows {
             TelemetrySnapshot {
                 cpu_usage_pct,
                 cpu_clock_mhz,
+                psu_power_w: 0.0,
+                psu_source: "est(cpu+gpu)",
                 ram_usage_pct,
                 ram_used_mb,
                 ram_total_mb,

@@ -29,6 +29,14 @@ These notes document the wire protocol derived from static analysis of DeepCool 
 | `0x0012` | AK620-DIGITAL-PRO | `0x68 0x01 0x04 0x0d` (20B active) |
 | `0x0001`, `0x003b` | AK400-DIGITAL | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
 | `0x003f` | Nebula AK400 DIGITAL SE | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0002` | AK620-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0003` | AK500-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0004` | AK500S-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0005` | LD-Series (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0006` | CH560-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0007` | CH360-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x0008` | MORPHEUS-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
+| `0x000a` | LS-SE-DIGITAL (experimental) | Classic `0x10 0x13` / `0x10 0x4c` / `0x10 0xaa` |
 | `0x000d` | LQ-Series | `0x68 0x01 0x08 0x0c` (19B active) |
 
 ## `0x68` Framed Protocol Structure
@@ -60,18 +68,18 @@ Every frame is sent as a 64-byte HID Output Report starting with Report ID `0x10
 | `4` | 1 | Payload length | `0x23` (35 bytes: `[5..=39]`) |
 | `5` | 1 | Subcommand | `0x01` |
 | `6` | 1 | Submode | `0x02`/`0x03` CPU, `0x05`/`0x06` GPU, `0x04` PSU |
-| `7..8` | 2 | CPU Power | `u16` BE (Watts) |
-| `9` | 1 | Unit | `0x00` = °C, `0x01` = °F |
-| `10..13` | 4 | CPU Temp | `f32` BE (IEEE 754) |
-| `14` | 1 | CPU Usage | `u8` (0–100) |
-| `15..16` | 2 | CPU Clock | `u16` BE (MHz) |
-| `17..18` | 2 | CPU Fan RPM | `u16` BE |
-| `19..20` | 2 | GPU Power | `u16` BE (Watts) |
-| `21..24` | 4 | GPU Temp | `f32` BE (IEEE 754) |
-| `25` | 1 | GPU Usage | `u8` (0–100) |
-| `26..27` | 2 | GPU Clock | `u16` BE (MHz) |
-| `28..29` | 2 | Reserved | `0x00, 0x00` |
-| `30..33` | 4 | Unit offset | `f32` BE (`0.0` for °C, `32.0` for °F) |
+| `7..10` | 4 | Unit offset | `f32` BE (`0.0` for °C, `32.0` for °F) |
+| `11` | 1 | Unit | `0x00` = °C, `0x01` = °F |
+| `12..15` | 4 | CPU Temp | `f32` BE (IEEE 754) |
+| `16` | 1 | CPU Usage | `u8` (0–100) |
+| `17..18` | 2 | CPU Power | `u16` BE (Watts) |
+| `19..20` | 2 | CPU Clock | `u16` BE (MHz) |
+| `21..22` | 2 | CPU Fan RPM | `u16` BE |
+| `23..26` | 4 | GPU Temp | `f32` BE (IEEE 754) |
+| `27` | 1 | GPU Usage | `u8` (0–100) |
+| `28..29` | 2 | GPU Power | `u16` BE (Watts) |
+| `30..31` | 2 | Reserved | `0x00, 0x00` |
+| `32..33` | 2 | GPU Clock | `u16` BE (MHz) |
 | `34..39` | 6 | Padding | `0x00 * 6` |
 | `40` | 1 | Checksum | `sum(bytes[1..40]) & 0xFF` |
 | `41` | 1 | Trailer | `0x16` |
@@ -84,7 +92,17 @@ Every frame is sent as a 64-byte HID Output Report starting with Report ID `0x10
 
 Checksum verification: `(0x68 + 0x01 + 0x06 + 0x23 + 0x01) & 0xFF == 0x93`.
 
+## Classic `0x10 0x13` / `0x10 0x4c` Bar-Graph Rule
+
+Verified from DeepCool 1.2.18 `tests/ak400-003b.test.cjs`:
+- Init packet: `[0x10, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0]` (zero-padded to 64B on HID write).
+- Temp packet: `[0x10, 0x13, bar, d2, d1, d0, alert]`.
+- Usage packet: `[0x10, 0x4c, bar, d2, d1, d0, alert]`.
+- `bar = clamp(ceil(cpu_usage_pct / 10), 1, 10)` in **both** temperature and usage modes (e.g., `temp=95, usage=37` produces `bar=4`, `alert=1`).
+
 ## Verification Status
 
-- Checksum math and framing match DeepCool 1.2.18 static bytecode for `0x01`, `0x04`, `0x06` (close), `0x07`, and `0x08` (`LQ-Series`), plus classic `0x13`/`0x4c`.
-- **Open live check**: on the author's Windows host during initial analysis, `DeepCool.exe` held exclusive access to `0x3633:0x0016`, so live visual confirmation of offsets `[6..39]` (especially submode `0x02..0x06`, fan RPM vs clock slot order, and °F offset behavior) on the physical CH270-DIGITAL display should be run once official software is closed.
+- Checksum math and framing match DeepCool 1.2.18 static bytecode for `0x01`, `0x04`, `0x06` (exact byte order corrected from `@256840..257845`), `0x07`, and `0x08` (`LQ-Series`), plus classic `0x13`/`0x4c` (`tests/ak400-003b.test.cjs`).
+- **PSU mode (`0x04`)**: CH270-DIGITAL PSU mode does not require a DeepCool PSU; DeepCool 1.2.18 carries only `cpu`/`gpu` telemetry fields in `0x06` (no proprietary PSU protocol). DeepRust additionally reads Linux `hwmon` PSU wattage (`corsairpsu`, etc.) if present, otherwise estimates `cpu_power_w + gpu_power_w`.
+- **Classic PIDs `0x0002..0x000a`**: mapped from `WorkerService` constructor/dispatch order and marked experimental until visually verified on physical hardware.
+- **Open live check**: confirm `unit_offset` (`0.0`/`32.0`) and `cpu_temp`/`gpu_temp` °F conversion visually on physical `CH270-DIGITAL` hardware.

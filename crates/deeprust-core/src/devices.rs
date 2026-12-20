@@ -129,7 +129,10 @@ pub const KNOWN_DEVICES: &[DeviceSpec] = &[
         category: "Digital Air Cooler",
         protocol: ProtocolFamily::AkPro04,
     },
-    // Classic AK Digital coolers
+    // Classic AK / CH / LD / LS-SE / MORPHEUS Digital series (0x10 0x13/0x4c, init 0x10 0xaa)
+    // PIDs 0x0001/0x003b/0x003f verified directly by tests/ak400-003b.test.cjs.
+    // PIDs 0x0002..0x000a are mapped from WorkerService dispatch & constructor slot order in
+    // DeepCool 1.2.18 (experimental until tested on physical units).
     DeviceSpec {
         vid: DEEPCOOL_VID,
         pid: 0x0001,
@@ -149,6 +152,62 @@ pub const KNOWN_DEVICES: &[DeviceSpec] = &[
         pid: 0x003f,
         name: "Nebula AK400 DIGITAL SE",
         category: "Digital Air Cooler",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0002,
+        name: "AK620-DIGITAL",
+        category: "Digital Air Cooler (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0003,
+        name: "AK500-DIGITAL",
+        category: "Digital Air Cooler (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0004,
+        name: "AK500S-DIGITAL",
+        category: "Digital Air Cooler (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0005,
+        name: "LD-Series",
+        category: "Digital Liquid Cooler (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0006,
+        name: "CH560-DIGITAL",
+        category: "Digital Smart Case (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0007,
+        name: "CH360-DIGITAL",
+        category: "Digital Smart Case (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x0008,
+        name: "MORPHEUS-DIGITAL",
+        category: "Digital Smart Case (experimental)",
+        protocol: ProtocolFamily::AkClassic,
+    },
+    DeviceSpec {
+        vid: DEEPCOOL_VID,
+        pid: 0x000a,
+        name: "LS-SE-DIGITAL",
+        category: "Digital Liquid Cooler (experimental)",
         protocol: ProtocolFamily::AkClassic,
     },
     // LQ-Series liquid coolers
@@ -201,5 +260,29 @@ mod tests {
         assert_eq!(spec.protocol, ProtocolFamily::ChDigital06);
         assert!(spec.protocol.supports_gpu_mode());
         assert!(spec.protocol.supports_psu_mode());
+    }
+
+    #[test]
+    fn expanded_catalog_contains_expected_pids() {
+        assert_eq!(
+            lookup_device(DEEPCOOL_VID, 0x0001).map(|s| s.protocol),
+            Some(ProtocolFamily::AkClassic)
+        );
+        assert_eq!(
+            lookup_device(DEEPCOOL_VID, 0x003b).map(|s| s.protocol),
+            Some(ProtocolFamily::AkClassic)
+        );
+        assert_eq!(
+            lookup_device(DEEPCOOL_VID, 0x0006).map(|s| s.name),
+            Some("CH560-DIGITAL")
+        );
+        assert_eq!(
+            lookup_device(DEEPCOOL_VID, 0x000d).map(|s| s.protocol),
+            Some(ProtocolFamily::LqSeries08)
+        );
+        assert_eq!(
+            lookup_device(DEEPCOOL_VID, 0x0012).map(|s| s.protocol),
+            Some(ProtocolFamily::AkPro04)
+        );
     }
 }

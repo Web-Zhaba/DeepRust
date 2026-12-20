@@ -405,7 +405,11 @@ impl App {
             DisplayMode::Psu => (
                 0.0,
                 0.0,
-                self.snap.cpu_power_w + self.snap.gpu_power_w,
+                if self.snap.psu_power_w > 0.0 {
+                    self.snap.psu_power_w
+                } else {
+                    self.snap.cpu_power_w + self.snap.gpu_power_w
+                },
                 0.0,
             ),
         };

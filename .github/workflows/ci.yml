@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (build, test, clippy, size)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run unit tests
+        run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Print binary sizes and linked libs
+        run: |
+          ls -lh target/release/deeprustd target/release/deeprust-gui
+          ldd target/release/deeprustd
+          ldd target/release/deeprust-gui
+          ./target/release/deeprustd --demo --dry-run --once --packet-hex
+
+  windows:
+    name: Windows (build & test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Print binary sizes
+        shell: pwsh
+        run: |
+          Get-Item target/release/deeprustd.exe, target/release/deeprust-gui.exe | Select-Object Name, Length

@@ -113,31 +113,32 @@ pub fn ch_digital_submode(mode: DisplayMode, alt_phase: bool) -> u8 {
 
 /// Build the 64-byte HID output report for **CH270-DIGITAL** (and CH170/CH160/CH690/CH760).
 ///
-/// Frame layout (42 bytes active, zero-padded to 64 bytes):
+/// Frame layout (42 bytes active, zero-padded to 64 bytes), verified against
+/// DeepCool 1.2.18 `Ch170UsbService` bytecode (`out/main/index.jsc` @256840..257845):
 /// ```text
-/// [0]     0x10         HID Report ID
-/// [1]     0x68         Frame start
-/// [2]     0x01         Protocol version
-/// [3]     0x06         Device family (CH170/CH270/CH160/CH690/CH760)
-/// [4]     0x23         Payload length (35 bytes: [5..=39])
-/// [5]     0x01         Subcommand (display telemetry)
-/// [6]     submode      0x02/0x03=CPU, 0x05/0x06=GPU, 0x04=PSU
-/// [7..8]  cpu_power    u16 BE (watts)
-/// [9]     unit         0x00=Celsius, 0x01=Fahrenheit
-/// [10..13] cpu_temp    f32 BE (degrees C or F)
-/// [14]    cpu_usage    u8 (0..=100)
-/// [15..16] cpu_clock   u16 BE (MHz)
-/// [17..18] cpu_fan     u16 BE (RPM)
-/// [19..20] gpu_power   u16 BE (watts)
-/// [21..24] gpu_temp    f32 BE (degrees C or F)
-/// [25]    gpu_usage    u8 (0..=100)
-/// [26..27] gpu_clock   u16 BE (MHz)
-/// [28..29] reserved    0x00, 0x00
-/// [30..33] unit_offset f32 BE (0.0 for C, 32.0 for F)
-/// [34..39] padding     6 zero bytes
-/// [40]    checksum     sum(bytes[1..40]) & 0xFF
-/// [41]    0x16         Frame trailer
-/// [42..63] 0x00        HID report padding
+/// [0]      0x10         HID Report ID
+/// [1]      0x68         Frame start
+/// [2]      0x01         Protocol version
+/// [3]      0x06         Device family (CH170/CH270/CH160/CH690/CH760)
+/// [4]      0x23         Payload length (35 bytes: [5..=39])
+/// [5]      0x01         Subcommand (display telemetry)
+/// [6]      submode      0x02/0x03=CPU, 0x05/0x06=GPU, 0x04=PSU
+/// [7..10]  unit_offset  f32 BE (0.0 for C, 32.0 for F)
+/// [11]     unit         0x00=Celsius, 0x01=Fahrenheit
+/// [12..15] cpu_temp     f32 BE (degrees C)
+/// [16]     cpu_usage    u8 (0..=100)
+/// [17..18] cpu_power    u16 BE (watts)
+/// [19..20] cpu_clock    u16 BE (MHz)
+/// [21..22] cpu_fan      u16 BE (RPM)
+/// [23..26] gpu_temp     f32 BE (degrees C)
+/// [27]     gpu_usage    u8 (0..=100)
+/// [28..29] gpu_power    u16 BE (watts)
+/// [30..31] reserved     0x00, 0x00
+/// [32..33] gpu_clock    u16 BE (MHz)
+/// [34..39] padding      6 zero bytes
+/// [40]     checksum     sum(bytes[1..40]) & 0xFF
+/// [41]     0x16         Frame trailer
+/// [42..63] 0x00         HID report padding
 /// ```
 pub fn build_ch_digital_06_report(
     snap: &TelemetrySnapshot,
@@ -155,40 +156,36 @@ pub fn build_ch_digital_06_report(
     out[5] = SUBCMD_DATA;
     out[6] = ch_digital_submode(mode, alt_phase);
 
-    let unit_byte = match unit {
-        TempUnit::Celsius => 0x00,
-        TempUnit::Fahrenheit => 0x01,
-    };
-    let unit_offset: f32 = match unit {
-        TempUnit::Celsius => 0.0,
-        TempUnit::Fahrenheit => 32.0,
+    let (unit_byte, unit_offset): (u8, f32) = match unit {
+        TempUnit::Celsius => (0x00, 0.0),
+        TempUnit::Fahrenheit => (0x01, 32.0),
     };
 
-    let cpu_power = clamp_u16(snap.cpu_power_w).to_be_bytes();
+    let offset_bytes = unit_offset.to_be_bytes();
     let cpu_temp = snap.cpu_temp_c.max(0.0).to_be_bytes();
     let cpu_usage = clamp_pct(snap.cpu_usage_pct);
+    let cpu_power = clamp_u16(snap.cpu_power_w).to_be_bytes();
     let cpu_clock = clamp_u16(snap.cpu_clock_mhz).to_be_bytes();
     let fan_rpm = selected_fan_rpm.to_be_bytes();
 
-    let gpu_power = clamp_u16(snap.gpu_power_w).to_be_bytes();
     let gpu_temp = snap.gpu_temp_c.max(0.0).to_be_bytes();
     let gpu_usage = clamp_pct(snap.gpu_usage_pct);
+    let gpu_power = clamp_u16(snap.gpu_power_w).to_be_bytes();
     let gpu_clock = clamp_u16(snap.gpu_clock_mhz).to_be_bytes();
-    let offset_bytes = unit_offset.to_be_bytes();
 
-    out[7..9].copy_from_slice(&cpu_power);
-    out[9] = unit_byte;
-    out[10..14].copy_from_slice(&cpu_temp);
-    out[14] = cpu_usage;
-    out[15..17].copy_from_slice(&cpu_clock);
-    out[17..19].copy_from_slice(&fan_rpm);
+    out[7..11].copy_from_slice(&offset_bytes);
+    out[11] = unit_byte;
+    out[12..16].copy_from_slice(&cpu_temp);
+    out[16] = cpu_usage;
+    out[17..19].copy_from_slice(&cpu_power);
+    out[19..21].copy_from_slice(&cpu_clock);
+    out[21..23].copy_from_slice(&fan_rpm);
 
-    out[19..21].copy_from_slice(&gpu_power);
-    out[21..25].copy_from_slice(&gpu_temp);
-    out[25] = gpu_usage;
-    out[26..28].copy_from_slice(&gpu_clock);
-    // [28..30] remain 0x00, 0x00
-    out[30..34].copy_from_slice(&offset_bytes);
+    out[23..27].copy_from_slice(&gpu_temp);
+    out[27] = gpu_usage;
+    out[28..30].copy_from_slice(&gpu_power);
+    // [30..32] remain 0x00, 0x00
+    out[32..34].copy_from_slice(&gpu_clock);
     // [34..40] remain 0x00 * 6
 
     finish_68_frame(&mut out, 42);
@@ -291,9 +288,14 @@ pub fn build_lq_report(
     out
 }
 
-/// Build a classic AK400/AK500/AK620 Digital packet (`0x10`, `0x13` temp or `0x4c` usage).
+/// Build a classic AK400/AK500/AK500S/AK620 Digital packet (`0x10`, `0x13` temp or `0x4c` usage).
+///
+/// Verified against DeepCool 1.2.18 `tests/ak400-003b.test.cjs`:
+/// byte `[2]` (bar graph `1..=10`) tracks CPU usage (`ceil(usage_pct / 10)`), not temperature,
+/// and byte `[6]` (temperature alarm) stays `1` when CPU temp >= 90°C in both modes.
 pub fn build_ak_classic_report(
     value: u32,
+    bar_usage_pct: f32,
     is_usage: bool,
     unit: TempUnit,
     temp_alert: bool,
@@ -301,9 +303,9 @@ pub fn build_ak_classic_report(
     let mut out = [0u8; HID_REPORT_SIZE];
     out[0] = REPORT_ID;
     out[1] = if is_usage { 0x4c } else { 0x13 };
-    let bar = (value / 10).clamp(1, 10) as u8;
+    let bar = (bar_usage_pct.max(0.0) / 10.0).ceil().clamp(1.0, 10.0) as u8;
     let clamped = value.min(999);
-    out[2] = bar.min(10);
+    out[2] = bar;
     out[3] = ((clamped / 100) % 10) as u8;
     out[4] = ((clamped / 10) % 10) as u8;
     out[5] = (clamped % 10) as u8;
@@ -364,12 +366,18 @@ pub fn build_update_report(
         ProtocolFamily::LqSeries08 => build_lq_report(0x08, snap, unit, true),
         ProtocolFamily::AkClassic => {
             let show_usage = alt_phase && mode != DisplayMode::Cpu;
+            let alert = snap.cpu_temp_c >= 90.0;
             if show_usage {
-                build_ak_classic_report(clamp_pct(snap.cpu_usage_pct) as u32, true, unit, false)
+                build_ak_classic_report(
+                    clamp_pct(snap.cpu_usage_pct) as u32,
+                    snap.cpu_usage_pct,
+                    true,
+                    unit,
+                    alert,
+                )
             } else {
                 let t = convert_temp(snap.cpu_temp_c, unit).max(0.0).round() as u32;
-                let alert = snap.cpu_temp_c >= 90.0;
-                build_ak_classic_report(t, false, unit, alert)
+                build_ak_classic_report(t, snap.cpu_usage_pct, false, unit, alert)
             }
         }
     }
@@ -516,9 +524,11 @@ mod tests {
     }
 
     #[test]
-    fn ak_classic_temp_packet_matches_reference() {
-        let p = build_ak_classic_report(95, false, TempUnit::Celsius, true);
-        assert_eq!(&p[..7], &[0x10, 0x13, 9, 0, 9, 5, 1]);
+    fn ak_classic_temp_and_usage_packets_match_reference() {
+        let p_temp = build_ak_classic_report(95, 37.0, false, TempUnit::Celsius, true);
+        assert_eq!(&p_temp[..7], &[0x10, 0x13, 4, 0, 9, 5, 1]);
+        let p_usage = build_ak_classic_report(37, 37.0, true, TempUnit::Celsius, true);
+        assert_eq!(&p_usage[..7], &[0x10, 0x4c, 4, 0, 3, 7, 1]);
     }
 
     #[test]
@@ -543,28 +553,27 @@ mod tests {
         assert_eq!(p[4], 0x23);
         assert_eq!(p[5], 0x01);
         assert_eq!(p[6], 0x02); // CPU clock phase
-        assert_eq!(u16::from_be_bytes([p[7], p[8]]), 88);
-        assert_eq!(p[9], 0x00); // Celsius
-        assert_eq!(f32::from_be_bytes([p[10], p[11], p[12], p[13]]), 65.0);
-        assert_eq!(p[14], 42);
-        assert_eq!(u16::from_be_bytes([p[15], p[16]]), 4650);
-        assert_eq!(u16::from_be_bytes([p[17], p[18]]), 1280);
-        assert_eq!(u16::from_be_bytes([p[19], p[20]]), 195);
-        assert_eq!(f32::from_be_bytes([p[21], p[22], p[23], p[24]]), 54.0);
-        assert_eq!(p[25], 73);
-        assert_eq!(u16::from_be_bytes([p[26], p[27]]), 2520);
-        assert_eq!(f32::from_be_bytes([p[30], p[31], p[32], p[33]]), 0.0);
+        assert_eq!(f32::from_be_bytes([p[7], p[8], p[9], p[10]]), 0.0); // Celsius offset
+        assert_eq!(p[11], 0x00); // Celsius
+        assert_eq!(f32::from_be_bytes([p[12], p[13], p[14], p[15]]), 65.0);
+        assert_eq!(p[16], 42);
+        assert_eq!(u16::from_be_bytes([p[17], p[18]]), 88);
+        assert_eq!(u16::from_be_bytes([p[19], p[20]]), 4650);
+        assert_eq!(u16::from_be_bytes([p[21], p[22]]), 1280);
+        assert_eq!(f32::from_be_bytes([p[23], p[24], p[25], p[26]]), 54.0);
+        assert_eq!(p[27], 73);
+        assert_eq!(u16::from_be_bytes([p[28], p[29]]), 195);
+        assert_eq!(&p[30..32], &[0x00, 0x00]);
+        assert_eq!(u16::from_be_bytes([p[32], p[33]]), 2520);
+        assert!(p[34..40].iter().all(|&b| b == 0));
         assert_eq!(p[40], checksum_mod256(&p[1..40]));
         assert_eq!(p[41], 0x16);
 
         let p_alt =
             build_ch_digital_06_report(&snap, DisplayMode::Gpu, TempUnit::Fahrenheit, true, 1280);
         assert_eq!(p_alt[6], 0x06); // GPU alt phase
-        assert_eq!(p_alt[9], 0x01); // Fahrenheit
-        assert_eq!(
-            f32::from_be_bytes([p_alt[30], p_alt[31], p_alt[32], p_alt[33]]),
-            32.0
-        );
+        assert_eq!(f32::from_be_bytes([p_alt[7], p_alt[8], p_alt[9], p_alt[10]]), 32.0);
+        assert_eq!(p_alt[11], 0x01); // Fahrenheit
         assert_eq!(p_alt[40], checksum_mod256(&p_alt[1..40]));
     }
 }

@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Verify binaries & smoke test
+        run: |
+          ls -lh target/release/deeprustd target/release/deeprust-gui
+          ./target/release/deeprustd --demo --dry-run --once --packet-hex
+          ./target/release/deeprustd --list-supported
+      - name: Package tarball
+        run: |
+          mkdir -p dist/deeprust-linux-x86_64
+          cp target/release/deeprustd target/release/deeprust-gui dist/deeprust-linux-x86_64/
+          cp packaging/99-deeprust.rules packaging/deeprustd.service packaging/deeprust.desktop dist/deeprust-linux-x86_64/
+          cp README.md LICENSE dist/deeprust-linux-x86_64/
+          tar -C dist -czf dist/deeprust-linux-x86_64.tar.gz deeprust-linux-x86_64
+          sha256sum dist/deeprust-linux-x86_64.tar.gz > dist/deeprust-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deeprust-linux-x86_64
+          path: |
+            dist/deeprust-linux-x86_64.tar.gz
+            dist/deeprust-linux-x86_64.tar.gz.sha256
+
+  build-windows:
+    name: Build Windows x86_64 release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/deeprust-windows-x86_64 | Out-Null
+          Copy-Item target/release/deeprustd.exe, target/release/deeprust-gui.exe, README.md, LICENSE dist/deeprust-windows-x86_64/
+          Compress-Archive -Path dist/deeprust-windows-x86_64 -DestinationPath dist/deeprust-windows-x86_64.zip -Force
+          $h = (Get-FileHash dist/deeprust-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  deeprust-windows-x86_64.zip" | Out-File -Encoding ascii dist/deeprust-windows-x86_64.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deeprust-windows-x86_64
+          path: |
+            dist/deeprust-windows-x86_64.zip
+            dist/deeprust-windows-x86_64.zip.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/deeprust-linux-x86_64.tar.gz
+            artifacts/deeprust-linux-x86_64.tar.gz.sha256
+            artifacts/deeprust-windows-x86_64.zip
+            artifacts/deeprust-windows-x86_64.zip.sha256
