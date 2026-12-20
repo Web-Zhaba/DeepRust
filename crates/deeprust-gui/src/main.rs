@@ -14,9 +14,7 @@ mod render;
 mod views;
 
 use deeprust_core::config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
-use deeprust_core::fan_control::{
-    FanControlConfig, FanChannelState, FanController, FanPreset,
-};
+use deeprust_core::fan_control::{FanChannelState, FanControlConfig, FanController, FanPreset};
 use deeprust_core::hid::{list_devices, HidDeviceHandle, HidError};
 use deeprust_core::ipc;
 use deeprust_core::logger;
@@ -34,13 +32,13 @@ use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use views::{
-    clamp_curve_point_ordered, hit_test_curve_point, hit_test_smooth_slider,
-    render_dashboard, render_device_detail, render_devices, render_fans, render_settings,
-    render_specs, screen_to_curve_point, screen_x_to_step, ScrollBounds, ViewContext, BASE_H,
-    BASE_W, COMPACT_H, COMPACT_MIN_H, COMPACT_MIN_W, COMPACT_W, FAN_STRIP_VP_RECT, FOOTER_H,
-    FULL_MIN_H, FULL_MIN_W, GITHUB_URL, HEADER_H, RAIL_W, STORAGE_CARD_RECT,
+    clamp_curve_point_ordered, hit_test_curve_point, hit_test_smooth_slider, render_dashboard,
+    render_device_detail, render_devices, render_fans, render_settings, render_specs,
+    screen_to_curve_point, screen_x_to_step, ScrollBounds, ViewContext, BASE_H, BASE_W, COMPACT_H,
+    COMPACT_MIN_H, COMPACT_MIN_W, COMPACT_W, FAN_STRIP_VP_RECT, FOOTER_H, FULL_MIN_H, FULL_MIN_W,
+    GITHUB_URL, HEADER_H, RAIL_W, STORAGE_CARD_RECT,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -369,14 +367,37 @@ struct CliArgs {
 
 fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
     let mut cli = CliArgs::default();
-    let mut iter = args.into_iter();
+    let mut iter = args.into_iter().peekable();
+    let take_value = |it: &mut std::iter::Peekable<I::IntoIter>| -> Option<String> {
+        if it.peek().is_some_and(|next| !next.starts_with("--")) {
+            it.next()
+        } else {
+            None
+        }
+    };
     while let Some(arg) = iter.next() {
         if let Some((flag, val)) = arg.split_once('=') {
             match flag {
-                "--theme" => cli.theme = Theme::parse(val),
-                "--lang" => cli.lang = Language::parse(val),
-                "--page" => cli.page = Page::parse(val),
-                "--tab" => cli.page = Page::parse_tab_alias(val),
+                "--theme" => {
+                    if let Some(t) = Theme::parse(val) {
+                        cli.theme = Some(t);
+                    }
+                }
+                "--lang" => {
+                    if let Some(l) = Language::parse(val) {
+                        cli.lang = Some(l);
+                    }
+                }
+                "--page" => {
+                    if let Some(p) = Page::parse(val) {
+                        cli.page = Some(p);
+                    }
+                }
+                "--tab" => {
+                    if let Some(p) = Page::parse_tab_alias(val) {
+                        cli.page = Some(p);
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -387,29 +408,238 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
             "--compact" => cli.compact = true,
             "--fans-unlocked" => cli.fans_unlocked = true,
             "--theme" => {
-                if let Some(v) = iter.next() {
-                    cli.theme = Theme::parse(&v);
+                if let Some(v) = take_value(&mut iter) {
+                    if let Some(t) = Theme::parse(&v) {
+                        cli.theme = Some(t);
+                    }
                 }
             }
             "--lang" => {
-                if let Some(v) = iter.next() {
-                    cli.lang = Language::parse(&v);
+                if let Some(v) = take_value(&mut iter) {
+                    if let Some(l) = Language::parse(&v) {
+                        cli.lang = Some(l);
+                    }
                 }
             }
             "--page" => {
-                if let Some(v) = iter.next() {
-                    cli.page = Page::parse(&v);
+                if let Some(v) = take_value(&mut iter) {
+                    if let Some(p) = Page::parse(&v) {
+                        cli.page = Some(p);
+                    }
                 }
             }
             "--tab" => {
-                if let Some(v) = iter.next() {
-                    cli.page = Page::parse_tab_alias(&v);
+                if let Some(v) = take_value(&mut iter) {
+                    if let Some(p) = Page::parse_tab_alias(&v) {
+                        cli.page = Some(p);
+                    }
                 }
             }
             _ => {}
         }
     }
     cli
+}
+
+fn encode_ipc_value(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "%{:02X}", c as u8);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn decode_ipc_value(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (h1, h2) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_ipc_bool(v: &str) -> Option<bool> {
+    if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn apply_ipc_state_reply(cfg: &mut Config, reply: &str) -> bool {
+    let Some(body) = reply.trim().strip_prefix("OK ") else {
+        return false;
+    };
+    let mut changed = false;
+    let mut warn_temp_c = cfg.warn_temp_c;
+    let mut crit_temp_c = cfg.crit_temp_c;
+    let set_b = |target: &mut bool, v: &str, changed: &mut bool| {
+        if let Some(b) = parse_ipc_bool(v) {
+            if *target != b {
+                *target = b;
+                *changed = true;
+            }
+        }
+    };
+    for pair in body.split_whitespace() {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "screen_on" => set_b(&mut cfg.screen_on, v, &mut changed),
+            "mode" => {
+                if let Some(m) = DisplayMode::parse(v) {
+                    if cfg.mode != m {
+                        cfg.mode = m;
+                        changed = true;
+                    }
+                }
+            }
+            "auto_cycle" => set_b(&mut cfg.auto_cycle, v, &mut changed),
+            "unit" => {
+                if let Some(u) = TempUnit::parse(v) {
+                    if cfg.unit != u {
+                        cfg.unit = u;
+                        changed = true;
+                    }
+                }
+            }
+            "rotate_secs" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    let r = RotateInterval::parse_secs(n);
+                    if cfg.rotate_interval != r {
+                        cfg.rotate_interval = r;
+                        changed = true;
+                    }
+                }
+            }
+            "poll_ms" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    let clamped = n.clamp(250, 10_000);
+                    if cfg.poll_ms != clamped {
+                        cfg.poll_ms = clamped;
+                        changed = true;
+                    }
+                }
+            }
+            "fan_sensor" => {
+                let dec = decode_ipc_value(v);
+                if dec.len() <= 256 && cfg.fan_sensor != dec {
+                    cfg.fan_sensor = dec;
+                    changed = true;
+                }
+            }
+            "psu_rated_w" => {
+                if let Ok(w) = v.parse::<u16>() {
+                    if cfg.psu_rated_w != w {
+                        cfg.psu_rated_w = w;
+                        changed = true;
+                    }
+                }
+            }
+            "hide_to_tray" => set_b(&mut cfg.hide_to_tray, v, &mut changed),
+            "high_priority" => set_b(&mut cfg.high_priority, v, &mut changed),
+            "warn_temp_c" => {
+                if let Ok(n) = v.parse::<u32>() {
+                    warn_temp_c = n.clamp(40, 110) as u8;
+                }
+            }
+            "crit_temp_c" => {
+                if let Ok(n) = v.parse::<u32>() {
+                    crit_temp_c = n.clamp(45, 115) as u8;
+                }
+            }
+            "blank_on_sleep" => set_b(&mut cfg.blank_on_sleep, v, &mut changed),
+            "blank_on_lock" => set_b(&mut cfg.blank_on_lock, v, &mut changed),
+            "blank_on_exit" => set_b(&mut cfg.blank_on_exit, v, &mut changed),
+            "cycle_cpu" => set_b(&mut cfg.cycle_cpu, v, &mut changed),
+            "cycle_gpu" => set_b(&mut cfg.cycle_gpu, v, &mut changed),
+            "cycle_psu" => set_b(&mut cfg.cycle_psu, v, &mut changed),
+            "hotkeys_enabled" => set_b(&mut cfg.hotkeys_enabled, v, &mut changed),
+            _ => {}
+        }
+    }
+    crit_temp_c = crit_temp_c.max(warn_temp_c);
+    if cfg.warn_temp_c != warn_temp_c {
+        cfg.warn_temp_c = warn_temp_c;
+        changed = true;
+    }
+    if cfg.crit_temp_c != crit_temp_c {
+        cfg.crit_temp_c = crit_temp_c;
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_relaunch_args<I: IntoIterator<Item = String>>(args: I) -> String {
+    args.into_iter()
+        .filter(|a| !matches!(a.as_str(), "--minimized" | "--tray"))
+        .map(|a| quote_win32_arg(&a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn resolve_lang(lang: Language) -> ResolvedLang {
@@ -457,8 +687,7 @@ fn adjust_crit_temp(cfg: &mut Config, delta: i8) {
 }
 
 fn toggle_cycle_filter(cfg: &mut Config, mode: DisplayMode) -> bool {
-    let enabled_count =
-        u8::from(cfg.cycle_cpu) + u8::from(cfg.cycle_gpu) + u8::from(cfg.cycle_psu);
+    let enabled_count = u8::from(cfg.cycle_cpu) + u8::from(cfg.cycle_gpu) + u8::from(cfg.cycle_psu);
     let current = cfg.is_cycle_enabled(mode);
     // Keep at least one mode enabled in the cycle filter.
     if current && enabled_count <= 1 {
@@ -472,8 +701,16 @@ fn toggle_cycle_filter(cfg: &mut Config, mode: DisplayMode) -> bool {
     true
 }
 
-pub(crate) fn truncate_to_width(text: &mut TextRenderer, s: &str, max_w: f32, size_px: f32) -> String {
-    if max_w <= 0.0 || text.measure(s, size_px) <= max_w {
+pub(crate) fn truncate_to_width(
+    text: &mut TextRenderer,
+    s: &str,
+    max_w: f32,
+    size_px: f32,
+) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if text.measure(s, size_px) <= max_w {
         return s.to_string();
     }
     let ellipsis = "...";
@@ -482,12 +719,14 @@ pub(crate) fn truncate_to_width(text: &mut TextRenderer, s: &str, max_w: f32, si
         return String::new();
     }
     let mut out = String::new();
+    let mut used = 0.0f32;
     for ch in s.chars() {
-        out.push(ch);
-        if text.measure(&out, size_px) + ew > max_w {
-            out.pop();
+        let cw = text.measure_char(ch, size_px);
+        if used + cw + ew > max_w {
             break;
         }
+        used += cw;
+        out.push(ch);
     }
     out.push_str(ellipsis);
     out
@@ -534,6 +773,7 @@ struct App {
     editing_fan: Option<usize>,
     edit_fan_buf: String,
     drag_state: Option<DragState>,
+    drag_dirty: bool,
     flash_mb_hint_until: Option<Instant>,
     conn: ConnectionMode,
     demo_mode: bool,
@@ -544,28 +784,54 @@ struct App {
     alt_phase: bool,
     last_rotate: Instant,
     last_reconnect: Instant,
+    last_daemon_poll: Instant,
     last_fan_tick: Instant,
     next_tick: Instant,
     last_packet: [u8; 64],
     last_active_len: usize,
+    last_surface_size: Option<(u32, u32)>,
+    cached_sys_dark: bool,
+    last_theme_check: Instant,
     saved_until: Option<Instant>,
     copied_until: Option<Instant>,
     log_tail_cache: String,
+    log_tail_sig: Option<(u64, Option<SystemTime>)>,
     storage_scroll: f32,
     specs_scroll: f32,
+    devices_scroll: f32,
     settings_scroll: f32,
     fan_strip_scroll: f32,
     scroll_bounds: ScrollBounds,
     last_xform: (i32, i32, f32),
     cursor: (f64, f64),
     hovered: Option<Action>,
+    hovered_fan_pt: Option<usize>,
+    hovered_fan_slider: Option<bool>,
     hits: HitMap,
+}
+
+fn initial_cycle_mode(cfg: &Config) -> DisplayMode {
+    if cfg.auto_cycle && !cfg.is_cycle_enabled(cfg.mode) {
+        cfg.next_cycle_mode(cfg.mode)
+    } else {
+        cfg.mode
+    }
+}
+
+fn format_tx_summary(packet: &[u8; 64], active_len: usize) -> String {
+    let hex = format_hex(&packet[..active_len.min(30)]);
+    if active_len >= 2 && packet[1] == 0x68 {
+        let chk = packet[active_len - 2];
+        format!("TX ({active_len}B, chk=0x{chk:02x}): {hex} ...")
+    } else {
+        format!("TX ({active_len}B): {hex} ...")
+    }
 }
 
 impl App {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        cfg: Config,
+        mut cfg: Config,
         cfg_path: PathBuf,
         force_demo: bool,
         start_minimized: bool,
@@ -589,7 +855,7 @@ impl App {
         let (conn, demo_mode) = if force_demo {
             (ConnectionMode::None("demo mode".to_string()), true)
         } else {
-            connect_backend(&cfg, &devices)
+            connect_backend(&mut cfg, &devices)
         };
         match &conn {
             ConnectionMode::Daemon => logger::log_info("gui connected to deeprustd via IPC"),
@@ -620,13 +886,14 @@ impl App {
         let specs = SystemSpecs::collect(demo_mode);
         let fan_states = fan_controller.update(&fan_cfg, snap.cpu_temp_c, &snap.fans, 0.25);
 
-        let initial_mode = cfg.mode;
+        let initial_mode = initial_cycle_mode(&cfg);
         let now = Instant::now();
-        let log_tail_cache = if initial_page == Page::Settings {
-            logger::read_tail(7)
+        let cached_sys_dark = if cfg.theme == Theme::System {
+            platform::system_prefers_dark()
         } else {
-            String::new()
+            true
         };
+        let window_visible = !start_minimized || tray.is_none();
 
         let mut app = Self {
             window: None,
@@ -634,7 +901,7 @@ impl App {
             surface: None,
             tray,
             start_minimized,
-            window_visible: !start_minimized,
+            window_visible,
             text: TextRenderer::load_system_font(),
             cfg,
             cfg_path,
@@ -655,6 +922,7 @@ impl App {
             editing_fan: None,
             edit_fan_buf: String::new(),
             drag_state: None,
+            drag_dirty: false,
             flash_mb_hint_until: None,
             conn,
             demo_mode,
@@ -665,23 +933,34 @@ impl App {
             alt_phase: false,
             last_rotate: now,
             last_reconnect: now,
+            last_daemon_poll: now,
             last_fan_tick: now,
             next_tick: now + Duration::from_millis(250),
             last_packet: [0u8; 64],
             last_active_len: 42,
+            last_surface_size: None,
+            cached_sys_dark,
+            last_theme_check: now,
             saved_until: None,
             copied_until: None,
-            log_tail_cache,
+            log_tail_cache: String::new(),
+            log_tail_sig: None,
             storage_scroll: 0.0,
             specs_scroll: 0.0,
+            devices_scroll: 0.0,
             settings_scroll: 0.0,
             fan_strip_scroll: 0.0,
             scroll_bounds: ScrollBounds::default(),
             last_xform: (0, 0, 1.0),
             cursor: (-1.0, -1.0),
             hovered: None,
+            hovered_fan_pt: None,
+            hovered_fan_slider: None,
             hits: HitMap::default(),
         };
+        if initial_page == Page::Settings {
+            app.refresh_log_tail();
+        }
         app.push_packet();
         app
     }
@@ -726,16 +1005,7 @@ impl App {
     }
 
     fn last_tx_summary(&self) -> String {
-        let hex = format_hex(&self.last_packet[..self.last_active_len.min(30)]);
-        let chk = if self.last_active_len >= 2 {
-            self.last_packet[self.last_active_len - 2]
-        } else {
-            0
-        };
-        format!(
-            "TX ({}B, chk=0x{:02x}): {} ...",
-            self.last_active_len, chk, hex
-        )
+        format_tx_summary(&self.last_packet, self.last_active_len)
     }
 
     fn auto_save_config(&mut self) {
@@ -816,7 +1086,7 @@ impl App {
     }
 
     fn notify_daemon_if_active(&mut self) {
-        if matches!(self.conn, ConnectionMode::Daemon) {
+        if !self.demo_mode && matches!(self.conn, ConnectionMode::Daemon) {
             let cmd = format!(
                 "SET screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={} hide_to_tray={} high_priority={} warn_temp_c={} crit_temp_c={} blank_on_sleep={} blank_on_lock={} blank_on_exit={} cycle_cpu={} cycle_gpu={} cycle_psu={} hotkeys_enabled={}",
                 u8::from(self.cfg.screen_on),
@@ -825,7 +1095,7 @@ impl App {
                 self.cfg.unit.as_str(),
                 self.cfg.rotate_interval.secs(),
                 self.cfg.poll_ms,
-                self.cfg.fan_sensor.replace(' ', "%20"),
+                encode_ipc_value(&self.cfg.fan_sensor),
                 self.cfg.psu_rated_w,
                 u8::from(self.cfg.hide_to_tray),
                 u8::from(self.cfg.high_priority),
@@ -839,10 +1109,47 @@ impl App {
                 u8::from(self.cfg.cycle_psu),
                 u8::from(self.cfg.hotkeys_enabled),
             );
-            if ipc::send_command(&cmd).is_none() {
-                logger::log_warn("deeprustd IPC disconnected, reconnecting");
-                let (c, _) = connect_backend(&self.cfg, &self.devices);
-                self.conn = c;
+            match ipc::send_command(&cmd) {
+                Some(reply) if reply.trim_start().starts_with("OK ") => {}
+                Some(reply) => {
+                    logger::log_warn(&format!("deeprustd IPC rejected SET: {}", reply.trim()));
+                }
+                None => {
+                    logger::log_warn("deeprustd IPC disconnected, reconnecting");
+                    let (c, _) = connect_backend(&mut self.cfg, &self.devices);
+                    self.conn = c;
+                    self.last_daemon_poll = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn poll_daemon_if_active(&mut self, now: Instant) {
+        if self.demo_mode || !matches!(self.conn, ConnectionMode::Daemon) {
+            return;
+        }
+        if now.saturating_duration_since(self.last_daemon_poll) < Duration::from_secs(2) {
+            return;
+        }
+        self.last_daemon_poll = now;
+        match ipc::send_command("GET") {
+            Some(reply) if reply.trim_start().starts_with("OK ") => {
+                if apply_ipc_state_reply(&mut self.cfg, &reply) {
+                    if !self.cfg.auto_cycle || !self.cfg.is_cycle_enabled(self.cycle_mode) {
+                        self.cycle_mode = initial_cycle_mode(&self.cfg);
+                        self.alt_phase = false;
+                    }
+                    platform::apply_priority(self.cfg.high_priority);
+                    if let Some(ref tray) = self.tray {
+                        tray.set_hotkeys_enabled(self.cfg.hotkeys_enabled);
+                    }
+                    self.snap.apply_psu_rating(self.cfg.psu_rated_w);
+                }
+            }
+            _ => {
+                logger::log_warn("deeprustd IPC lost during periodic refresh");
+                self.conn = ConnectionMode::None("daemon disconnected".to_string());
+                self.last_reconnect = now;
             }
         }
     }
@@ -856,11 +1163,13 @@ impl App {
         }
         self.last_reconnect = Instant::now();
         self.devices = list_devices();
-        let (c, _) = connect_backend(&self.cfg, &self.devices);
+        let (c, _) = connect_backend(&mut self.cfg, &self.devices);
         match &c {
             ConnectionMode::Daemon => {
                 logger::log_info("reconnected to deeprustd via IPC");
                 self.conn = c;
+                self.last_daemon_poll = Instant::now();
+                self.cycle_mode = initial_cycle_mode(&self.cfg);
             }
             ConnectionMode::Direct(dev) => {
                 logger::log_info(&format!(
@@ -877,7 +1186,7 @@ impl App {
 
     fn apply_window_level(&self) {
         if let Some(ref win) = self.window {
-            let level = if self.cfg.always_on_top || self.cfg.compact_mode {
+            let level = if self.cfg.always_on_top {
                 WindowLevel::AlwaysOnTop
             } else {
                 WindowLevel::Normal
@@ -890,8 +1199,10 @@ impl App {
         if let Some(ref win) = self.window {
             self.apply_window_level();
             if self.cfg.compact_mode {
+                win.set_maximized(false);
                 win.set_min_inner_size(Some(LogicalSize::new(COMPACT_MIN_W, COMPACT_MIN_H)));
-                let _ = win.request_inner_size(LogicalSize::new(COMPACT_W as f64, COMPACT_H as f64));
+                let _ =
+                    win.request_inner_size(LogicalSize::new(COMPACT_W as f64, COMPACT_H as f64));
             } else {
                 win.set_min_inner_size(Some(LogicalSize::new(FULL_MIN_W, FULL_MIN_H)));
                 let _ = win.request_inner_size(LogicalSize::new(BASE_W as f64, BASE_H as f64));
@@ -918,7 +1229,36 @@ impl App {
     }
 
     fn refresh_log_tail(&mut self) {
-        self.log_tail_cache = logger::read_tail(7);
+        let path = logger::log_path();
+        let sig = std::fs::metadata(&path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        if sig == self.log_tail_sig && self.log_tail_sig.is_some() {
+            return;
+        }
+        self.log_tail_sig = sig;
+        self.log_tail_cache = if sig.is_some() {
+            logger::read_tail(4)
+        } else {
+            String::new()
+        };
+    }
+
+    fn has_visible_cjk_dynamic_text(&self) -> bool {
+        let any_cjk = |s: &str| s.chars().any(render::is_cjk_char);
+        any_cjk(&self.snap.cpu_name)
+            || self.snap.gpus.iter().any(|g| any_cjk(&g.name))
+            || self.snap.disks.iter().any(|d| any_cjk(&d.label))
+            || any_cjk(&self.specs.device_name)
+            || any_cjk(&self.specs.os_name)
+            || any_cjk(&self.specs.cpu_name)
+            || any_cjk(&self.specs.motherboard)
+            || self.specs.gpus.iter().any(|g| any_cjk(g))
+            || self.specs.memory_modules.iter().any(|m| any_cjk(m))
+            || self.specs.storage_drives.iter().any(|d| any_cjk(d))
+            || self.fan_cfg.channels.iter().any(|c| any_cjk(&c.name))
+            || any_cjk(&self.log_tail_cache)
+            || self.devices.iter().any(|d| any_cjk(d.display_name()))
     }
 
     fn request_redraw(&self) {
@@ -931,6 +1271,7 @@ impl App {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        self.poll_daemon_if_active(now);
         self.try_reconnect();
 
         let mut next = self.collector.sample();
@@ -946,9 +1287,12 @@ impl App {
             .as_secs_f32()
             .clamp(0.05, 5.0);
         self.last_fan_tick = now;
-        self.fan_states =
-            self.fan_controller
-                .update(&self.fan_cfg, self.snap.cpu_temp_c, &self.snap.fans, dt_secs);
+        self.fan_states = self.fan_controller.update(
+            &self.fan_cfg,
+            self.snap.cpu_temp_c,
+            &self.snap.fans,
+            dt_secs,
+        );
 
         let fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
         let rot = Duration::from_secs(self.cfg.rotate_interval.secs());
@@ -1003,7 +1347,7 @@ impl App {
             }
             TrayEvent::CycleMode => {
                 let _ = ipc::apply_action_command(&mut self.cfg, "NEXT_MODE");
-                self.cycle_mode = self.cfg.mode;
+                self.cycle_mode = initial_cycle_mode(&self.cfg);
                 self.alt_phase = false;
                 self.last_rotate = Instant::now();
                 logger::log_info(&format!(
@@ -1011,6 +1355,7 @@ impl App {
                     self.cfg.mode.as_str(),
                     self.cfg.auto_cycle
                 ));
+                self.auto_save_config();
                 self.notify_daemon_if_active();
                 self.push_packet();
                 self.request_redraw();
@@ -1063,24 +1408,35 @@ impl App {
     fn rescan_devices(&mut self) {
         self.devices = list_devices();
         if self.devices.is_empty() {
-            self.cfg.device_serial.clear();
             self.selected_dev_idx = 0;
             if !self.demo_mode {
                 self.conn = ConnectionMode::None("no device found".to_string());
             }
             logger::log_warn("rescan: no USB HID devices found");
         } else {
-            self.selected_dev_idx = self.selected_dev_idx.min(self.devices.len() - 1);
+            self.selected_dev_idx = if !self.cfg.device_serial.is_empty() {
+                self.devices
+                    .iter()
+                    .position(|d| d.serial == self.cfg.device_serial)
+                    .unwrap_or_else(|| self.selected_dev_idx.min(self.devices.len() - 1))
+            } else {
+                self.selected_dev_idx.min(self.devices.len() - 1)
+            };
             if !self.demo_mode {
-                let (c, _) = connect_backend(&self.cfg, &self.devices);
+                let (c, _) = connect_backend(&mut self.cfg, &self.devices);
                 self.conn = c;
+                self.last_daemon_poll = Instant::now();
             }
         }
     }
 
     fn handle_action(&mut self, action: Action) {
-        if self.editing_fan.is_some() && !matches!(action, Action::StartRenameFan(_)) {
-            self.commit_fan_rename();
+        if let Some(editing_idx) = self.editing_fan {
+            let same_fan_rename =
+                matches!(action, Action::StartRenameFan(idx) if idx == editing_idx);
+            if !same_fan_rename {
+                self.commit_fan_rename();
+            }
         }
         let mut sync_hw = false;
         let mut save_cfg = false;
@@ -1089,52 +1445,63 @@ impl App {
             Action::SelectPage(page) => {
                 self.active_page = page;
                 self.hovered = None;
+                self.hovered_fan_pt = None;
+                self.hovered_fan_slider = None;
                 if page == Page::Settings {
                     self.refresh_log_tail();
                 }
             }
             Action::OpenDeviceDetail(idx) => {
-                if !self.devices.is_empty() && idx < self.devices.len() {
+                if !self.demo_mode && idx < self.devices.len() {
                     self.selected_dev_idx = idx;
                     self.cfg.device_serial = self.devices[idx].serial.clone();
-                    if !self.demo_mode {
-                        let (c, _) = connect_backend(&self.cfg, &self.devices);
-                        self.conn = c;
-                    }
+                    let (c, _) = connect_backend(&mut self.cfg, &self.devices);
+                    self.conn = c;
+                    self.last_daemon_poll = Instant::now();
                     save_cfg = true;
                     sync_hw = true;
                 }
                 self.active_page = Page::DeviceDetail;
                 self.hovered = None;
+                self.hovered_fan_pt = None;
+                self.hovered_fan_slider = None;
             }
             Action::RescanDevices => {
                 self.rescan_devices();
                 sync_hw = true;
             }
             Action::CycleDevice => {
+                if self.demo_mode {
+                    return;
+                }
                 self.devices = list_devices();
                 if self.devices.is_empty() {
-                    self.cfg.device_serial.clear();
                     self.selected_dev_idx = 0;
                     self.conn = ConnectionMode::None("no device found".to_string());
                     logger::log_warn("rescan: no USB HID devices found");
                 } else {
                     self.selected_dev_idx = (self.selected_dev_idx + 1) % self.devices.len();
                     self.cfg.device_serial = self.devices[self.selected_dev_idx].serial.clone();
-                    if !self.demo_mode {
-                        let (c, _) = connect_backend(&self.cfg, &self.devices);
-                        self.conn = c;
-                    }
+                    let (c, _) = connect_backend(&mut self.cfg, &self.devices);
+                    self.conn = c;
+                    self.last_daemon_poll = Instant::now();
+                    save_cfg = true;
                 }
                 sync_hw = true;
             }
             Action::CycleTheme => {
                 self.cfg.theme = self.cfg.theme.toggled();
+                if self.cfg.theme == Theme::System {
+                    self.cached_sys_dark = platform::system_prefers_dark();
+                    self.last_theme_check = Instant::now();
+                }
                 save_cfg = true;
             }
             Action::ToggleCompact => {
                 self.cfg.compact_mode = !self.cfg.compact_mode;
                 self.hovered = None;
+                self.hovered_fan_pt = None;
+                self.hovered_fan_slider = None;
                 self.apply_window_mode();
                 save_cfg = true;
             }
@@ -1166,12 +1533,12 @@ impl App {
             }
             Action::ToggleAutoCycle => {
                 self.cfg.auto_cycle = !self.cfg.auto_cycle;
-                self.cycle_mode = if self.cfg.auto_cycle && !self.cfg.is_cycle_enabled(self.cfg.mode)
-                {
-                    self.cfg.next_cycle_mode(self.cfg.mode)
-                } else {
-                    self.cfg.mode
-                };
+                self.cycle_mode =
+                    if self.cfg.auto_cycle && !self.cfg.is_cycle_enabled(self.cfg.mode) {
+                        self.cfg.next_cycle_mode(self.cfg.mode)
+                    } else {
+                        self.cfg.mode
+                    };
                 self.alt_phase = false;
                 self.last_rotate = Instant::now();
                 logger::log_info(&format!("auto cycle -> {}", self.cfg.auto_cycle));
@@ -1236,6 +1603,8 @@ impl App {
             Action::ToggleMotherboardControl => {
                 self.fans_session_unlock_override = false;
                 self.fan_cfg.motherboard_control = !self.fan_cfg.motherboard_control;
+                self.hovered_fan_pt = None;
+                self.hovered_fan_slider = None;
                 if self.fan_cfg.motherboard_control {
                     self.fan_controller.restore_motherboard_control();
                     logger::log_info("fan control: restored motherboard/BIOS control");
@@ -1351,11 +1720,23 @@ impl App {
             }
             Action::SetTheme(theme) => {
                 self.cfg.theme = theme;
+                if theme == Theme::System {
+                    self.cached_sys_dark = platform::system_prefers_dark();
+                    self.last_theme_check = Instant::now();
+                }
                 save_cfg = true;
             }
             Action::SetLanguage(lang) => {
+                let prev_resolved = resolve_lang(self.cfg.language);
                 self.cfg.language = lang;
-                platform::update_tray_labels(tray_labels_for(resolve_lang(lang)));
+                let next_resolved = resolve_lang(lang);
+                platform::update_tray_labels(tray_labels_for(next_resolved));
+                if prev_resolved == ResolvedLang::Zh
+                    && next_resolved != ResolvedLang::Zh
+                    && !self.has_visible_cjk_dynamic_text()
+                {
+                    self.text.unload_cjk_if_unused();
+                }
                 save_cfg = true;
             }
             Action::ToggleDemo => {
@@ -1377,10 +1758,13 @@ impl App {
                     &self.snap.fans,
                     0.25,
                 );
-                if !self.demo_mode {
+                if self.demo_mode {
+                    self.conn = ConnectionMode::None("demo mode".to_string());
+                } else {
                     self.devices = list_devices();
-                    let (c, _) = connect_backend(&self.cfg, &self.devices);
+                    let (c, _) = connect_backend(&mut self.cfg, &self.devices);
                     self.conn = c;
+                    self.last_daemon_poll = Instant::now();
                 }
                 logger::log_info(&format!("demo mode -> {}", self.demo_mode));
                 sync_hw = true;
@@ -1422,9 +1806,11 @@ impl App {
             }
             #[cfg(target_os = "windows")]
             Action::RunAsAdmin => {
-                if platform::relaunch_elevated("") {
+                let args = format_relaunch_args(std::env::args().skip(1));
+                if platform::relaunch_elevated(&args) {
                     logger::log_info("relaunched elevated");
                     self.fan_controller.restore_motherboard_control();
+                    let _ = self.tray.take();
                     std::process::exit(0);
                 }
             }
@@ -1448,29 +1834,47 @@ impl App {
         let Some(ch) = self.fan_cfg.channels.get_mut(self.selected_fan_idx) else {
             return;
         };
+        let mut changed = false;
         match drag {
             DragState::CurvePoint(pt_idx) => {
                 let mut curve = ch.active_curve();
                 let candidate = screen_to_curve_point(px, py, ox, oy, scale);
                 let clamped = clamp_curve_point_ordered(&curve, pt_idx, candidate);
-                curve[pt_idx] = clamped;
-                ch.custom_curve = curve;
-                ch.preset = FanPreset::Custom;
-                ch.synced = false;
+                if clamped != curve[pt_idx] {
+                    curve[pt_idx] = clamped;
+                    ch.custom_curve = curve;
+                    ch.preset = FanPreset::Custom;
+                    ch.synced = false;
+                    changed = true;
+                }
             }
             DragState::SliderRampUp => {
-                ch.ramp_up = screen_x_to_step(px, ox, scale);
-                ch.synced = false;
+                let next_step = screen_x_to_step(px, ox, scale);
+                if next_step != ch.ramp_up {
+                    ch.ramp_up = next_step;
+                    ch.synced = false;
+                    changed = true;
+                }
             }
             DragState::SliderRampDown => {
-                ch.ramp_down = screen_x_to_step(px, ox, scale);
-                ch.synced = false;
+                let next_step = screen_x_to_step(px, ox, scale);
+                if next_step != ch.ramp_down {
+                    ch.ramp_down = next_step;
+                    ch.synced = false;
+                    changed = true;
+                }
             }
         }
-        self.fan_states =
-            self.fan_controller
-                .update(&self.fan_cfg, self.snap.cpu_temp_c, &self.snap.fans, 0.1);
-        self.request_redraw();
+        if changed {
+            self.drag_dirty = true;
+            self.fan_states = self.fan_controller.update(
+                &self.fan_cfg,
+                self.snap.cpu_temp_c,
+                &self.snap.fans,
+                0.1,
+            );
+            self.request_redraw();
+        }
     }
 
     fn render(&mut self) {
@@ -1493,7 +1897,14 @@ impl App {
             self.surface = Some(surface);
             return;
         };
-        let _ = surface.resize(w, h);
+        if self.last_surface_size != Some((w.get(), h.get())) {
+            if let Err(e) = surface.resize(w, h) {
+                logger::log_warn(&format!("surface.resize({w}x{h}) failed: {e}"));
+                self.surface = Some(surface);
+                return;
+            }
+            self.last_surface_size = Some((w.get(), h.get()));
+        }
         let Ok(mut buffer) = surface.buffer_mut() else {
             self.surface = Some(surface);
             return;
@@ -1501,6 +1912,10 @@ impl App {
 
         let uw = w.get() as usize;
         let uh = h.get() as usize;
+        if !uw.checked_mul(uh).is_some_and(|n| buffer.len() >= n) {
+            self.surface = Some(surface);
+            return;
+        }
         let scale = (uw as f32 / logical_w as f32)
             .min(uh as f32 / logical_h as f32)
             .max(0.5);
@@ -1510,9 +1925,19 @@ impl App {
         let ox = ((uw as i32) - si(logical_w)) / 2;
         let oy = ((uh as i32) - si(logical_h)) / 2;
         self.last_xform = (ox, oy, scale);
-        let r = |x: i32, y: i32, rw: i32, rh: i32| Rect::new(ox + si(x), oy + si(y), si(rw), si(rh));
+        let r =
+            |x: i32, y: i32, rw: i32, rh: i32| Rect::new(ox + si(x), oy + si(y), si(rw), si(rh));
 
-        let p = Palette::for_theme(self.cfg.theme, platform::system_prefers_dark());
+        let sys_dark = if self.cfg.theme == Theme::System {
+            if self.last_theme_check.elapsed() >= Duration::from_secs(2) {
+                self.cached_sys_dark = platform::system_prefers_dark();
+                self.last_theme_check = Instant::now();
+            }
+            self.cached_sys_dark
+        } else {
+            self.cached_sys_dark
+        };
+        let p = Palette::for_theme(self.cfg.theme, sys_dark);
         let mut fb = Canvas::new(&mut buffer, uw, uh);
         fb.clear(p.bg);
         self.hits.clear();
@@ -1575,18 +2000,14 @@ impl App {
             sf(16.0),
             p.text,
         );
-        let pin_active = self.cfg.always_on_top || self.cfg.compact_mode;
+        let pin_active = self.cfg.always_on_top;
         views::draw_chip_action(
             &mut self.text,
             &mut self.hits,
             self.hovered,
             fb,
             r(178, 12, 70, 28),
-            if self.cfg.always_on_top {
-                s.btn_pinned
-            } else {
-                s.btn_pin
-            },
+            if pin_active { s.btn_pinned } else { s.btn_pin },
             pin_active,
             Action::TogglePin,
             p,
@@ -1724,6 +2145,7 @@ impl App {
             discovered_fans: &discovered_fans,
             storage_scroll: self.storage_scroll,
             specs_scroll: self.specs_scroll,
+            devices_scroll: self.devices_scroll,
             settings_scroll: self.settings_scroll,
             fan_strip_scroll: self.fan_strip_scroll,
             hovered: self.hovered,
@@ -1746,13 +2168,8 @@ impl App {
                 &sf,
                 &mut scrolls,
             ),
-            Page::Specs => {
-                render_specs(&mut self.text, fb, &ctx, p, s, &r, &si, &sf, &mut scrolls)
-            }
-            Page::Devices => {
-                render_devices(&mut self.text, &mut self.hits, fb, &ctx, p, s, &r, &si, &sf)
-            }
-            Page::DeviceDetail => render_device_detail(
+            Page::Specs => render_specs(&mut self.text, fb, &ctx, p, s, &r, &si, &sf, &mut scrolls),
+            Page::Devices => render_devices(
                 &mut self.text,
                 &mut self.hits,
                 fb,
@@ -1762,7 +2179,11 @@ impl App {
                 &r,
                 &si,
                 &sf,
+                &mut scrolls,
             ),
+            Page::DeviceDetail => {
+                render_device_detail(&mut self.text, &mut self.hits, fb, &ctx, p, s, &r, &si, &sf)
+            }
             Page::Fans => render_fans(
                 &mut self.text,
                 &mut self.hits,
@@ -1911,7 +2332,11 @@ impl App {
 
         // ---- Left Icon Navigation Rail (60px) ----
         fill_rect(fb, r(0, HEADER_H, RAIL_W, BASE_H - HEADER_H), p.card);
-        fill_rect(fb, r(RAIL_W - 1, HEADER_H, 1, BASE_H - HEADER_H), p.card_border);
+        fill_rect(
+            fb,
+            r(RAIL_W - 1, HEADER_H, 1, BASE_H - HEADER_H),
+            p.card_border,
+        );
 
         let nav_items: [(Page, VectorIcon, i32); 5] = [
             (Page::Dashboard, VectorIcon::NavDashboard, 64),
@@ -2044,7 +2469,11 @@ impl App {
                     )
                 }
                 ConnectionMode::None(reason) => {
-                    format!("{}: {reason}  •  v{}", s.status_hid_note, env!("CARGO_PKG_VERSION"))
+                    format!(
+                        "{}: {reason}  •  v{}",
+                        s.status_hid_note,
+                        env!("CARGO_PKG_VERSION")
+                    )
                 }
             };
             let st_disp = truncate_to_width(&mut self.text, &status, sf(960.0), sf(10.2));
@@ -2061,12 +2490,7 @@ impl App {
         // Floating tooltip next to hovered nav icon (drawn last on top of everything)
         if let Some((tip, ty)) = hovered_rail_tip {
             let tw = self.text.measure(tip, sf(11.5)) + sf(18.0);
-            let tr = Rect::new(
-                ox + si(RAIL_W + 6),
-                oy + si(ty),
-                tw.round() as i32,
-                si(26),
-            );
+            let tr = Rect::new(ox + si(RAIL_W + 6), oy + si(ty), tw.round() as i32, si(26));
             fb.fill_rounded_rect(tr, sf(5.0), p.panel_bg, Some(p.card_border));
             self.text.draw(
                 fb,
@@ -2143,7 +2567,11 @@ impl App {
         };
         let lit = if on { p.panel_text } else { p.seg_dim };
         let accent_lit = if on {
-            if p.is_dark { p.accent_bright } else { p.accent }
+            if p.is_dark {
+                p.accent_bright
+            } else {
+                p.accent
+            }
         } else {
             p.seg_dim
         };
@@ -2316,7 +2744,9 @@ impl App {
         } else {
             self.snap.fan_rpm(&self.cfg.fan_sensor)
         };
-        let show_fan = (self.alt_phase && fan_rpm > 0) || eff_mode == DisplayMode::Psu;
+        let show_fan = is_ch_family
+            && ((disp_mode == DisplayMode::Cpu && self.alt_phase && fan_rpm > 0)
+                || disp_mode == DisplayMode::Psu);
         if show_fan {
             fb.draw_7seg_number(
                 ox + si(px + 30),
@@ -2448,9 +2878,12 @@ impl App {
     }
 }
 
-fn connect_backend(cfg: &Config, devices: &[DeviceInfo]) -> (ConnectionMode, bool) {
-    if ipc::send_command("GET").is_some() {
-        return (ConnectionMode::Daemon, false);
+fn connect_backend(cfg: &mut Config, devices: &[DeviceInfo]) -> (ConnectionMode, bool) {
+    if let Some(reply) = ipc::send_command("GET") {
+        if reply.trim_start().starts_with("OK ") {
+            apply_ipc_state_reply(cfg, &reply);
+            return (ConnectionMode::Daemon, false);
+        }
     }
     match HidDeviceHandle::open_matching(&cfg.device_serial, None) {
         Ok(mut dev) => {
@@ -2480,7 +2913,12 @@ impl ApplicationHandler<TrayEvent> for App {
         }
         let icon = Icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
         let (init_w, init_h, min_w, min_h) = if self.cfg.compact_mode {
-            (COMPACT_W as f64, COMPACT_H as f64, COMPACT_MIN_W, COMPACT_MIN_H)
+            (
+                COMPACT_W as f64,
+                COMPACT_H as f64,
+                COMPACT_MIN_W,
+                COMPACT_MIN_H,
+            )
         } else {
             (BASE_W as f64, BASE_H as f64, FULL_MIN_W, FULL_MIN_H)
         };
@@ -2496,6 +2934,7 @@ impl ApplicationHandler<TrayEvent> for App {
         self.window = Some(window.clone());
         self.context = Some(context);
         self.surface = Some(surface);
+        self.last_surface_size = None;
         self.apply_window_level();
         if self.window_visible {
             window.request_redraw();
@@ -2528,9 +2967,38 @@ impl ApplicationHandler<TrayEvent> for App {
                     return;
                 }
                 let next_hover = self.hits.find(position.x as i32, position.y as i32);
-                let fan_hover_change = self.active_page == Page::Fans && !self.fan_cfg.motherboard_control;
+                let (next_pt, next_slider) = if !self.cfg.compact_mode
+                    && self.active_page == Page::Fans
+                    && !self.fan_cfg.motherboard_control
+                {
+                    let (ox, oy, scale) = self.last_xform;
+                    let pt = self
+                        .fan_cfg
+                        .channels
+                        .get(self.selected_fan_idx)
+                        .and_then(|ch| {
+                            let curve = ch.active_curve();
+                            hit_test_curve_point(
+                                &curve,
+                                position.x as f32,
+                                position.y as f32,
+                                ox,
+                                oy,
+                                scale,
+                            )
+                        });
+                    let sl =
+                        hit_test_smooth_slider(position.x as f32, position.y as f32, ox, oy, scale);
+                    (pt, sl)
+                } else {
+                    (None, None)
+                };
+                let fan_hover_change =
+                    next_pt != self.hovered_fan_pt || next_slider != self.hovered_fan_slider;
                 if next_hover != self.hovered || fan_hover_change {
                     self.hovered = next_hover;
+                    self.hovered_fan_pt = next_pt;
+                    self.hovered_fan_slider = next_slider;
                     self.request_redraw();
                 }
             }
@@ -2553,7 +3021,8 @@ impl ApplicationHandler<TrayEvent> for App {
                                 self.commit_fan_rename();
                             }
                             self.drag_state = Some(DragState::CurvePoint(pt_idx));
-                            self.apply_drag(px, py);
+                            self.drag_dirty = false;
+                            self.request_redraw();
                             return;
                         }
                     }
@@ -2566,7 +3035,8 @@ impl ApplicationHandler<TrayEvent> for App {
                         } else {
                             DragState::SliderRampDown
                         });
-                        self.apply_drag(px, py);
+                        self.drag_dirty = false;
+                        self.request_redraw();
                         return;
                     }
                 }
@@ -2583,7 +3053,17 @@ impl ApplicationHandler<TrayEvent> for App {
                 ..
             } => {
                 if self.drag_state.take().is_some() {
-                    self.save_fan_config();
+                    if std::mem::take(&mut self.drag_dirty) {
+                        self.save_fan_config();
+                    }
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if self.drag_state.take().is_some() {
+                    if std::mem::take(&mut self.drag_dirty) {
+                        self.save_fan_config();
+                    }
                     self.request_redraw();
                 }
             }
@@ -2611,9 +3091,18 @@ impl ApplicationHandler<TrayEvent> for App {
                         }
                     }
                     Page::Specs => {
-                        let next = (self.specs_scroll - dy).clamp(0.0, self.scroll_bounds.specs_max);
+                        let next =
+                            (self.specs_scroll - dy).clamp(0.0, self.scroll_bounds.specs_max);
                         if (next - self.specs_scroll).abs() > 0.1 {
                             self.specs_scroll = next;
+                            self.request_redraw();
+                        }
+                    }
+                    Page::Devices => {
+                        let next =
+                            (self.devices_scroll - dy).clamp(0.0, self.scroll_bounds.devices_max);
+                        if (next - self.devices_scroll).abs() > 0.1 {
+                            self.devices_scroll = next;
                             self.request_redraw();
                         }
                     }
@@ -2813,10 +3302,98 @@ mod tests {
     #[test]
     fn truncate_to_width_handles_fit_and_overflow() {
         let mut tr = TextRenderer::load_system_font();
+        assert_eq!(truncate_to_width(&mut tr, "CPU", 0.0, 11.0), "");
+        assert_eq!(truncate_to_width(&mut tr, "CPU", -5.0, 11.0), "");
         assert_eq!(truncate_to_width(&mut tr, "CPU", 100.0, 11.0), "CPU");
         let long = "this_is_a_very_long_file_path_that_must_be_ellipsized_safely";
         let out = truncate_to_width(&mut tr, long, 80.0, 11.0);
         assert!(out.ends_with("..."));
         assert!(tr.measure(&out, 11.0) <= 80.5);
+    }
+
+    #[test]
+    fn cli_preserves_valid_values_and_skips_flag_as_value() {
+        let cli = parse_cli_args(
+            [
+                "--theme",
+                "light",
+                "--theme",
+                "--demo",
+                "--lang=ru",
+                "--lang=bogus",
+                "--page",
+                "fans",
+                "--page=invalid",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert_eq!(cli.theme, Some(Theme::Light));
+        assert!(cli.force_demo);
+        assert_eq!(cli.lang, Some(Language::Ru));
+        assert_eq!(cli.page, Some(Page::Fans));
+    }
+
+    #[test]
+    fn ipc_codec_and_state_reply_adoption() {
+        let raw = "nct/fan 1%\t\n\r";
+        let enc = encode_ipc_value(raw);
+        assert_eq!(enc, "nct/fan%201%25%09%0A%0D");
+        assert_eq!(decode_ipc_value(&enc), raw);
+
+        let mut cfg = Config::default();
+        let reply = "OK screen_on=0 mode=gpu auto_cycle=0 unit=f rotate_secs=7 poll_ms=500 fan_sensor=nct%2Ffan%201%25 psu_rated_w=850 warn_temp_c=300 crit_temp_c=80 hide_to_tray=0 high_priority=1";
+        assert!(apply_ipc_state_reply(&mut cfg, reply));
+        assert!(!cfg.screen_on);
+        assert_eq!(cfg.mode, DisplayMode::Gpu);
+        assert!(!cfg.auto_cycle);
+        assert_eq!(cfg.unit, TempUnit::Fahrenheit);
+        assert_eq!(cfg.rotate_interval, RotateInterval::SevenSec);
+        assert_eq!(cfg.poll_ms, 500);
+        assert_eq!(cfg.fan_sensor, "nct/fan 1%");
+        assert_eq!(cfg.psu_rated_w, 850);
+        assert_eq!(cfg.warn_temp_c, 110);
+        assert_eq!(cfg.crit_temp_c, 110);
+        assert!(!cfg.hide_to_tray);
+        assert!(cfg.high_priority);
+    }
+
+    #[test]
+    fn tx_summary_omits_chk_for_ak_classic_and_initial_cycle_mode_respects_filter() {
+        let mut pkt = [0u8; 64];
+        pkt[0] = 0x10;
+        pkt[1] = 0x13;
+        assert!(!format_tx_summary(&pkt, 11).contains("chk="));
+        pkt[1] = 0x68;
+        pkt[40] = 0x93;
+        assert!(format_tx_summary(&pkt, 42).contains("chk=0x93"));
+
+        let cfg = Config {
+            auto_cycle: true,
+            mode: DisplayMode::Cpu,
+            cycle_cpu: false,
+            cycle_gpu: true,
+            cycle_psu: false,
+            ..Config::default()
+        };
+        assert_eq!(initial_cycle_mode(&cfg), DisplayMode::Gpu);
+    }
+
+    #[test]
+    fn relaunch_args_strip_minimized_and_quote_safely() {
+        let out = format_relaunch_args(
+            [
+                "--minimized",
+                "--tray",
+                "--theme",
+                "dark",
+                "--page",
+                "fans mode",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert_eq!(out, "--theme dark --page \"fans mode\"");
+        assert_eq!(quote_win32_arg(r#"a\b"c\"#), r#""a\b\"c\\""#);
     }
 }

@@ -48,6 +48,7 @@ pub const FAN_SLIDER_DOWN_Y: i32 = 600;
 pub const STORAGE_CARD_RECT: Rect = Rect::new(408, 382, 304, 266);
 pub const STORAGE_VP_RECT: Rect = Rect::new(424, 496, 268, 138);
 pub const SPECS_VP_RECT: Rect = Rect::new(112, 134, 892, 504);
+pub const DEVICES_VP_RECT: Rect = Rect::new(84, 140, 952, 504);
 pub const SETTINGS_VP_RECT: Rect = Rect::new(108, 88, 900, 548);
 pub const FAN_STRIP_VP_RECT: Rect = Rect::new(92, 166, 936, 94);
 
@@ -87,6 +88,7 @@ pub struct ViewContext<'a> {
     pub discovered_fans: &'a [(String, String)],
     pub storage_scroll: f32,
     pub specs_scroll: f32,
+    pub devices_scroll: f32,
     pub settings_scroll: f32,
     pub fan_strip_scroll: f32,
     pub hovered: Option<Action>,
@@ -101,6 +103,7 @@ pub struct ViewContext<'a> {
 pub struct ScrollBounds {
     pub storage_max: f32,
     pub specs_max: f32,
+    pub devices_max: f32,
     pub settings_max: f32,
     pub fan_strip_max: f32,
 }
@@ -153,12 +156,7 @@ pub fn mb_to_gb_rounded(mb: u64) -> u64 {
 }
 
 /// Convert a `(temp_c, pwm_pct)` point into screen pixel coordinates inside the fan chart plot.
-pub fn curve_point_to_screen(
-    pt: CurvePoint,
-    ox: i32,
-    oy: i32,
-    scale: f32,
-) -> (f32, f32) {
+pub fn curve_point_to_screen(pt: CurvePoint, ox: i32, oy: i32, scale: f32) -> (f32, f32) {
     let tx = (pt.temp_c.min(100) as f32) / 100.0;
     let py = (pt.pwm_pct.min(100) as f32) / 100.0;
     let x = ox as f32 + (FAN_CHART_PLOT_X as f32 + tx * FAN_CHART_PLOT_W as f32) * scale;
@@ -167,13 +165,7 @@ pub fn curve_point_to_screen(
 }
 
 /// Convert screen pixel coordinates back into a clamped `(temp_c, pwm_pct)` curve point.
-pub fn screen_to_curve_point(
-    px: f32,
-    py: f32,
-    ox: i32,
-    oy: i32,
-    scale: f32,
-) -> CurvePoint {
+pub fn screen_to_curve_point(px: f32, py: f32, ox: i32, oy: i32, scale: f32) -> CurvePoint {
     let s = scale.max(0.1);
     let lx = (px - ox as f32) / s - FAN_CHART_PLOT_X as f32;
     let ly = (py - oy as f32) / s - FAN_CHART_PLOT_Y as f32;
@@ -183,7 +175,11 @@ pub fn screen_to_curve_point(
 }
 
 /// Clamp a dragged control point so its temperature stays ordered between adjacent points.
-pub fn clamp_curve_point_ordered(curve: &[CurvePoint; 5], idx: usize, candidate: CurvePoint) -> CurvePoint {
+pub fn clamp_curve_point_ordered(
+    curve: &[CurvePoint; 5],
+    idx: usize,
+    candidate: CurvePoint,
+) -> CurvePoint {
     let min_t = if idx == 0 {
         0
     } else {
@@ -204,7 +200,8 @@ pub fn clamp_curve_point_ordered(curve: &[CurvePoint; 5], idx: usize, candidate:
 pub fn screen_x_to_step(px: f32, ox: i32, scale: f32) -> u8 {
     let s = scale.max(0.1);
     let lx = (px - ox as f32) / s;
-    let frac = ((lx - FAN_SLIDER_X0 as f32) / (FAN_SLIDER_X1 - FAN_SLIDER_X0) as f32).clamp(0.0, 1.0);
+    let frac =
+        ((lx - FAN_SLIDER_X0 as f32) / (FAN_SLIDER_X1 - FAN_SLIDER_X0) as f32).clamp(0.0, 1.0);
     (frac * 4.0).round() as u8
 }
 
@@ -514,13 +511,7 @@ fn draw_outline_btn(
     }
 }
 
-fn draw_scrollbar(
-    fb: &mut Canvas<'_>,
-    track: Rect,
-    scroll: f32,
-    max_scroll: f32,
-    p: &Palette,
-) {
+fn draw_scrollbar(fb: &mut Canvas<'_>, track: Rect, scroll: f32, max_scroll: f32, p: &Palette) {
     if max_scroll <= 1.0 || track.h <= 16 {
         return;
     }
@@ -532,7 +523,12 @@ fn draw_scrollbar(
     let thumb_h = ((track.h as f32) * ratio).round().max(18.0) as i32;
     let frac = (scroll / max_scroll).clamp(0.0, 1.0);
     let thumb_y = track.y + ((track.h - thumb_h) as f32 * frac).round() as i32;
-    fb.fill_rounded_rect(Rect::new(track.x, thumb_y, w, thumb_h), r, p.card_border, None);
+    fb.fill_rounded_rect(
+        Rect::new(track.x, thumb_y, w, thumb_h),
+        r,
+        p.card_border,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,14 +554,38 @@ fn draw_dual_arc_gauge(
     let inner_t = sf(5.5);
 
     // Track arcs
-    fb.draw_arc_ring(cx, cy, outer_r, outer_t, START_DEG, SWEEP_DEG, p.panel_track);
-    fb.draw_arc_ring(cx, cy, inner_r, inner_t, START_DEG, SWEEP_DEG, p.panel_track);
+    fb.draw_arc_ring(
+        cx,
+        cy,
+        outer_r,
+        outer_t,
+        START_DEG,
+        SWEEP_DEG,
+        p.panel_track,
+    );
+    fb.draw_arc_ring(
+        cx,
+        cy,
+        inner_r,
+        inner_t,
+        START_DEG,
+        SWEEP_DEG,
+        p.panel_track,
+    );
 
     // Outer arc: temperature 0..120 °C
     let temp_frac = (temp_c / 120.0).clamp(0.0, 1.0);
     let temp_col = temp_status_color(temp_c, warn_c, crit_c, p, p.accent);
     if temp_frac > 0.005 {
-        fb.draw_arc_ring(cx, cy, outer_r, outer_t, START_DEG, SWEEP_DEG * temp_frac, temp_col);
+        fb.draw_arc_ring(
+            cx,
+            cy,
+            outer_r,
+            outer_t,
+            START_DEG,
+            SWEEP_DEG * temp_frac,
+            temp_col,
+        );
     }
 
     // Critical temperature red radial tick mark on outer arc
@@ -937,7 +957,12 @@ pub fn render_dashboard(
     // Memory Card
     let mem_card = r(84, 382, 304, 266);
     fb.fill_rounded_rect(mem_card, sf(12.0), p.card, Some(p.card_border));
-    fb.draw_icon(VectorIcon::MemoryStick, r(106, 402, 22, 20), p.text, p.accent);
+    fb.draw_icon(
+        VectorIcon::MemoryStick,
+        r(106, 402, 22, 20),
+        p.text,
+        p.accent,
+    );
     let mem_title = truncate_to_width(text, s.dash_memory, sf(236.0), sf(14.5));
     text.draw(
         fb,
@@ -1048,14 +1073,16 @@ pub fn render_dashboard(
         );
     } else {
         for (i, d) in ctx.snap.disks.iter().enumerate() {
-            let dy_logical = STORAGE_VP_RECT.y + (i as i32) * disk_row_h - sto_scroll.round() as i32;
-            if dy_logical + 46 < STORAGE_VP_RECT.y || dy_logical > STORAGE_VP_RECT.y + STORAGE_VP_RECT.h {
+            let dy_logical =
+                STORAGE_VP_RECT.y + (i as i32) * disk_row_h - sto_scroll.round() as i32;
+            if dy_logical + 46 < STORAGE_VP_RECT.y
+                || dy_logical > STORAGE_VP_RECT.y + STORAGE_VP_RECT.h
+            {
                 continue;
             }
             let dlabel = if d.label.is_empty() {
                 format!("{} {}", s.dash_disk, i + 1)
-            } else if d.label.starts_with("Disk ") {
-                let idx_part = d.label.trim_start_matches("Disk ");
+            } else if let Some(idx_part) = d.label.strip_prefix("Disk ") {
                 format!("{} {}", s.dash_disk, idx_part)
             } else {
                 d.label.clone()
@@ -1115,7 +1142,12 @@ pub fn render_dashboard(
         sf(14.5),
         p.text,
     );
-    fb.draw_icon(VectorIcon::ArrowUpCircle, r(426, 434, 20, 20), p.text_dim, p.accent);
+    fb.draw_icon(
+        VectorIcon::ArrowUpCircle,
+        r(426, 434, 20, 20),
+        p.text_dim,
+        p.accent,
+    );
     text.draw(
         fb,
         (ctx.ox + si(454)) as f32,
@@ -1124,7 +1156,12 @@ pub fn render_dashboard(
         sf(13.5),
         p.text,
     );
-    fb.draw_icon(VectorIcon::ArrowDownCircle, r(426, 462, 20, 20), p.text_dim, p.accent);
+    fb.draw_icon(
+        VectorIcon::ArrowDownCircle,
+        r(426, 462, 20, 20),
+        p.text_dim,
+        p.accent,
+    );
     text.draw(
         fb,
         (ctx.ox + si(454)) as f32,
@@ -1149,7 +1186,12 @@ pub fn render_dashboard(
     // Network Card
     let net_card = r(732, 382, 304, 266);
     fb.fill_rounded_rect(net_card, sf(12.0), p.card, Some(p.card_border));
-    fb.draw_icon(VectorIcon::NetworkCloud, r(752, 400, 22, 22), p.text, p.accent);
+    fb.draw_icon(
+        VectorIcon::NetworkCloud,
+        r(752, 400, 22, 22),
+        p.text,
+        p.accent,
+    );
     let net_title = truncate_to_width(text, s.dash_network, sf(236.0), sf(14.5));
     text.draw(
         fb,
@@ -1160,7 +1202,12 @@ pub fn render_dashboard(
         p.text,
     );
 
-    fb.draw_icon(VectorIcon::ArrowUpCircle, r(752, 442, 22, 22), p.text_dim, p.accent);
+    fb.draw_icon(
+        VectorIcon::ArrowUpCircle,
+        r(752, 442, 22, 22),
+        p.text_dim,
+        p.accent,
+    );
     text.draw(
         fb,
         (ctx.ox + si(784)) as f32,
@@ -1169,7 +1216,12 @@ pub fn render_dashboard(
         sf(15.0),
         p.text,
     );
-    fb.draw_icon(VectorIcon::ArrowDownCircle, r(752, 484, 22, 22), p.text_dim, p.accent);
+    fb.draw_icon(
+        VectorIcon::ArrowDownCircle,
+        r(752, 484, 22, 22),
+        p.text_dim,
+        p.accent,
+    );
     text.draw(
         fb,
         (ctx.ox + si(784)) as f32,
@@ -1199,29 +1251,55 @@ pub fn render_specs(
     let card = r(84, 76, 952, 574);
     fb.fill_rounded_rect(card, sf(12.0), p.card, Some(p.card_border));
 
-    let single = |val: &str| -> Vec<String> {
-        if val.trim().is_empty() {
-            vec!["—".to_string()]
-        } else {
-            vec![val.to_string()]
-        }
-    };
-    let multi = |vals: &[String]| -> Vec<String> {
-        if vals.is_empty() {
-            vec!["—".to_string()]
-        } else {
-            vals.to_vec()
-        }
-    };
+    enum SpecLines<'a> {
+        Single(&'a str),
+        Multi(&'a [String]),
+    }
 
-    let sections: [(&str, Vec<String>); 7] = [
-        (s.specs_device_name, single(&ctx.specs.device_name)),
-        (s.specs_os, single(&ctx.specs.os_name)),
-        (s.specs_cpu, single(&ctx.specs.cpu_name)),
-        (s.specs_gpu, multi(&ctx.specs.gpus)),
-        (s.specs_motherboard, single(&ctx.specs.motherboard)),
-        (s.specs_memory, multi(&ctx.specs.memory_modules)),
-        (s.specs_storage, multi(&ctx.specs.storage_drives)),
+    impl SpecLines<'_> {
+        fn len(&self) -> usize {
+            match self {
+                Self::Single(_) => 1,
+                Self::Multi(vals) => vals.len().max(1),
+            }
+        }
+
+        fn for_each(&self, mut f: impl FnMut(&str)) {
+            match self {
+                Self::Single(val) => {
+                    if val.trim().is_empty() {
+                        f("—");
+                    } else {
+                        f(val);
+                    }
+                }
+                Self::Multi(vals) => {
+                    if vals.is_empty() {
+                        f("—");
+                    } else {
+                        for val in *vals {
+                            f(val.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sections: [(&str, SpecLines<'_>); 7] = [
+        (
+            s.specs_device_name,
+            SpecLines::Single(&ctx.specs.device_name),
+        ),
+        (s.specs_os, SpecLines::Single(&ctx.specs.os_name)),
+        (s.specs_cpu, SpecLines::Single(&ctx.specs.cpu_name)),
+        (s.specs_gpu, SpecLines::Multi(&ctx.specs.gpus)),
+        (
+            s.specs_motherboard,
+            SpecLines::Single(&ctx.specs.motherboard),
+        ),
+        (s.specs_memory, SpecLines::Multi(&ctx.specs.memory_modules)),
+        (s.specs_storage, SpecLines::Multi(&ctx.specs.storage_drives)),
     ];
 
     let mut total_h = 6i32;
@@ -1245,7 +1323,7 @@ pub fn render_specs(
             );
         }
         cur_y += 20;
-        for line in lines {
+        lines.for_each(|line| {
             if cur_y + 16 >= SPECS_VP_RECT.y - 4 && cur_y <= SPECS_VP_RECT.y + SPECS_VP_RECT.h + 4 {
                 let ld = truncate_to_width(text, line, sf(840.0), sf(12.5));
                 text.draw(
@@ -1258,7 +1336,7 @@ pub fn render_specs(
                 );
             }
             cur_y += 19;
-        }
+        });
         cur_y += 14;
     }
 
@@ -1308,44 +1386,8 @@ pub fn render_devices(
     r: &impl Fn(i32, i32, i32, i32) -> Rect,
     si: &impl Fn(i32) -> i32,
     sf: &impl Fn(f32) -> f32,
+    scrolls: &mut ScrollBounds,
 ) {
-    let title = truncate_to_width(text, s.devices_title, sf(520.0), sf(23.0));
-    text.draw(
-        fb,
-        (ctx.ox + si(88)) as f32,
-        (ctx.oy + si(84)) as f32,
-        &title,
-        sf(23.0),
-        p.text,
-    );
-
-    draw_chip_action(
-        text,
-        hits,
-        ctx.hovered,
-        fb,
-        r(806, 84, 122, 32),
-        s.devices_rescan,
-        false,
-        Action::RescanDevices,
-        p,
-        sf,
-        None,
-    );
-    draw_chip_action(
-        text,
-        hits,
-        ctx.hovered,
-        fb,
-        r(938, 84, 98, 32),
-        if ctx.demo_mode { s.mode_demo } else { s.mode_live },
-        ctx.demo_mode,
-        Action::ToggleDemo,
-        p,
-        sf,
-        None,
-    );
-
     // Build visible catalog cards: real devices if connected, else simulated CH270-DIGITAL in demo mode.
     struct CatalogItem<'a> {
         idx: usize,
@@ -1371,9 +1413,54 @@ pub fn render_devices(
     };
 
     if items.is_empty() {
+        scrolls.devices_max = 0.0;
+        let title = truncate_to_width(text, s.devices_title, sf(520.0), sf(23.0));
+        text.draw(
+            fb,
+            (ctx.ox + si(88)) as f32,
+            (ctx.oy + si(84)) as f32,
+            &title,
+            sf(23.0),
+            p.text,
+        );
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(806, 84, 122, 32),
+            s.devices_rescan,
+            false,
+            Action::RescanDevices,
+            p,
+            sf,
+            None,
+        );
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(938, 84, 98, 32),
+            if ctx.demo_mode {
+                s.mode_demo
+            } else {
+                s.mode_live
+            },
+            ctx.demo_mode,
+            Action::ToggleDemo,
+            p,
+            sf,
+            None,
+        );
         let empty = r(84, 140, 952, 268);
         fb.fill_rounded_rect(empty, sf(12.0), p.card, Some(p.card_border));
-        fb.draw_icon(VectorIcon::NavDevices, r(530, 190, 60, 60), p.text_muted, p.accent);
+        fb.draw_icon(
+            VectorIcon::NavDevices,
+            r(530, 190, 60, 60),
+            p.text_muted,
+            p.accent,
+        );
         let msg = truncate_to_width(text, s.devices_not_found, sf(760.0), sf(15.5));
         let mw = text.measure(&msg, sf(15.5));
         text.draw(
@@ -1415,13 +1502,30 @@ pub fn render_devices(
     }
 
     let unit_sym = ctx.cfg.unit.symbol();
-    let cpu_temp = convert_temp(ctx.snap.cpu_temp_c, ctx.cfg.unit).max(0.0).round() as u32;
+    let cpu_temp = convert_temp(ctx.snap.cpu_temp_c, ctx.cfg.unit)
+        .max(0.0)
+        .round() as u32;
     let cpu_ghz = ctx.snap.cpu_clock_mhz / 1000.0;
     let ram_pct = ctx.snap.ram_usage_pct.clamp(0.0, 100.0);
 
-    for (pos, item) in items.iter().take(3).enumerate() {
-        let cy = 140 + (pos as i32) * 168;
-        let card = r(84, cy, 952, 152);
+    let card_h = 152;
+    let row_step = 168;
+    let total_h = (items.len() as i32) * row_step - (row_step - card_h);
+    scrolls.devices_max = (total_h - DEVICES_VP_RECT.h).max(0) as f32;
+    let scroll = ctx.devices_scroll.clamp(0.0, scrolls.devices_max);
+    let vp = r(
+        DEVICES_VP_RECT.x,
+        DEVICES_VP_RECT.y,
+        DEVICES_VP_RECT.w,
+        DEVICES_VP_RECT.h,
+    );
+
+    for (pos, item) in items.iter().enumerate() {
+        let cy = DEVICES_VP_RECT.y + (pos as i32) * row_step - scroll.round() as i32;
+        if cy + card_h < DEVICES_VP_RECT.y - 4 || cy > DEVICES_VP_RECT.y + DEVICES_VP_RECT.h + 4 {
+            continue;
+        }
+        let card = r(84, cy, 952, card_h);
         let action = Action::OpenDeviceDetail(item.idx);
         let hov = ctx.hovered == Some(action);
         fb.fill_rounded_rect(
@@ -1533,8 +1637,73 @@ pub fn render_devices(
             if hov { p.accent } else { p.text_dim },
             p.accent,
         );
-        hits.push(card, action);
+        push_clipped_hit(hits, card, vp, action);
     }
+
+    // Mask top/bottom scroll overflow cleanly and draw header controls on top.
+    fill_rect(fb, r(80, HEADER_H, 960, DEVICES_VP_RECT.y - HEADER_H), p.bg);
+    fill_rect(
+        fb,
+        r(
+            80,
+            DEVICES_VP_RECT.y + DEVICES_VP_RECT.h,
+            960,
+            BASE_H - FOOTER_H - (DEVICES_VP_RECT.y + DEVICES_VP_RECT.h),
+        ),
+        p.bg,
+    );
+
+    let title = truncate_to_width(text, s.devices_title, sf(520.0), sf(23.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(88)) as f32,
+        (ctx.oy + si(84)) as f32,
+        &title,
+        sf(23.0),
+        p.text,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(806, 84, 122, 32),
+        s.devices_rescan,
+        false,
+        Action::RescanDevices,
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(938, 84, 98, 32),
+        if ctx.demo_mode {
+            s.mode_demo
+        } else {
+            s.mode_live
+        },
+        ctx.demo_mode,
+        Action::ToggleDemo,
+        p,
+        sf,
+        None,
+    );
+    draw_scrollbar(
+        fb,
+        Rect::new(
+            ctx.ox + si(1042),
+            ctx.oy + si(DEVICES_VP_RECT.y),
+            si(5).max(3),
+            si(DEVICES_VP_RECT.h),
+        ),
+        scroll,
+        scrolls.devices_max,
+        p,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,7 +1751,14 @@ pub fn render_device_detail(
     hits.push(back_rect, Action::SelectPage(Page::Devices));
 
     let slash_x = (ctx.ox + si(88)) as f32 + bw + sf(12.0);
-    text.draw(fb, slash_x, (ctx.oy + si(84)) as f32, "/", sf(22.0), p.text_muted);
+    text.draw(
+        fb,
+        slash_x,
+        (ctx.oy + si(84)) as f32,
+        "/",
+        sf(22.0),
+        p.text_muted,
+    );
     let name_x = slash_x + sf(20.0);
     let name_disp = truncate_to_width(
         text,
@@ -1590,7 +1766,14 @@ pub fn render_device_detail(
         ((ctx.ox + si(900)) as f32 - name_x).max(80.0),
         sf(22.0),
     );
-    text.draw(fb, name_x, (ctx.oy + si(84)) as f32, &name_disp, sf(22.0), p.text);
+    text.draw(
+        fb,
+        name_x,
+        (ctx.oy + si(84)) as f32,
+        &name_disp,
+        sf(22.0),
+        p.text,
+    );
 
     if ctx.saved_flash {
         let pill = r(898, 84, 138, 28);
@@ -1624,7 +1807,11 @@ pub fn render_device_detail(
     let on = ctx.effective_screen_on;
     let lit = if on { p.panel_text } else { p.seg_dim };
     let lit_accent = if on {
-        if p.is_dark { p.accent_bright } else { p.accent }
+        if p.is_dark {
+            p.accent_bright
+        } else {
+            p.accent
+        }
     } else {
         p.seg_dim
     };
@@ -1637,13 +1824,20 @@ pub fn render_device_detail(
             ctx.snap.cpu_clock_mhz,
             ctx.snap.fan_rpm(&ctx.cfg.fan_sensor) as u32,
         ),
-        DisplayMode::Gpu => (
-            ctx.snap.gpu_temp_c,
-            ctx.snap.gpu_power_w,
-            ctx.snap.gpu_usage_pct,
-            ctx.snap.gpu_clock_mhz,
-            ctx.snap.gpus.first().map(|g| g.fan_rpm).unwrap_or(0),
-        ),
+        DisplayMode::Gpu => {
+            let g = ctx
+                .snap
+                .gpus
+                .get(ctx.selected_gpu_idx)
+                .or_else(|| ctx.snap.gpus.first());
+            (
+                g.map(|g| g.temp_c).unwrap_or(ctx.snap.gpu_temp_c),
+                g.map(|g| g.power_w).unwrap_or(ctx.snap.gpu_power_w),
+                g.map(|g| g.usage_pct).unwrap_or(ctx.snap.gpu_usage_pct),
+                g.map(|g| g.clock_mhz).unwrap_or(ctx.snap.gpu_clock_mhz),
+                g.map(|g| g.fan_rpm).unwrap_or(0),
+            )
+        }
         DisplayMode::Psu => (
             ctx.snap.psu_temp_c,
             if ctx.snap.psu_power_w > 0.0 {
@@ -1659,7 +1853,13 @@ pub fn render_device_detail(
     let temp_col = if !on {
         p.seg_dim
     } else {
-        temp_status_color(temp_c, ctx.cfg.warn_temp_c, ctx.cfg.crit_temp_c, p, p.panel_text)
+        temp_status_color(
+            temp_c,
+            ctx.cfg.warn_temp_c,
+            ctx.cfg.crit_temp_c,
+            p,
+            p.panel_text,
+        )
     };
     let disp_temp = convert_temp(temp_c, ctx.cfg.unit).max(0.0).round() as u32;
 
@@ -1810,8 +2010,10 @@ pub fn render_device_detail(
         lit_accent,
     );
 
-    // FREQ / FAN
-    let show_fan = (ctx.alt_phase && fan_rpm > 0) || disp_mode == DisplayMode::Psu;
+    // FREQ / FAN (matches CH270 wire protocol: only CPU alt_phase or PSU displays RPM)
+    let show_fan = is_ch_family
+        && ((disp_mode == DisplayMode::Cpu && ctx.alt_phase && fan_rpm > 0)
+            || disp_mode == DisplayMode::Psu);
     text.draw(
         fb,
         (ctx.ox + si(682)) as f32,
@@ -2060,7 +2262,12 @@ pub fn render_device_detail(
     );
     fb.draw_icon(
         VectorIcon::ChevronDown,
-        Rect::new(fan_box.x + fan_box.w - si(26), fan_box.y + si(9), si(16), si(16)),
+        Rect::new(
+            fan_box.x + fan_box.w - si(26),
+            fan_box.y + si(9),
+            si(16),
+            si(16),
+        ),
         p.text_dim,
         p.accent,
     );
@@ -2100,7 +2307,12 @@ pub fn render_device_detail(
     );
     fb.draw_icon(
         VectorIcon::ChevronDown,
-        Rect::new(psu_box.x + psu_box.w - si(26), psu_box.y + si(9), si(16), si(16)),
+        Rect::new(
+            psu_box.x + psu_box.w - si(26),
+            psu_box.y + si(9),
+            si(16),
+            si(16),
+        ),
         p.text_dim,
         p.accent,
     );
@@ -2256,20 +2468,22 @@ pub fn render_fans(
 
     // Channel list
     let channels = &ctx.fan_cfg.channels;
-    let total_strip_w =
-        (channels.len() as i32) * (FAN_CARD_W + FAN_CARD_GAP) - FAN_CARD_GAP;
+    let total_strip_w = (channels.len() as i32) * (FAN_CARD_W + FAN_CARD_GAP) - FAN_CARD_GAP;
     scrolls.fan_strip_max = (total_strip_w - FAN_STRIP_VP_RECT.w).max(0) as f32;
     let strip_scroll = ctx.fan_strip_scroll.clamp(0.0, scrolls.fan_strip_max);
 
-    let sel_idx = ctx
-        .selected_fan_idx
-        .min(channels.len().saturating_sub(1));
+    let sel_idx = ctx.selected_fan_idx.min(channels.len().saturating_sub(1));
     let active_ch: FanChannelConfig = channels
         .get(sel_idx)
         .cloned()
         .unwrap_or_else(|| FanChannelConfig::default_for(0));
 
-    let strip_clip = r(FAN_STRIP_VP_RECT.x, strip_y, FAN_STRIP_VP_RECT.w, card_h + 4);
+    let strip_clip = r(
+        FAN_STRIP_VP_RECT.x,
+        strip_y,
+        FAN_STRIP_VP_RECT.w,
+        card_h + 4,
+    );
     for (pos, ch) in channels.iter().enumerate() {
         let cx = FAN_STRIP_VP_RECT.x + (pos as i32) * (FAN_CARD_W + FAN_CARD_GAP)
             - strip_scroll.round() as i32;
@@ -2363,7 +2577,11 @@ pub fn render_fans(
                 VectorIcon::EditPencil,
                 r(cx + 148, strip_y + (top_h - 16) / 2, 16, 16),
                 if edit_hov {
-                    if selected { p.panel_bg } else { p.accent }
+                    if selected {
+                        p.panel_bg
+                    } else {
+                        p.accent
+                    }
                 } else if selected {
                     p.on_accent
                 } else {
@@ -2399,7 +2617,8 @@ pub fn render_fans(
         let sync_y = strip_y + top_h + (footer_h - 26) / 2;
         let sync_r = r(cx + 88, sync_y, 80, 26);
         let sync_hov = ctx.hovered == Some(sync_act);
-        if selected || ch.synced {
+        let has_sync_btn = selected || ch.synced;
+        if has_sync_btn {
             fb.fill_rounded_rect(
                 sync_r,
                 sf(5.0),
@@ -2420,7 +2639,11 @@ pub fn render_fans(
             );
             let sl = truncate_to_width(
                 text,
-                if ch.synced { s.fans_synced } else { s.fans_sync },
+                if ch.synced {
+                    s.fans_synced
+                } else {
+                    s.fans_sync
+                },
                 sf(50.0),
                 sf(10.5),
             );
@@ -2439,11 +2662,43 @@ pub fn render_fans(
         if !locked {
             // Keep card selection outside edit/sync buttons so taps never fight each other.
             let card_sel_top = r(cx, strip_y, 142, top_h);
-            let card_sel_bot = r(cx, strip_y + top_h, 86, footer_h);
+            let card_sel_bot = r(
+                cx,
+                strip_y + top_h,
+                if has_sync_btn { 86 } else { FAN_CARD_W },
+                footer_h,
+            );
             push_clipped_hit(hits, card_sel_top, strip_clip, sel_act);
             push_clipped_hit(hits, card_sel_bot, strip_clip, sel_act);
         }
     }
+    // Mask scrolled fan strip overflow cleanly inside frame boundaries (matches Storage/Specs/Settings).
+    fill_rect(
+        fb,
+        r(
+            RAIL_W,
+            strip_y - 2,
+            FAN_STRIP_VP_RECT.x - RAIL_W,
+            card_h + 6,
+        ),
+        p.bg,
+    );
+    fill_rect(
+        fb,
+        Rect::new(
+            ctx.ox + si(FAN_STRIP_VP_RECT.x + FAN_STRIP_VP_RECT.w),
+            ctx.oy + si(strip_y - 2),
+            fb.width as i32,
+            si(card_h + 6),
+        ),
+        p.bg,
+    );
+    fb.stroke_rounded_rect(
+        body_rect,
+        sf(10.0),
+        sf(1.2).max(1.0),
+        if locked { p.amber } else { p.card_border },
+    );
 
     // Bottom Left Top Card: 5 Mode Presets (2x2 + 1)
     let mode_card = r(96, 272, 404, 198);
@@ -2643,7 +2898,16 @@ pub fn render_fans(
     // Current CPU temperature vertical dashed marker
     let cpu_t = ctx.snap.cpu_temp_c.clamp(0.0, 100.0);
     let cpu_x = px0 + (cpu_t / 100.0) * pw;
-    fb.draw_dashed_line_aa(cpu_x, py0, cpu_x, py0 + ph, sf(1.3).max(1.0), sf(5.0), sf(4.0), p.amber);
+    fb.draw_dashed_line_aa(
+        cpu_x,
+        py0,
+        cpu_x,
+        py0 + ph,
+        sf(1.3).max(1.0),
+        sf(5.0),
+        sf(4.0),
+        p.amber,
+    );
     let eval_pwm = evaluate_curve(&active_curve, cpu_t) as f32;
     let cpu_y = py0 + (1.0 - eval_pwm / 100.0) * ph;
     fb.fill_circle(cpu_x, cpu_y, sf(4.0), p.amber);
@@ -2684,7 +2948,12 @@ pub fn render_fans(
             let tx = (nx - tip_w * 0.5).clamp(px0 + sf(2.0), px0 + pw - tip_w - sf(2.0));
             let ty = (ny - sf(28.0)).max(py0 + sf(4.0));
             fb.fill_rounded_rect(
-                Rect::new(tx.round() as i32, ty.round() as i32, tip_w.round() as i32, si(20)),
+                Rect::new(
+                    tx.round() as i32,
+                    ty.round() as i32,
+                    tip_w.round() as i32,
+                    si(20),
+                ),
                 sf(4.0),
                 p.panel_bg,
                 Some(p.accent),
@@ -2714,14 +2983,23 @@ pub fn render_fans(
         fb.fill_rounded_rect(
             pill,
             sf(6.0),
-            if ctx.flash_mb_hint { p.amber } else { p.panel_bg },
+            if ctx.flash_mb_hint {
+                p.amber
+            } else {
+                p.panel_bg
+            },
             Some(if ctx.flash_mb_hint {
                 p.accent_bright
             } else {
                 p.card_border
             }),
         );
-        let disp = truncate_to_width(text, hint_txt, (pill_w as f32 - sf(20.0)).max(20.0), sf(12.0));
+        let disp = truncate_to_width(
+            text,
+            hint_txt,
+            (pill_w as f32 - sf(20.0)).max(20.0),
+            sf(12.0),
+        );
         let dw = text.measure(&disp, sf(12.0));
         text.draw(
             fb,
@@ -2786,9 +3064,23 @@ fn draw_smooth_slider(
         }
     }
 
-    text.draw(fb, x0 - sf(6.0), sy + sf(10.0), left_lbl, sf(11.0), p.text_muted);
+    text.draw(
+        fb,
+        x0 - sf(6.0),
+        sy + sf(10.0),
+        left_lbl,
+        sf(11.0),
+        p.text_muted,
+    );
     let rw = text.measure(right_lbl, sf(11.0));
-    text.draw(fb, x1 - rw + sf(6.0), sy + sf(10.0), right_lbl, sf(11.0), p.text_muted);
+    text.draw(
+        fb,
+        x1 - rw + sf(6.0),
+        sy + sf(10.0),
+        right_lbl,
+        sf(11.0),
+        p.text_muted,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2863,7 +3155,11 @@ pub fn render_settings(
             ctx.hovered,
             fb,
             r(640, y1 + 23, 130, 30),
-            &format!("{}: {}", s.sys_tray, if ctx.cfg.hide_to_tray { s.on } else { s.off }),
+            &format!(
+                "{}: {}",
+                s.sys_tray,
+                if ctx.cfg.hide_to_tray { s.on } else { s.off }
+            ),
             ctx.cfg.hide_to_tray,
             Action::ToggleTray,
             p,
@@ -3067,7 +3363,7 @@ pub fn render_settings(
             fb,
             278,
             y5 + 24,
-            &format!("{} {}°", s.alert_warn, ctx.cfg.warn_temp_c),
+            &format!("{} {}°C", s.alert_warn, ctx.cfg.warn_temp_c),
             p.amber,
             Action::AdjustWarnTemp(-ALERT_STEP_C),
             Action::AdjustWarnTemp(ALERT_STEP_C),
@@ -3083,7 +3379,7 @@ pub fn render_settings(
             fb,
             420,
             y5 + 24,
-            &format!("{} {}°", s.alert_crit, ctx.cfg.crit_temp_c),
+            &format!("{} {}°C", s.alert_crit, ctx.cfg.crit_temp_c),
             p.red,
             Action::AdjustCritTemp(-ALERT_STEP_C),
             Action::AdjustCritTemp(ALERT_STEP_C),
@@ -3206,17 +3502,12 @@ pub fn render_settings(
 
     // 6. About & Diagnostics (heading + version + ALL 5 buttons fit cleanly above fold!)
     let y6 = base_y + 412;
-    let about_heading = match ctx.resolved_lang {
-        crate::i18n::ResolvedLang::Ru => "О программе и диагностика".to_string(),
-        crate::i18n::ResolvedLang::Zh => format!("{}与{}", s.set_about_title, s.set_diag_title),
-        crate::i18n::ResolvedLang::En => format!("{} & {}", s.set_about_title, s.set_diag_title),
-    };
     if vis(y6, 320) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
             (ctx.oy + si(y6)) as f32,
-            &about_heading,
+            s.set_about_diag_title,
             sf(14.5),
             p.text,
         );
@@ -3283,7 +3574,11 @@ pub fn render_settings(
             fb,
             r(606, y6 + 50, 136, 34),
             s.btn_packet_hex,
-            if ctx.show_hex { p.accent_bright } else { p.accent },
+            if ctx.show_hex {
+                p.accent_bright
+            } else {
+                p.accent
+            },
             false,
             Action::ToggleHex,
             p,
@@ -3296,7 +3591,11 @@ pub fn render_settings(
             ctx.hovered,
             fb,
             r(754, y6 + 50, 118, 34),
-            if ctx.demo_mode { s.mode_demo } else { s.mode_live },
+            if ctx.demo_mode {
+                s.mode_demo
+            } else {
+                s.mode_live
+            },
             ctx.demo_mode,
             Action::ToggleDemo,
             p,
@@ -3361,7 +3660,12 @@ pub fn render_settings(
 
         // Recessed TX packet hex & log tail box
         let box_y = y6 + 240;
-        fb.fill_rounded_rect(r(120, box_y, 868, 108), sf(8.0), p.panel_bg, Some(p.panel_border));
+        fb.fill_rounded_rect(
+            r(120, box_y, 868, 108),
+            sf(8.0),
+            p.panel_bg,
+            Some(p.panel_border),
+        );
         let tx_disp = truncate_to_width(text, ctx.tx_summary, sf(840.0), sf(10.5));
         text.draw(
             fb,
@@ -3377,12 +3681,14 @@ pub fn render_settings(
                 fb,
                 (ctx.ox + si(134)) as f32,
                 (ctx.oy + si(box_y + 40)) as f32,
-                "(empty)",
+                s.log_empty,
                 sf(10.0),
                 p.panel_muted,
             );
         } else {
-            for (i, line) in ctx.log_tail.lines().take(4).enumerate() {
+            let lines: Vec<&str> = ctx.log_tail.lines().collect();
+            let start = lines.len().saturating_sub(4);
+            for (i, line) in lines[start..].iter().enumerate() {
                 let ld = truncate_to_width(text, line, sf(840.0), sf(10.0));
                 text.draw(
                     fb,
@@ -3433,7 +3739,19 @@ fn draw_stepper(
     sf: &impl Fn(f32) -> f32,
     clip: Rect,
 ) {
-    draw_chip_action(text, hits, hovered, fb, r(x, y, 24, 30), "-", false, dec_action, p, sf, Some(clip));
+    draw_chip_action(
+        text,
+        hits,
+        hovered,
+        fb,
+        r(x, y, 24, 30),
+        "-",
+        false,
+        dec_action,
+        p,
+        sf,
+        Some(clip),
+    );
     let mid = r(x + 26, y, 78, 30);
     fb.fill_rounded_rect(mid, sf(6.0), p.panel_bg, Some(border_tint));
     let disp = truncate_to_width(text, value_label, sf(70.0), sf(10.5));
@@ -3603,6 +3921,7 @@ mod tests {
                     discovered_fans: &[],
                     storage_scroll: 0.0,
                     specs_scroll: 0.0,
+                    devices_scroll: 0.0,
                     settings_scroll: 0.0,
                     fan_strip_scroll: 0.0,
                     hovered: None,
@@ -3613,24 +3932,60 @@ mod tests {
                     resolved_lang: ResolvedLang::Ru,
                 };
                 match page {
-                    Page::Dashboard => {
-                        render_dashboard(&mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf, &mut scrolls)
-                    }
+                    Page::Dashboard => render_dashboard(
+                        &mut tr,
+                        &mut hits,
+                        &mut fb,
+                        &ctx,
+                        &pal,
+                        s,
+                        &r,
+                        &si,
+                        &sf,
+                        &mut scrolls,
+                    ),
                     Page::Specs => {
                         render_specs(&mut tr, &mut fb, &ctx, &pal, s, &r, &si, &sf, &mut scrolls)
                     }
-                    Page::Devices => {
-                        render_devices(&mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf)
-                    }
-                    Page::DeviceDetail => {
-                        render_device_detail(&mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf)
-                    }
-                    Page::Fans => {
-                        render_fans(&mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf, &mut scrolls)
-                    }
-                    Page::Settings => {
-                        render_settings(&mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf, &mut scrolls)
-                    }
+                    Page::Devices => render_devices(
+                        &mut tr,
+                        &mut hits,
+                        &mut fb,
+                        &ctx,
+                        &pal,
+                        s,
+                        &r,
+                        &si,
+                        &sf,
+                        &mut scrolls,
+                    ),
+                    Page::DeviceDetail => render_device_detail(
+                        &mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf,
+                    ),
+                    Page::Fans => render_fans(
+                        &mut tr,
+                        &mut hits,
+                        &mut fb,
+                        &ctx,
+                        &pal,
+                        s,
+                        &r,
+                        &si,
+                        &sf,
+                        &mut scrolls,
+                    ),
+                    Page::Settings => render_settings(
+                        &mut tr,
+                        &mut hits,
+                        &mut fb,
+                        &ctx,
+                        &pal,
+                        s,
+                        &r,
+                        &si,
+                        &sf,
+                        &mut scrolls,
+                    ),
                 }
                 assert!(
                     pixels.iter().any(|&px| px != pal.bg),

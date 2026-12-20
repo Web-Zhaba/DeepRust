@@ -56,13 +56,15 @@ impl Default for TrayLabels {
 mod imp {
     use super::{TrayEvent, TrayLabels};
     use deeprust_core::config::DisplayMode;
-    use std::ffi::c_void;
+    use deeprust_core::logger;
+    use std::ffi::{c_void, OsString};
     use std::mem;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
     use winit::event_loop::EventLoopProxy;
@@ -74,6 +76,7 @@ mod imp {
     const WM_COMMAND: u32 = 0x0111;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_CANCELMODE: u32 = 0x001F;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
@@ -127,6 +130,8 @@ mod imp {
     const KEY_READ: u32 = 0x20019;
     const KEY_WRITE: u32 = 0x20006;
     const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const IDI_APPLICATION: usize = 32512;
@@ -142,6 +147,8 @@ mod imp {
         quit: "Quit",
     });
     static TRAY_ALIVE: AtomicBool = AtomicBool::new(false);
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
     #[repr(C)]
     struct Point {
@@ -195,6 +202,8 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn GetLastError() -> u32;
         fn GetCurrentProcess() -> isize;
         fn SetPriorityClass(process: isize, class: u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
@@ -228,6 +237,7 @@ mod imp {
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn PostQuitMessage(code: i32);
+        fn RegisterWindowMessageW(string: *const u16) -> u32;
         fn LoadIconW(instance: isize, name: *const u16) -> isize;
         fn CreatePopupMenu() -> isize;
         fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
@@ -326,8 +336,44 @@ mod imp {
     }
 
     unsafe fn register_hotkeys(hwnd: isize) {
-        let _ = RegisterHotKey(hwnd, HOTKEY_ID_POWER, HOTKEY_MODS, VK_D);
-        let _ = RegisterHotKey(hwnd, HOTKEY_ID_MODE, HOTKEY_MODS, VK_M);
+        if RegisterHotKey(hwnd, HOTKEY_ID_POWER, HOTKEY_MODS, VK_D) == 0 {
+            logger::log_warn(&format!(
+                "RegisterHotKey(Ctrl+Alt+D) failed (err={})",
+                GetLastError()
+            ));
+        }
+        if RegisterHotKey(hwnd, HOTKEY_ID_MODE, HOTKEY_MODS, VK_M) == 0 {
+            logger::log_warn(&format!(
+                "RegisterHotKey(Ctrl+Alt+M) failed (err={})",
+                GetLastError()
+            ));
+        }
+    }
+
+    unsafe fn build_notify_icon_data(hwnd: isize, hicon: isize) -> NotifyIconDataW {
+        let mut nid = mem::zeroed::<NotifyIconDataW>();
+        nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
+        nid.h_wnd = hwnd;
+        nid.u_id = 1;
+        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.u_callback_message = WM_TRAY;
+        nid.h_icon = hicon;
+        let tip = "DeepRust — Digital Display Controller";
+        for (dst, ch) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = ch;
+        }
+        nid
+    }
+
+    unsafe fn add_tray_icon(hwnd: isize, hicon: isize) -> NotifyIconDataW {
+        let nid = build_notify_icon_data(hwnd, hicon);
+        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+            logger::log_warn(&format!(
+                "Shell_NotifyIconW(NIM_ADD) failed (err={})",
+                GetLastError()
+            ));
+        }
+        nid
     }
 
     unsafe fn unregister_hotkeys(hwnd: isize) {
@@ -408,7 +454,15 @@ mod imp {
                 PostQuitMessage(0);
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+                if taskbar_created != 0 && msg == taskbar_created {
+                    let hicon = TRAY_ICON.load(Ordering::Relaxed);
+                    let _ = add_tray_icon(hwnd, hicon);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 
@@ -480,7 +534,19 @@ mod imp {
                     lpsz_menu_name: ptr::null(),
                     lpsz_class_name: cls_name.as_ptr(),
                 };
-                RegisterClassW(&wc);
+                if RegisterClassW(&wc) == 0 {
+                    let err = GetLastError();
+                    if err != ERROR_CLASS_ALREADY_EXISTS {
+                        logger::log_warn(&format!(
+                            "RegisterClassW(DeepRustTrayMsgWnd) failed (err={err})"
+                        ));
+                    }
+                }
+                let taskbar_msg = wide_z("TaskbarCreated");
+                WM_TASKBAR_CREATED.store(
+                    RegisterWindowMessageW(taskbar_msg.as_ptr()),
+                    Ordering::Relaxed,
+                );
                 let title = wide_z("DeepRustTray");
                 // Hidden top-level window (parent 0, WS_OVERLAPPED, not WS_VISIBLE) so Windows
                 // reliably delivers WM_POWERBROADCAST and WM_WTSSESSION_CHANGE.
@@ -499,6 +565,13 @@ mod imp {
                     ptr::null_mut(),
                 );
                 if hwnd == 0 {
+                    logger::log_warn(&format!(
+                        "CreateWindowExW(DeepRustTrayMsgWnd) failed (err={})",
+                        GetLastError()
+                    ));
+                    if let Ok(mut g) = TRAY_PROXY.lock() {
+                        *g = None;
+                    }
                     let _ = tx.send(0);
                     TRAY_ALIVE.store(false, Ordering::SeqCst);
                     return;
@@ -514,19 +587,9 @@ mod imp {
                 if hicon == 0 {
                     hicon = LoadIconW(0, IDI_APPLICATION as *const u16);
                 }
+                TRAY_ICON.store(hicon, Ordering::Relaxed);
 
-                let mut nid = mem::zeroed::<NotifyIconDataW>();
-                nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
-                nid.h_wnd = hwnd;
-                nid.u_id = 1;
-                nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-                nid.u_callback_message = WM_TRAY;
-                nid.h_icon = hicon;
-                let tip = "DeepRust — Digital Display Controller";
-                for (dst, ch) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) {
-                    *dst = ch;
-                }
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                let nid = add_tray_icon(hwnd, hicon);
                 let _ = tx.send(hwnd);
 
                 let mut msg = mem::zeroed::<Msg>();
@@ -536,6 +599,7 @@ mod imp {
                 }
 
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                TRAY_ICON.store(0, Ordering::Relaxed);
                 if let Ok(mut g) = TRAY_PROXY.lock() {
                     *g = None;
                 }
@@ -566,6 +630,7 @@ mod imp {
         fn drop(&mut self) {
             if self.hwnd != 0 {
                 unsafe {
+                    PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
                     PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
                 }
             }
@@ -708,8 +773,33 @@ mod imp {
         }
     }
 
+    fn schtasks_path() -> Option<PathBuf> {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            return None;
+        }
+        let dir = if (len as usize) < buf.len() {
+            PathBuf::from(OsString::from_wide(&buf[..len as usize]))
+        } else {
+            let mut dyn_buf = vec![0u16; len as usize];
+            let len2 = unsafe { GetSystemDirectoryW(dyn_buf.as_mut_ptr(), dyn_buf.len() as u32) };
+            if len2 == 0 || (len2 as usize) >= dyn_buf.len() {
+                return None;
+            }
+            PathBuf::from(OsString::from_wide(&dyn_buf[..len2 as usize]))
+        };
+        if !dir.is_absolute() {
+            return None;
+        }
+        Some(dir.join("schtasks.exe"))
+    }
+
     fn has_schtask() -> bool {
-        Command::new("schtasks")
+        let Some(exe) = schtasks_path() else {
+            return false;
+        };
+        Command::new(exe)
             .args(["/Query", "/TN", TASK_NAME])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -755,10 +845,12 @@ mod imp {
 
     pub fn set_autostart(enabled: bool) -> bool {
         if !enabled {
-            let _ = Command::new("schtasks")
-                .args(["/Delete", "/TN", TASK_NAME, "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            if let Some(schtasks) = schtasks_path() {
+                let _ = Command::new(schtasks)
+                    .args(["/Delete", "/TN", TASK_NAME, "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
             let _ = set_hkcu_run(false);
             return !is_autostart_enabled();
         }
@@ -766,18 +858,20 @@ mod imp {
             return false;
         };
         if is_elevated() {
-            let tr = format!("\"{}\" --minimized", exe.to_string_lossy());
-            let ok = Command::new("schtasks")
-                .args([
-                    "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr,
-                    "/F",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if ok {
-                let _ = set_hkcu_run(false);
-                return true;
+            if let Some(schtasks) = schtasks_path() {
+                let tr = format!("\"{}\" --minimized", exe.to_string_lossy());
+                let ok = Command::new(schtasks)
+                    .args([
+                        "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR",
+                        &tr, "/F",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if ok {
+                    let _ = set_hkcu_run(false);
+                    return true;
+                }
             }
         }
         set_hkcu_run(true)
@@ -805,7 +899,7 @@ mod imp {
                 &mut cb,
             );
             RegCloseKey(hkey);
-            if rc == 0 && cb == 4 {
+            if rc == 0 && val_type == REG_DWORD && cb == 4 {
                 val == 0
             } else {
                 true
@@ -823,6 +917,13 @@ mod imp {
             assert_eq!(mem::size_of::<NotifyIconDataW>(), 976);
             #[cfg(target_pointer_width = "32")]
             assert_eq!(mem::size_of::<NotifyIconDataW>(), 956);
+        }
+
+        #[test]
+        fn schtasks_path_resolves_absolute_system32_binary() {
+            let p = schtasks_path().expect("GetSystemDirectoryW should resolve System32");
+            assert!(p.is_absolute());
+            assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("schtasks.exe"));
         }
     }
 }
@@ -874,13 +975,19 @@ mod imp {
     }
 
     pub fn open_path_in_os(path: &Path) -> bool {
-        Command::new("xdg-open")
+        let Ok(mut child) = Command::new("xdg-open")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
+        else {
+            return false;
+        };
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        true
     }
 
     pub fn apply_priority(fast: bool) {
@@ -899,9 +1006,33 @@ mod imp {
 
     fn desktop_path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
         Some(base.join("autostart").join("deeprust.desktop"))
+    }
+
+    fn escape_desktop_exec_arg(s: &str) -> Option<String> {
+        if s.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\\' | '"' | '`' | '$' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '%' => out.push_str("%%"),
+                other => out.push(other),
+            }
+        }
+        Some(out)
     }
 
     pub fn is_autostart_enabled() -> bool {
@@ -919,6 +1050,9 @@ mod imp {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
+        let Some(exec_escaped) = escape_desktop_exec_arg(&exe.to_string_lossy()) else {
+            return false;
+        };
         if let Some(parent) = path.parent() {
             if fs::create_dir_all(parent).is_err() {
                 return false;
@@ -928,12 +1062,11 @@ mod imp {
             "[Desktop Entry]\n\
              Name=DeepRust\n\
              Comment=Universal controller for DeepCool Digital displays\n\
-             Exec=\"{}\" --minimized\n\
+             Exec=\"{exec_escaped}\" --minimized\n\
              Icon=deeprust\n\
              Terminal=false\n\
              Type=Application\n\
-             X-GNOME-Autostart-enabled=true\n",
-            exe.to_string_lossy()
+             X-GNOME-Autostart-enabled=true\n"
         );
         fs::write(&path, contents).is_ok()
     }
@@ -959,11 +1092,27 @@ mod imp {
         }
         true
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn desktop_exec_escape_rejects_controls_and_escapes_specials() {
+            assert_eq!(escape_desktop_exec_arg("/opt/a\nb"), None);
+            assert_eq!(escape_desktop_exec_arg("/opt/a\rb"), None);
+            assert_eq!(escape_desktop_exec_arg("/opt/a\0b"), None);
+            assert_eq!(
+                escape_desktop_exec_arg(r#"/opt/d"r`$`100%\bin"#),
+                Some(r#"/opt/d\"r\`\$\`100%%\\bin"#.to_string())
+            );
+        }
+    }
 }
 
+#[cfg(target_os = "windows")]
+pub use imp::relaunch_elevated;
 pub use imp::{
     apply_priority, copy_to_clipboard, is_autostart_enabled, open_path_in_os, set_autostart,
     system_prefers_dark, update_tray_labels, TrayHandle,
 };
-#[cfg(target_os = "windows")]
-pub use imp::relaunch_elevated;
