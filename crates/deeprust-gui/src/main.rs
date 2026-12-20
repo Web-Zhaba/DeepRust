@@ -1518,13 +1518,26 @@ impl App {
         self.hits.clear();
 
         if compact {
-            self.render_compact(&mut fb, ox, oy, &p, s_tbl, cur_proto, next_lbl, r, si, sf);
+            self.render_compact(
+                &mut fb,
+                ox,
+                oy,
+                resolved_lang,
+                &p,
+                s_tbl,
+                cur_proto,
+                next_lbl,
+                r,
+                si,
+                sf,
+            );
         } else {
             self.render_full(
                 &mut fb,
                 ox,
                 oy,
                 scale,
+                resolved_lang,
                 &p,
                 s_tbl,
                 cur_proto,
@@ -1544,6 +1557,7 @@ impl App {
         fb: &mut Canvas<'_>,
         ox: i32,
         oy: i32,
+        resolved_lang: ResolvedLang,
         p: &Palette,
         s: &Strings,
         cur_proto: ProtocolFamily,
@@ -1594,7 +1608,21 @@ impl App {
         );
 
         fb.fill_rounded_rect(r(16, 50, 308, 360), sf(14.0), p.card, Some(p.card_border));
-        self.draw_compact_preview(fb, ox, oy, 36, 58, p, s, cur_proto, next_lbl, &r, &si, &sf);
+        self.draw_compact_preview(
+            fb,
+            ox,
+            oy,
+            36,
+            58,
+            resolved_lang,
+            p,
+            s,
+            cur_proto,
+            next_lbl,
+            &r,
+            &si,
+            &sf,
+        );
 
         views::draw_chip_action(
             &mut self.text,
@@ -1646,6 +1674,7 @@ impl App {
         ox: i32,
         oy: i32,
         scale: f32,
+        resolved_lang: ResolvedLang,
         p: &Palette,
         s: &Strings,
         cur_proto: ProtocolFamily,
@@ -1702,6 +1731,7 @@ impl App {
             scale,
             ox,
             oy,
+            resolved_lang,
         };
         match self.active_page {
             Page::Dashboard => render_dashboard(
@@ -2057,6 +2087,7 @@ impl App {
         oy: i32,
         px: i32,
         py: i32,
+        resolved_lang: ResolvedLang,
         p: &Palette,
         s: &Strings,
         cur_proto: ProtocolFamily,
@@ -2382,11 +2413,16 @@ impl App {
 
         let cycle_pill = r(px + 16, py + 300, 236, 26);
         fb.fill_rounded_rect(cycle_pill, sf(6.0), p.panel_slot, Some(p.panel_slot_border));
+        let sec_unit = if resolved_lang == ResolvedLang::Ru {
+            "с"
+        } else {
+            "s"
+        };
         let cycle_txt = if !on {
             s.preview_standby.to_string()
         } else if is_ch_family && self.cfg.auto_cycle {
             format!(
-                "{}  •  {}: {} ({}s)",
+                "{}  •  {}: {} ({}{sec_unit})",
                 s.preview_auto_cycle,
                 s.preview_next,
                 next_lbl,

@@ -1047,13 +1047,24 @@ impl<'a> Canvas<'a> {
                 }
             }
             VectorIcon::EditPencil => {
-                self.draw_line_aa(px(0.26), py(0.74), px(0.72), py(0.28), t * 1.4, color);
-                self.draw_line_aa(px(0.62), py(0.18), px(0.82), py(0.38), t * 1.1, accent);
+                // Crisp diagonal pencil: parallel shaft edges, eraser band, pointed nib.
+                self.draw_line_aa(px(0.28), py(0.60), px(0.64), py(0.24), t_thin, color);
+                self.draw_line_aa(px(0.40), py(0.72), px(0.76), py(0.36), t_thin, color);
+                // Eraser cap & ferrule band
+                self.draw_line_aa(px(0.64), py(0.24), px(0.76), py(0.36), t_thin, color);
+                self.draw_line_aa(px(0.58), py(0.30), px(0.70), py(0.42), t_thin, accent);
                 self.draw_polyline_aa(
-                    &[(px(0.18), py(0.82)), (px(0.32), py(0.78)), (px(0.22), py(0.68)), (px(0.18), py(0.82))],
+                    &[(px(0.64), py(0.24)), (px(0.73), py(0.15)), (px(0.85), py(0.27)), (px(0.76), py(0.36))],
+                    t_thin,
+                    accent,
+                );
+                // Tapered pencil tip bottom-left
+                self.draw_polyline_aa(
+                    &[(px(0.28), py(0.60)), (px(0.17), py(0.83)), (px(0.40), py(0.72))],
                     t_thin,
                     color,
                 );
+                self.fill_circle(px(0.19), py(0.81), (s * 0.035).max(0.8), accent);
             }
             VectorIcon::SyncArrows => {
                 self.draw_line_aa(px(0.18), py(0.36), px(0.80), py(0.36), t, color);
