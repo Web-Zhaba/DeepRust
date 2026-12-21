@@ -175,7 +175,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-安装脚本会自动完成全部步骤：udev 规则（非 root 访问 `/dev/hidraw*` 并开放 RAPL CPU 功耗读取）、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
+安装脚本会自动完成全部步骤：udev 规则（非 root 访问 `/dev/hidraw*`、开放 RAPL CPU 功耗读取，并允许写入主板 hwmon PWM）、用于读取 SMBIOS/DMI 内存规格表的 tmpfiles 规则、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
 
 #### 2. 启动 GUI
 
@@ -185,6 +185,8 @@ deeprust-gui --demo # 使用合成遥测数据启动（不接触 HID）
 ```
 
 若 `deeprustd` 已在运行，`deeprust-gui` 会通过 `$XDG_RUNTIME_DIR/deeprust.sock` 与其通信，不会争用 `/dev/hidraw*`；若未检测到守护进程或设备，GUI 会平滑回退至直连 USB 或 Demo 演示模式。Linux 下可在桌面环境中将全局快捷键绑定至 `deeprustd --toggle-power` 与 `deeprustd --next-mode`（示例见 [docs/MCP.md](docs/MCP.md)）。
+
+Linux 下没有系统托盘，全局快捷键默认关闭（`hotkeys_enabled` 强制为 `false`）——请使用上面的桌面环境快捷键绑定。因此设置页的启动项在 Linux 下只保留**开机自启**：它写入 `~/.config/autostart/deeprust.desktop`，登录后显示 GUI 窗口。主板风扇控制需要加载 Super I/O 驱动（`nct6775`、`it87` 等）：运行 `sudo sensors-detect` 或 `sudo modprobe nct6775`；安装脚本的 udev 规则会让已暴露的 `pwm*` 通道对用户守护进程可写。
 
 ## CLI 用法
 
@@ -212,7 +214,7 @@ deeprust-gui                                   # 启动 6 屏 GUI 套件（自�
 deeprust-gui --demo --compact                  # 启动紧凑悬浮迷你小组件（合成数据）
 deeprust-gui --theme light --lang zh           # 当前会话临时覆盖为浅色主题 + 简体中文
 deeprust-gui --tab diag                        # 直接打开“设置与诊断”界面
-deeprust-gui --minimized                       # 启动时最小化至系统托盘
+deeprust-gui --minimized                       # Windows：启动时最小化至系统托盘（Linux 下忽略，窗口保持可见）
 ```
 
 ## 配置与日志
@@ -243,7 +245,7 @@ crit_temp_c = 88        # 45..=115 °C，且 >= warn_temp_c（预览 + ak-classi
 cycle_cpu = true        # AUTO 轮播包含 CPU（亦支持简写: cycle_modes = "cpu,gpu"）
 cycle_gpu = true        # AUTO 轮播包含 GPU
 cycle_psu = true        # AUTO 轮播包含 PSU
-hotkeys_enabled = true  # Windows 全局快捷键: Ctrl+Alt+D / Ctrl+Alt+M
+hotkeys_enabled = false  # Windows 全局快捷键: Ctrl+Alt+D / Ctrl+Alt+M
 compact_mode = false    # 紧凑迷你小组件窗口
 always_on_top = false   # 窗口置顶
 ```

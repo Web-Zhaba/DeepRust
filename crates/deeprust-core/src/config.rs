@@ -237,7 +237,7 @@ impl Default for Config {
             cycle_cpu: true,
             cycle_gpu: true,
             cycle_psu: true,
-            hotkeys_enabled: true,
+            hotkeys_enabled: cfg!(target_os = "windows"),
             compact_mode: false,
             always_on_top: false,
             language: Language::System,
@@ -375,6 +375,11 @@ impl Config {
         }
         cfg.warn_temp_c = cfg.warn_temp_c.clamp(40, 110);
         cfg.crit_temp_c = cfg.crit_temp_c.clamp(45, 115).max(cfg.warn_temp_c);
+        // Global hotkeys are implemented only on Windows; Linux users bind the
+        // daemon IPC commands from their desktop environment instead.
+        if !cfg!(target_os = "windows") {
+            cfg.hotkeys_enabled = false;
+        }
         cfg
     }
 
@@ -708,10 +713,18 @@ mod tests {
         assert!(cfg.cycle_cpu);
         assert!(cfg.cycle_gpu);
         assert!(cfg.cycle_psu);
-        assert!(cfg.hotkeys_enabled);
+        assert_eq!(cfg.hotkeys_enabled, cfg!(target_os = "windows"));
         assert!(!cfg.compact_mode);
         assert!(!cfg.always_on_top);
         assert_eq!(cfg.language, Language::System);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn hotkeys_are_always_disabled_on_non_windows() {
+        let cfg = Config::parse_toml("hotkeys_enabled = true\n");
+        assert!(!cfg.hotkeys_enabled);
+        assert!(!Config::default().hotkeys_enabled);
     }
 
     #[test]

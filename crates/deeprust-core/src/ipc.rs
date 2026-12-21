@@ -454,6 +454,7 @@ mod tests {
             screen_on: true,
             hide_to_tray: false,
             high_priority: true,
+            hotkeys_enabled: true,
             ..Config::default()
         };
 

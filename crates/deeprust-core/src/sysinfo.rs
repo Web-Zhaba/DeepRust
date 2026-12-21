@@ -344,6 +344,119 @@ pub fn smbios_ram_speed_mhz(table: &[u8]) -> u32 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// Linux PCI ID lookup (zero-dependency parser for pci.ids)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pci_hex_id(raw: &str) -> Option<u16> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(s, 16).ok()
+}
+
+/// Parse a `pci.ids` table and return the human-readable device name for
+/// `vendor:device` (e.g. `1002:7550` -> `"Navi 48 [Radeon RX 9070/...]"`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_pci_ids_name(text: &str, vendor: u16, device: u16) -> Option<String> {
+    let vendor_prefix = format!("{vendor:04x}");
+    let device_prefix = format!("{device:04x}");
+    let mut in_vendor = false;
+    for raw_line in text.lines() {
+        if raw_line.is_empty() || raw_line.starts_with('#') {
+            continue;
+        }
+        if raw_line.starts_with(['\t', ' ']) {
+            if !in_vendor || raw_line.starts_with("\t\t") {
+                continue;
+            }
+            let trimmed = raw_line.trim_start_matches('\t');
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let id = parts.next().unwrap_or("");
+            if id.eq_ignore_ascii_case(&device_prefix) {
+                if let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(name.to_string());
+                }
+            }
+            continue;
+        }
+        // New vendor/class section.
+        let mut parts = raw_line.splitn(2, char::is_whitespace);
+        let id = parts.next().unwrap_or("");
+        in_vendor = id.eq_ignore_ascii_case(&vendor_prefix) && parts.next().is_some();
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pci_vendor_short_name(vendor: u16) -> Option<&'static str> {
+    match vendor {
+        0x1002 => Some("AMD"),
+        0x10de => Some("NVIDIA"),
+        0x8086 => Some("Intel"),
+        0x1a03 => Some("ASPEED"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_pci_ids_table() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<Option<String>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            [
+                "/usr/share/hwdata/pci.ids",
+                "/usr/share/misc/pci.ids",
+                "/usr/share/pci.ids",
+                "/var/lib/pciutils/pci.ids",
+            ]
+            .iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
+        })
+        .as_deref()
+}
+
+/// Resolve a PCI GPU vendor/device pair (e.g. `"0x1002"`, `"0x7550"`) into a
+/// human-readable label such as `"AMD Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]"`.
+/// Results are cached per PCI ID; returns `None` when ids are invalid or no
+/// `pci.ids` database is available.
+#[cfg(target_os = "linux")]
+pub fn pci_gpu_name(vendor: &str, device: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    let vendor_id = parse_pci_hex_id(vendor)?;
+    let device_id = parse_pci_hex_id(device)?;
+    let key = ((vendor_id as u32) << 16) | device_id as u32;
+
+    static CACHE: OnceLock<Mutex<HashMap<u32, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+
+    let resolved = read_pci_ids_table()
+        .and_then(|table| parse_pci_ids_name(table, vendor_id, device_id))
+        .map(|device_name| match pci_vendor_short_name(vendor_id) {
+            Some(prefix) if !device_name.starts_with(&format!("{prefix} ")) => {
+                format!("{prefix} {device_name}")
+            }
+            _ => device_name,
+        });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, resolved.clone());
+    resolved
+}
+
 /// Clean a Windows `Services\disk\Enum` PnP instance ID into a readable drive model.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn clean_disk_enum_name(raw: &str) -> String {
@@ -657,17 +770,38 @@ mod linux {
             for (card, dev) in names {
                 let vendor = read_trimmed(&dev.join("vendor")).unwrap_or_default();
                 let device = read_trimmed(&dev.join("device")).unwrap_or_default();
-                let label = match vendor.to_ascii_lowercase().as_str() {
-                    "0x1002" => format!("AMD GPU ({card}, {device})"),
-                    "0x10de" => format!("NVIDIA GPU ({card}, {device})"),
-                    "0x8086" => format!("Intel GPU ({card}, {device})"),
-                    _ if !vendor.is_empty() => format!("GPU ({card}, {vendor}:{device})"),
-                    _ => continue,
-                };
+                let label = super::pci_gpu_name(&vendor, &device).unwrap_or_else(|| {
+                    match vendor.to_ascii_lowercase().as_str() {
+                        "0x1002" => format!("AMD GPU ({card}, {device})"),
+                        "0x10de" => format!("NVIDIA GPU ({card}, {device})"),
+                        "0x8086" => format!("Intel GPU ({card}, {device})"),
+                        _ if !vendor.is_empty() => format!("GPU ({card}, {vendor}:{device})"),
+                        _ => format!("GPU ({card})"),
+                    }
+                });
+                if vendor.is_empty() && device.is_empty() {
+                    continue;
+                }
                 gpus.push(label);
             }
         }
         gpus
+    }
+
+    /// Fallback for unprivileged systems where `/sys/firmware/dmi/tables/DMI`
+    /// is root-only: report usable system RAM from `/proc/meminfo` so the
+    /// Specs panel never shows an empty Memory section.
+    fn read_total_memory_fallback() -> Option<String> {
+        let text = fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = text.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })?;
+        if kb == 0 {
+            return None;
+        }
+        let gib = kb as f64 / (1024.0 * 1024.0);
+        Some(format!("System Memory {gib:.1} GiB"))
     }
 
     fn read_memory_modules() -> Vec<String> {
@@ -677,7 +811,7 @@ mod linux {
                 return parsed.iter().map(|m| m.display_string()).collect();
             }
         }
-        Vec::new()
+        read_total_memory_fallback().into_iter().collect()
     }
 
     fn read_storage_drives() -> Vec<String> {
@@ -866,6 +1000,35 @@ mod tests {
             format_motherboard_name("Micro-Star International", "B650 TOMAHAWK"),
             Some("MSI B650 TOMAHAWK".to_string())
         );
+    }
+
+    #[test]
+    fn pci_ids_lookup_resolves_gpu_names_without_subsystem_confusion() {
+        let table = "\
+# comment
+1002  Advanced Micro Devices, Inc. [AMD/ATI]
+\t164e  Raphael [Radeon 610M]
+\t\t164e  subsystem ignored
+\t7550  Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]
+10de  NVIDIA Corporation
+\t2684  AD102 [GeForce RTX 4090]
+C 00  Unclassified device
+";
+        assert_eq!(
+            parse_pci_ids_name(table, 0x1002, 0x7550).as_deref(),
+            Some("Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]")
+        );
+        assert_eq!(
+            parse_pci_ids_name(table, 0x1002, 0x164e).as_deref(),
+            Some("Raphael [Radeon 610M]")
+        );
+        assert_eq!(
+            parse_pci_ids_name(table, 0x10de, 0x2684).as_deref(),
+            Some("AD102 [GeForce RTX 4090]")
+        );
+        // Device from a different vendor must not match the previous section.
+        assert_eq!(parse_pci_ids_name(table, 0x8086, 0x7550), None);
+        assert_eq!(parse_pci_ids_name(table, 0x1002, 0xffff), None);
     }
 
     #[test]

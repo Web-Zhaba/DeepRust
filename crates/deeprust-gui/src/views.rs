@@ -3190,6 +3190,7 @@ pub fn render_settings(
             sf(12.5),
             p.text_dim,
         );
+        #[cfg(target_os = "windows")]
         draw_chip_action(
             text,
             hits,
@@ -3207,6 +3208,7 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
+        #[cfg(target_os = "windows")]
         draw_chip_action(
             text,
             hits,
@@ -3508,36 +3510,39 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
-        let hk_lbl = truncate_to_width(text, s.row_hotkeys, sf(110.0), sf(12.0));
-        text.draw(
-            fb,
-            (ctx.ox + si(594)) as f32,
-            (ctx.oy + si(y5 + 70)) as f32,
-            &hk_lbl,
-            sf(12.0),
-            p.text_dim,
-        );
-        draw_chip_action(
-            text,
-            hits,
-            ctx.hovered,
-            fb,
-            r(736, y5 + 63, 70, 29),
-            if ctx.cfg.hotkeys_enabled { s.on } else { s.off },
-            ctx.cfg.hotkeys_enabled,
-            Action::ToggleHotkeys,
-            p,
-            sf,
-            Some(vp),
-        );
-        text.draw(
-            fb,
-            (ctx.ox + si(816)) as f32,
-            (ctx.oy + si(y5 + 70)) as f32,
-            s.hotkeys_hint_keys,
-            sf(11.5),
-            p.text_dim,
-        );
+        #[cfg(target_os = "windows")]
+        {
+            let hk_lbl = truncate_to_width(text, s.row_hotkeys, sf(110.0), sf(12.0));
+            text.draw(
+                fb,
+                (ctx.ox + si(594)) as f32,
+                (ctx.oy + si(y5 + 70)) as f32,
+                &hk_lbl,
+                sf(12.0),
+                p.text_dim,
+            );
+            draw_chip_action(
+                text,
+                hits,
+                ctx.hovered,
+                fb,
+                r(736, y5 + 63, 70, 29),
+                if ctx.cfg.hotkeys_enabled { s.on } else { s.off },
+                ctx.cfg.hotkeys_enabled,
+                Action::ToggleHotkeys,
+                p,
+                sf,
+                Some(vp),
+            );
+            text.draw(
+                fb,
+                (ctx.ox + si(816)) as f32,
+                (ctx.oy + si(y5 + 70)) as f32,
+                s.hotkeys_hint_keys,
+                sf(11.5),
+                p.text_dim,
+            );
+        }
         fill_rect(fb, r(120, y5 + 106, 868, 1), p.card_border);
     }
 

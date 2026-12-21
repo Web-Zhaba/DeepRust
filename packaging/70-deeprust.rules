@@ -12,3 +12,13 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="3633", MODE="0660", TAG+="uaccess"
 # Let the unprivileged daemon read it so CPU package watts (and the PSU
 # estimate) are populated instead of staying at 0W.
 SUBSYSTEM=="powercap", ACTION=="add|change", ATTR{name}=="package-0", RUN+="/bin/chmod 0644 /sys$devpath/energy_uj"
+
+# Motherboard Super I/O hwmon PWM attributes are root-owned by default, so the
+# user daemon can discover fans but cannot switch a channel to manual control.
+# Make the pwmN / pwmN_enable files writable when a supported Super I/O driver
+# is loaded (Nuvoton NCT677x/NCT668x, ITE IT87xx). Applying 0666 is intentional:
+# hwmon sysfs has no devnode for TAG+="uaccess" ACLs.
+SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="nct6*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
+SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="it8*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
+SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="f718*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
+SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="w83*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"

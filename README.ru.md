@@ -175,7 +175,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-Скрипт делает всё сам: udev-правила (доступ к `/dev/hidraw*` без root и чтение RAPL для CPU Power), бинарники в `~/.local/bin`, ярлык и иконку, user-сервис `deeprustd.service` и запускает демон. Удаление: `./packaging/install.sh --uninstall`.
+Скрипт делает всё сам: udev-правила (доступ к `/dev/hidraw*` без root, чтение RAPL для CPU Power и запись PWM материнской платы через hwmon), tmpfiles-правило для чтения таблицы SMBIOS/DMI (спецификации модулей памяти), бинарники в `~/.local/bin`, ярлык и иконку, user-сервис `deeprustd.service` и запускает демон. Удаление: `./packaging/install.sh --uninstall`.
 
 #### 2. Запуск GUI
 
@@ -185,6 +185,8 @@ deeprust-gui --demo # Запуск с синтетической телемет�
 ```
 
 Если `deeprustd` уже запущен, `deeprust-gui` общается с ним через `$XDG_RUNTIME_DIR/deeprust.sock` без конфликтов на `/dev/hidraw*`. Если демон или устройство недоступны, GUI автоматически переключается на прямой USB-доступ или Demo-режим. Глобальные горячие клавиши на Linux можно привязать в настройках DE к командам `deeprustd --toggle-power` и `deeprustd --next-mode` (примеры в [docs/MCP.md](docs/MCP.md)).
+
+На Linux нет системного трея, а глобальные горячие клавиши по умолчанию отключены (`hotkeys_enabled` принудительно `false`) — используйте привязки DE, как показано выше. Поэтому в разделе запуска настроек на Linux остаётся только **Автозапуск**: он создаёт `~/.config/autostart/deeprust.desktop` и запускает видимое окно GUI при входе. Для управления вентиляторами материнской платы загрузите драйвер Super I/O (`nct6775`, `it87` и т.п.) через `sudo sensors-detect` / `sudo modprobe nct6775`; udev-правило установщика делает открытые каналы `pwm*` доступными для записи демону.
 
 ## Использование CLI
 
@@ -212,7 +214,7 @@ deeprust-gui                                   # Запуск 6-экранног
 deeprust-gui --demo --compact                  # Компактный мини-виджет с синтетическими данными
 deeprust-gui --theme light --lang ru           # Переопределение на сессию: светлая тема, русский
 deeprust-gui --tab diag                        # Открыть сразу экран «Настройки и диагностика»
-deeprust-gui --minimized                       # Запустить свёрнутым в системный трей
+deeprust-gui --minimized                       # Windows: запуск свёрнутым в трей (в Linux игнорируется, окно остаётся видимым)
 ```
 
 ## Конфигурация и логи
@@ -243,7 +245,7 @@ crit_temp_c = 88        # 45..=115 °C, >= warn_temp_c (превью + трев�
 cycle_cpu = true        # Включать CPU в цикл AUTO (или алиас: cycle_modes = "cpu,gpu")
 cycle_gpu = true        # Включать GPU в цикл AUTO
 cycle_psu = true        # Включать PSU в цикл AUTO
-hotkeys_enabled = true  # Глобальные клавиши Windows: Ctrl+Alt+D / Ctrl+Alt+M
+hotkeys_enabled = false  # Глобальные клавиши Windows: Ctrl+Alt+D / Ctrl+Alt+M
 compact_mode = false    # Компактное окно мини-виджета
 always_on_top = false   # Закреплять окно поверх остальных
 ```

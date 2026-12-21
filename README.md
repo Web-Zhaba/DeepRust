@@ -185,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-The installer handles everything: udev rules (non-root `/dev/hidraw*` access and readable RAPL CPU power), binaries into `~/.local/bin`, the desktop entry and icon, the `deeprustd.service` user unit, and starts the daemon. Uninstall with `./packaging/install.sh --uninstall`.
+The installer handles everything: udev rules (non-root `/dev/hidraw*` access, readable RAPL CPU power, and writable motherboard hwmon PWM), a tmpfiles rule making the SMBIOS/DMI table readable for RAM module specs, binaries into `~/.local/bin`, the desktop entry and icon, the `deeprustd.service` user unit, and starts the daemon. Uninstall with `./packaging/install.sh --uninstall`.
 
 #### 2. Launch GUI
 
@@ -195,6 +195,8 @@ deeprust-gui --demo # Launch with synthetic telemetry (does not touch HID)
 ```
 
 If `deeprustd` is already running, `deeprust-gui` communicates with it over `$XDG_RUNTIME_DIR/deeprust.sock` without contending on `/dev/hidraw*`. If no daemon or device is active, the GUI seamlessly falls back to direct USB mode or Demo telemetry mode. On Linux, bind your desktop environment's global shortcuts to `deeprustd --toggle-power` and `deeprustd --next-mode` (examples in [docs/MCP.md](docs/MCP.md)).
+
+On Linux there is no system tray, and global hotkeys are off by default (`hotkeys_enabled` is forced to `false`) — use desktop environment shortcuts as shown above. The Settings startup section therefore exposes only **Autostart**, which writes `~/.config/autostart/deeprust.desktop` and launches the visible GUI window on login. For motherboard fan control, load your board's Super I/O driver (`nct6775`, `it87`, etc.) via `sudo sensors-detect` / `sudo modprobe nct6775`; the installer's udev rule makes the exposed `pwm*` channels writable by the user daemon.
 
 ## CLI Usage
 
@@ -222,7 +224,7 @@ deeprust-gui                                   # Launch 6-screen suite GUI (auto
 deeprust-gui --demo --compact                  # Compact floating preview with synthetic telemetry
 deeprust-gui --theme light --lang zh           # Session override: Light theme, Simplified Chinese
 deeprust-gui --tab diag                        # Open directly on Settings & Diagnostics
-deeprust-gui --minimized                       # Start minimized to system tray
+deeprust-gui --minimized                       # Windows: start minimized to system tray (Linux: ignored, window stays visible)
 ```
 
 ## Configuration & Logs
@@ -253,7 +255,7 @@ crit_temp_c = 88        # 45..=115 °C, >= warn_temp_c (preview + ak-classic HW 
 cycle_cpu = true        # Include CPU in AUTO cycle (or alias: cycle_modes = "cpu,gpu")
 cycle_gpu = true        # Include GPU in AUTO cycle
 cycle_psu = true        # Include PSU in AUTO cycle
-hotkeys_enabled = true  # Windows global hotkeys: Ctrl+Alt+D / Ctrl+Alt+M
+hotkeys_enabled = false  # Windows global hotkeys: Ctrl+Alt+D / Ctrl+Alt+M
 compact_mode = false    # Compact mini-widget window
 always_on_top = false   # Keep window pinned above other windows
 ```

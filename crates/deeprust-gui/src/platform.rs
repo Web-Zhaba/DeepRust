@@ -1196,8 +1196,12 @@ mod imp {
             extern "C" {
                 fn setpriority(which: i32, who: u32, prio: i32) -> i32;
             }
-            unsafe {
-                let _ = setpriority(0, 0, if fast { -5 } else { 0 });
+            let prio = if fast { -5 } else { 0 };
+            let rc = unsafe { setpriority(0, 0, prio) };
+            if rc != 0 && fast {
+                deeprust_core::logger::log_warn(
+                    "high_priority: setpriority(-5) was denied by RLIMIT_NICE/CAP_SYS_NICE; running at normal priority",
+                );
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -1262,7 +1266,7 @@ mod imp {
             "[Desktop Entry]\n\
              Name=DeepRust\n\
              Comment=Universal controller for DeepCool Digital displays\n\
-             Exec=\"{exec_escaped}\" --minimized\n\
+             Exec=\"{exec_escaped}\"\n\
              Icon=deeprust\n\
              Terminal=false\n\
              Type=Application\n\

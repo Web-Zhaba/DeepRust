@@ -18,6 +18,7 @@ BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
 UDEV_DEST="/etc/udev/rules.d/70-deeprust.rules"
+TMPFILES_DEST="/etc/tmpfiles.d/deeprust.conf"
 
 say()  { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -44,16 +45,17 @@ if [[ -n "$SELF" && -f "$SELF" ]]; then
 fi
 
 require_sudo() {
-    command -v sudo >/dev/null 2>&1 || die "sudo is required to install udev rules ($UDEV_DEST)"
-    say "Requesting sudo for udev rules"
+    command -v sudo >/dev/null 2>&1 || die "sudo is required to install udev/tmpfiles rules ($UDEV_DEST, $TMPFILES_DEST)"
+    say "Requesting sudo for udev and tmpfiles rules"
     sudo -v || die "sudo authentication failed"
 }
 
 reload_udev() {
     sudo udevadm control --reload-rules
-    # Re-apply permissions/ACLs to existing devices (hidraw + RAPL powercap).
+    # Re-apply permissions/ACLs to existing devices (hidraw + RAPL powercap + hwmon).
     sudo udevadm trigger --action=change --subsystem-match=hidraw || true
     sudo udevadm trigger --action=change --subsystem-match=powercap || true
+    sudo udevadm trigger --action=change --subsystem-match=hwmon || true
 }
 
 do_uninstall() {
@@ -68,9 +70,9 @@ do_uninstall() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user daemon-reload >/dev/null 2>&1 || true
     fi
-    if [[ -f "$UDEV_DEST" || -f /etc/udev/rules.d/99-deeprust.rules ]]; then
+    if [[ -f "$UDEV_DEST" || -f /etc/udev/rules.d/99-deeprust.rules || -f "$TMPFILES_DEST" ]]; then
         require_sudo
-        sudo rm -f "$UDEV_DEST" /etc/udev/rules.d/99-deeprust.rules
+        sudo rm -f "$UDEV_DEST" /etc/udev/rules.d/99-deeprust.rules "$TMPFILES_DEST"
         reload_udev
     fi
     say "DeepRust uninstalled. Config and logs in ~/.config/deeprust were kept."
@@ -161,6 +163,7 @@ fi
 RULE_SRC="$PKG_SRC/70-deeprust.rules"
 # Compatibility with release tarballs cut before the 70- rename.
 [[ -f "$RULE_SRC" ]] || RULE_SRC="$PKG_SRC/99-deeprust.rules"
+TMPFILES_SRC="$PKG_SRC/deeprust.conf"
 UNIT_SRC="$PKG_SRC/deeprustd.service"
 DESKTOP_SRC="$PKG_SRC/deeprust.desktop"
 for f in "$BIN_SRC/deeprustd" "$BIN_SRC/deeprust-gui" "$RULE_SRC" "$UNIT_SRC" "$DESKTOP_SRC"; do
@@ -192,6 +195,32 @@ if [[ -f /etc/udev/rules.d/99-deeprust.rules ]]; then
     sudo rm -f /etc/udev/rules.d/99-deeprust.rules
 fi
 reload_udev
+
+# ---------------------------------------------------------------------------
+# tmpfiles rule: make the SMBIOS/DMI table readable by the user daemon
+# ---------------------------------------------------------------------------
+say "Installing tmpfiles rule -> $TMPFILES_DEST"
+TMPF_TMP="$(mktemp)"
+if [[ -f "$TMPFILES_SRC" ]]; then
+    cat "$TMPFILES_SRC" > "$TMPF_TMP"
+fi
+# Older release tarballs predate this rule; always include it.
+if ! grep -q '/sys/firmware/dmi/tables/DMI' "$TMPF_TMP"; then
+    cat >> "$TMPF_TMP" <<'TMPF'
+
+# Allow unprivileged DeepRust processes to read SMBIOS Type 17 memory records.
+z /sys/firmware/dmi/tables/DMI 0644 root root -
+TMPF
+fi
+sudo install -Dm644 "$TMPF_TMP" "$TMPFILES_DEST"
+rm -f "$TMPF_TMP"
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    sudo systemd-tmpfiles --create "$TMPFILES_DEST" || true
+fi
+# Apply immediately even if tmpfiles skipped/changed nothing for the current boot.
+if [[ -e /sys/firmware/dmi/tables/DMI ]]; then
+    sudo chmod 0644 /sys/firmware/dmi/tables/DMI || true
+fi
 
 # ---------------------------------------------------------------------------
 # User binaries, systemd user unit, desktop entry and icon

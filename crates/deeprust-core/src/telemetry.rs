@@ -573,12 +573,13 @@ mod linux {
                             .and_then(read_u64_simple)
                             .map(|b| b / (1024 * 1024))
                             .unwrap_or(0);
-                        let gpu_label = match vendor.to_ascii_lowercase().as_str() {
-                            "0x1002" => format!("AMD GPU ({s}, {device})"),
-                            "0x10de" => format!("NVIDIA GPU ({s}, {device})"),
-                            "0x8086" => format!("Intel GPU ({s}, {device})"),
-                            _ => format!("GPU ({s})"),
-                        };
+                        let gpu_label = crate::sysinfo::pci_gpu_name(&vendor, &device)
+                            .unwrap_or_else(|| match vendor.to_ascii_lowercase().as_str() {
+                                "0x1002" => format!("AMD GPU ({s}, {device})"),
+                                "0x10de" => format!("NVIDIA GPU ({s}, {device})"),
+                                "0x8086" => format!("Intel GPU ({s}, {device})"),
+                                _ => format!("GPU ({s})"),
+                            });
                         let discrete =
                             vram_total_mb >= 2048 || vendor.eq_ignore_ascii_case("0x10de");
                         drm_gpus.push(DrmGpuSource {

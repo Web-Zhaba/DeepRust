@@ -1790,6 +1790,8 @@ mod linux_backend {
 
             let mut channels = Vec::new();
             let mut writable_count = 0usize;
+            let mut seen_chips: Vec<String> = Vec::new();
+            let mut gpu_pwm_seen = false;
 
             for (_, dir_name, dir) in hwmon_dirs {
                 let chip = fs::read_to_string(dir.join("name"))
@@ -1797,9 +1799,13 @@ mod linux_backend {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(dir_name);
+                seen_chips.push(chip.clone());
 
                 // Never let CPU temperature throttle discrete/integrated GPU fans.
                 if is_gpu_hwmon_chip(&chip) {
+                    if !discover_pwm_indices(&dir).is_empty() {
+                        gpu_pwm_seen = true;
+                    }
                     continue;
                 }
 
@@ -1839,13 +1845,31 @@ mod linux_backend {
             }
 
             if channels.is_empty() {
+                log_warn(&format!(
+                    "fan_control: no motherboard hwmon PWM interface (hwmon chips: {}; gpu_pwm={})",
+                    if seen_chips.is_empty() {
+                        "none".to_string()
+                    } else {
+                        seen_chips.join(", ")
+                    },
+                    gpu_pwm_seen
+                ));
+                let has_superio = Path::new("/sys/module/nct6775").exists()
+                    || Path::new("/sys/module/it87").exists();
+                let note = if gpu_pwm_seen {
+                    "No motherboard PWM hwmon found (GPU fans are skipped). Run: sudo sensors-detect; load nct6775 or it87; restart."
+                } else if has_superio {
+                    "Super I/O hwmon loaded, but no PWM headers exposed. Check BIOS fan control settings."
+                } else {
+                    "No motherboard PWM hwmon found. Run: sudo sensors-detect; load nct6775 or it87; restart."
+                };
                 return (
                     None,
                     FanControllerStatus {
                         backend_name: "hwmon",
                         available: false,
                         needs_admin: false,
-                        note: "No hwmon PWM fan control interfaces found".to_string(),
+                        note: note.to_string(),
                     },
                 );
             }
