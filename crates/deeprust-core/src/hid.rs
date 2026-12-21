@@ -14,6 +14,7 @@ use std::io;
 pub enum HidError {
     NotFound,
     PermissionDenied(String),
+    DeviceBusy(String),
     Io(io::Error),
     UnsupportedOs,
 }
@@ -22,9 +23,22 @@ impl fmt::Display for HidError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => write!(f, "no DeepCool Digital HID device found (VID 0x3633)"),
-            Self::PermissionDenied(path) => write!(
+            Self::PermissionDenied(path) => {
+                if cfg!(target_os = "windows") {
+                    write!(
+                        f,
+                        "access denied opening {path} — try running as Administrator or closing competing RGB/monitor software"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "permission denied opening {path} — install packaging/99-deeprust.rules and reload udev (or run as root)"
+                    )
+                }
+            }
+            Self::DeviceBusy(path) => write!(
                 f,
-                "permission denied opening {path} — install packaging/99-deeprust.rules and reload udev (or run as root)"
+                "device {path} is busy (sharing violation) — close other software using it (e.g. DeepCool app)"
             ),
             Self::Io(e) => write!(f, "HID I/O error: {e}"),
             Self::UnsupportedOs => write!(f, "HID backend is not supported on this OS"),
@@ -120,12 +134,47 @@ impl HidDeviceHandle {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_hid_id(id_val: &str) -> Option<(u16, u16)> {
+    // Format: BUS:VID:PID (hex, e.g. 0003:00003633:00000016)
+    let mut parts = id_val.trim().split(':');
+    let _bus = parts.next()?;
+    let v = parts.next()?.trim_start_matches('0');
+    let p = parts.next()?.trim_start_matches('0');
+    let vid = if v.is_empty() {
+        0
+    } else {
+        u16::from_str_radix(v, 16).ok()?
+    };
+    let pid = if p.is_empty() {
+        0
+    } else {
+        u16::from_str_radix(p, 16).ok()?
+    };
+    Some((vid, pid))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn hidraw_sort_key(name: &str) -> (u32, &str) {
+    let num = name
+        .strip_prefix("hidraw")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(u32::MAX);
+    (num, name)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_vendor_display_caps(usage_page: u16, usage: u16, output_report_len: u16) -> bool {
+    usage_page == 0x00FF && usage == 0x0001 && (output_report_len as usize) >= HID_REPORT_SIZE
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::HidError;
-    use crate::devices::{lookup_device, DeviceInfo, ProtocolFamily, DEEPCOOL_VID};
+    use super::{hidraw_sort_key, parse_hid_id, HidError};
+    use crate::devices::{lookup_device, DeviceInfo, DEEPCOOL_VID};
     use std::fs::{self, File, OpenOptions};
     use std::io;
+    use std::path::Path;
 
     pub fn list_devices() -> Vec<DeviceInfo> {
         let mut out = Vec::new();
@@ -133,7 +182,13 @@ mod linux {
             return out;
         };
         let mut nodes: Vec<_> = entries.flatten().collect();
-        nodes.sort_by_key(|e| e.file_name());
+        nodes.sort_by(|a, b| {
+            let an = a.file_name();
+            let bn = b.file_name();
+            let as_ = an.to_string_lossy();
+            let bs_ = bn.to_string_lossy();
+            hidraw_sort_key(&as_).cmp(&hidraw_sort_key(&bs_))
+        });
 
         for entry in nodes {
             let name = entry.file_name();
@@ -149,18 +204,9 @@ mod linux {
 
             for line in uevent.lines() {
                 if let Some(id_val) = line.strip_prefix("HID_ID=") {
-                    // Format: BUS:VID:PID (hex, e.g. 0003:00003633:00000016)
-                    let mut parts = id_val.split(':');
-                    let _bus = parts.next();
-                    if let (Some(v), Some(p)) = (parts.next(), parts.next()) {
-                        vid = u16::from_str_radix(v.trim_start_matches('0'), 16).unwrap_or(0);
-                        pid = u16::from_str_radix(p.trim_start_matches('0'), 16).unwrap_or(0);
-                        if v.chars().all(|c| c == '0') {
-                            vid = 0;
-                        }
-                        if p.chars().all(|c| c == '0') {
-                            pid = 0;
-                        }
+                    if let Some((v, p)) = parse_hid_id(id_val) {
+                        vid = v;
+                        pid = p;
                     }
                 } else if let Some(n) = line.strip_prefix("HID_NAME=") {
                     product = n.trim().to_string();
@@ -172,20 +218,32 @@ mod linux {
             if vid != DEEPCOOL_VID {
                 continue;
             }
-            let protocol = lookup_device(vid, pid)
-                .map(|s| s.protocol)
-                .unwrap_or(ProtocolFamily::ChDigital06);
+            let Some(spec) = lookup_device(vid, pid) else {
+                continue;
+            };
             out.push(DeviceInfo {
                 path: format!("/dev/{name_s}"),
                 vid,
                 pid,
                 product,
-                manufacturer: "DC".to_string(),
+                manufacturer: read_sysfs_manufacturer(&entry.path()),
                 serial,
-                protocol,
+                protocol: spec.protocol,
             });
         }
         out
+    }
+
+    fn read_sysfs_manufacturer(entry_path: &Path) -> String {
+        for rel in ["device/manufacturer", "device/../../manufacturer"] {
+            if let Ok(s) = fs::read_to_string(entry_path.join(rel)) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        "DC".to_string()
     }
 
     pub fn open_hidraw(path: &str) -> Result<File, HidError> {
@@ -201,8 +259,8 @@ mod linux {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use super::HidError;
-    use crate::devices::{lookup_device, DeviceInfo, ProtocolFamily, DEEPCOOL_VID};
+    use super::{is_vendor_display_caps, HidError};
+    use crate::devices::{lookup_device, DeviceInfo, DEEPCOOL_VID};
     use crate::protocol::HID_REPORT_SIZE;
     use std::ffi::c_void;
     use std::io;
@@ -232,6 +290,27 @@ mod windows {
         version_number: u16,
     }
 
+    #[repr(C)]
+    struct HidpCaps {
+        usage: u16,
+        usage_page: u16,
+        input_report_byte_length: u16,
+        output_report_byte_length: u16,
+        feature_report_byte_length: u16,
+        reserved: [u16; 17],
+        number_link_collection_nodes: u16,
+        number_input_button_caps: u16,
+        number_input_value_caps: u16,
+        number_input_data_indices: u16,
+        number_output_button_caps: u16,
+        number_output_value_caps: u16,
+        number_output_data_indices: u16,
+        number_feature_button_caps: u16,
+        number_feature_value_caps: u16,
+        number_feature_data_indices: u16,
+    }
+
+    const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
     const DIGCF_PRESENT: u32 = 0x02;
     const DIGCF_DEVICEINTERFACE: u32 = 0x10;
     const INVALID_HANDLE_VALUE: isize = -1;
@@ -239,6 +318,8 @@ mod windows {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 0x01;
     const FILE_SHARE_WRITE: u32 = 0x02;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
 
     #[link(name = "hid")]
     extern "system" {
@@ -247,6 +328,9 @@ mod windows {
         fn HidD_GetProductString(handle: isize, buf: *mut u16, buf_len: u32) -> u8;
         fn HidD_GetManufacturerString(handle: isize, buf: *mut u16, buf_len: u32) -> u8;
         fn HidD_GetSerialNumberString(handle: isize, buf: *mut u16, buf_len: u32) -> u8;
+        fn HidD_GetPreparsedData(handle: isize, preparsed_data: *mut *mut c_void) -> u8;
+        fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> u8;
+        fn HidP_GetCaps(preparsed_data: *mut c_void, caps: *mut HidpCaps) -> i32;
     }
 
     #[link(name = "setupapi")]
@@ -308,6 +392,30 @@ mod windows {
         }
     }
 
+    struct OwnedDevInfo(isize);
+
+    impl Drop for OwnedDevInfo {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
+                unsafe {
+                    SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedPreparsedData(*mut c_void);
+
+    impl Drop for OwnedPreparsedData {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    HidD_FreePreparsedData(self.0);
+                }
+            }
+        }
+    }
+
     pub fn list_devices() -> Vec<DeviceInfo> {
         let mut out = Vec::new();
         let mut guid = Guid {
@@ -324,6 +432,14 @@ mod windows {
         if set == INVALID_HANDLE_VALUE || set == 0 {
             return out;
         }
+        let dev_info = OwnedDevInfo(set);
+
+        // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows, 6 on 32-bit
+        let cb_size: u32 = if cfg!(target_pointer_width = "64") {
+            8
+        } else {
+            6
+        };
 
         let mut idx = 0u32;
         loop {
@@ -339,7 +455,7 @@ mod windows {
                 reserved: 0,
             };
             let ok = unsafe {
-                SetupDiEnumDeviceInterfaces(set, ptr::null(), &guid, idx, &mut iface)
+                SetupDiEnumDeviceInterfaces(dev_info.0, ptr::null(), &guid, idx, &mut iface)
             };
             idx += 1;
             if ok == 0 {
@@ -349,7 +465,7 @@ mod windows {
             let mut required = 0u32;
             unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
-                    set,
+                    dev_info.0,
                     &iface,
                     ptr::null_mut(),
                     0,
@@ -357,17 +473,16 @@ mod windows {
                     ptr::null_mut(),
                 );
             }
-            if required < 6 {
+            if required < cb_size {
                 continue;
             }
-            let mut buf = vec![0u8; required as usize];
-            // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows, 6 on 32-bit
-            let cb_size: u32 = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
-            buf[..4].copy_from_slice(&cb_size.to_le_bytes());
+            // Allocate as u32 so byte offset 4 (DevicePath) is properly aligned for u16.
+            let mut buf = vec![0u32; (required as usize).div_ceil(4)];
+            buf[0] = cb_size;
 
             let ok = unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
-                    set,
+                    dev_info.0,
                     &iface,
                     buf.as_mut_ptr() as *mut c_void,
                     required,
@@ -381,11 +496,13 @@ mod windows {
 
             let path_u16: &[u16] = unsafe {
                 std::slice::from_raw_parts(
-                    buf.as_ptr().add(4) as *const u16,
-                    (buf.len() - 4) / 2,
+                    buf.as_ptr().add(1) as *const u16,
+                    (required as usize - 4) / 2,
                 )
             };
-            let end = path_u16.iter().position(|&c| c == 0).unwrap_or(path_u16.len());
+            let Some(end) = path_u16.iter().position(|&c| c == 0) else {
+                continue;
+            };
             let path = String::from_utf16_lossy(&path_u16[..end]);
 
             // Zero-access query handle reads VID/PID/strings without fighting DeepCool.exe
@@ -416,12 +533,24 @@ mod windows {
             if attrs.vendor_id != DEEPCOOL_VID {
                 continue;
             }
+            let known = lookup_device(attrs.vendor_id, attrs.product_id);
+            let caps = read_hid_caps(owned.0);
+            let protocol = match (known, caps) {
+                (Some(spec), Some(c))
+                    if is_vendor_display_caps(
+                        c.usage_page,
+                        c.usage,
+                        c.output_report_byte_length,
+                    ) =>
+                {
+                    spec.protocol
+                }
+                (Some(spec), None) => spec.protocol,
+                _ => continue,
+            };
             let product = read_hid_string(owned.0, HidD_GetProductString);
             let manufacturer = read_hid_string(owned.0, HidD_GetManufacturerString);
             let serial = read_hid_string(owned.0, HidD_GetSerialNumberString);
-            let protocol = lookup_device(attrs.vendor_id, attrs.product_id)
-                .map(|s| s.protocol)
-                .unwrap_or(ProtocolFamily::ChDigital06);
 
             out.push(DeviceInfo {
                 path,
@@ -434,9 +563,6 @@ mod windows {
             });
         }
 
-        unsafe {
-            SetupDiDestroyDeviceInfoList(set);
-        }
         out
     }
 
@@ -456,15 +582,19 @@ mod windows {
         };
         if h == INVALID_HANDLE_VALUE || h == 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(5) || err.raw_os_error() == Some(32) {
-                return Err(HidError::PermissionDenied(path.to_string()));
-            }
-            return Err(HidError::Io(err));
+            return match err.raw_os_error() {
+                Some(ERROR_ACCESS_DENIED) => Err(HidError::PermissionDenied(path.to_string())),
+                Some(ERROR_SHARING_VIOLATION) => Err(HidError::DeviceBusy(path.to_string())),
+                _ => Err(HidError::Io(err)),
+            };
         }
         Ok(OwnedHandle(h))
     }
 
-    pub fn write_report(handle: &OwnedHandle, report: &[u8; HID_REPORT_SIZE]) -> Result<(), HidError> {
+    pub fn write_report(
+        handle: &OwnedHandle,
+        report: &[u8; HID_REPORT_SIZE],
+    ) -> Result<(), HidError> {
         let mut written = 0u32;
         let ok = unsafe {
             WriteFile(
@@ -478,7 +608,43 @@ mod windows {
         if ok == 0 {
             return Err(HidError::Io(io::Error::last_os_error()));
         }
+        if written as usize != report.len() {
+            return Err(HidError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("short HID write: wrote {written} of {} bytes", report.len()),
+            )));
+        }
         Ok(())
+    }
+
+    fn read_hid_caps(handle: isize) -> Option<HidpCaps> {
+        let mut raw_ppd: *mut c_void = ptr::null_mut();
+        if unsafe { HidD_GetPreparsedData(handle, &mut raw_ppd) } == 0 || raw_ppd.is_null() {
+            return None;
+        }
+        let ppd = OwnedPreparsedData(raw_ppd);
+        let mut caps = HidpCaps {
+            usage: 0,
+            usage_page: 0,
+            input_report_byte_length: 0,
+            output_report_byte_length: 0,
+            feature_report_byte_length: 0,
+            reserved: [0; 17],
+            number_link_collection_nodes: 0,
+            number_input_button_caps: 0,
+            number_input_value_caps: 0,
+            number_input_data_indices: 0,
+            number_output_button_caps: 0,
+            number_output_value_caps: 0,
+            number_output_data_indices: 0,
+            number_feature_button_caps: 0,
+            number_feature_value_caps: 0,
+            number_feature_data_indices: 0,
+        };
+        if unsafe { HidP_GetCaps(ppd.0, &mut caps) } != HIDP_STATUS_SUCCESS {
+            return None;
+        }
+        Some(caps)
     }
 
     fn read_hid_string(
@@ -492,5 +658,59 @@ mod windows {
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
+    }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        #[test]
+        fn hidp_caps_size_matches_windows_abi() {
+            assert_eq!(std::mem::size_of::<HidpCaps>(), 64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hid_id_handles_normal_zero_and_malformed() {
+        assert_eq!(
+            parse_hid_id("0003:00003633:00000016"),
+            Some((0x3633, 0x0016))
+        );
+        assert_eq!(parse_hid_id("0003:00000000:00000000"), Some((0, 0)));
+        assert_eq!(parse_hid_id("0003:00003633:00000000"), Some((0x3633, 0)));
+        assert_eq!(parse_hid_id("0003:00013633:00000016"), None);
+        assert_eq!(parse_hid_id("0003:ZZZZ:0016"), None);
+        assert_eq!(parse_hid_id("malformed"), None);
+    }
+
+    #[test]
+    fn hidraw_nodes_sort_numerically() {
+        let mut names = ["hidraw10", "hidraw2", "hidraw0", "hidraw11", "hidraw1"];
+        names.sort_by_key(|n| hidraw_sort_key(n));
+        assert_eq!(
+            names,
+            ["hidraw0", "hidraw1", "hidraw2", "hidraw10", "hidraw11"]
+        );
+    }
+
+    #[test]
+    fn vendor_display_caps_filter() {
+        assert!(is_vendor_display_caps(0x00FF, 0x0001, 64));
+        assert!(is_vendor_display_caps(0x00FF, 0x0001, 65));
+        assert!(!is_vendor_display_caps(0x00FF, 0x0001, 32));
+        // Keyboard (0x0001/0x0006) and Consumer Control (0x000C/0x0001)
+        assert!(!is_vendor_display_caps(0x0001, 0x0006, 64));
+        assert!(!is_vendor_display_caps(0x000C, 0x0001, 64));
+    }
+
+    #[test]
+    fn device_busy_display_mentions_sharing_violation() {
+        let msg = HidError::DeviceBusy("\\\\?\\hid#foo".to_string()).to_string();
+        assert!(msg.contains("busy") || msg.contains("sharing violation"));
     }
 }
