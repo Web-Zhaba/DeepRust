@@ -10,7 +10,7 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.4.1`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 6 屏控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.4.2`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 6 屏控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
 
 > **硬件验证状态：** 目前仅 **CH270-DIGITAL (`3633:0016`)** 已在实体硬件上**确认可用**。下文列出的其余 DeepCool Digital 型号均基于静态协议分析实现，在用户完成实机测试前仍标记为**未确认**。如果你拥有其中任意型号，欢迎提交 [设备兼容性报告](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)！
 

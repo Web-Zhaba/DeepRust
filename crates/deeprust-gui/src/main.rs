@@ -29,7 +29,7 @@ use deeprust_core::sysinfo::SystemSpecs;
 use deeprust_core::telemetry::{TelemetryCollector, TelemetrySnapshot};
 use deeprust_core::{DeviceInfo, ProtocolFamily};
 use i18n::{ResolvedLang, Strings};
-use platform::{TrayEvent, TrayHandle, TrayLabels};
+use platform::{SingleInstance, SingleInstanceGuard, TrayEvent, TrayHandle, TrayLabels};
 use render::{Canvas, Rect, TextRenderer, VectorIcon};
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
@@ -373,6 +373,7 @@ pub(crate) enum ConnectionMode {
 struct CliArgs {
     force_demo: bool,
     start_minimized: bool,
+    wait_instance: bool,
     theme: Option<Theme>,
     lang: Option<Language>,
     page: Option<Page>,
@@ -420,6 +421,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         match arg.as_str() {
             "--demo" => cli.force_demo = true,
             "--minimized" | "--tray" => cli.start_minimized = true,
+            "--wait-instance" => cli.wait_instance = true,
             "--compact" => cli.compact = true,
             "--fans-unlocked" => cli.fans_unlocked = true,
             "--theme" => {
@@ -612,7 +614,7 @@ fn quote_win32_arg(arg: &str) -> String {
 #[cfg(any(target_os = "windows", test))]
 fn format_relaunch_args<I: IntoIterator<Item = String>>(args: I) -> String {
     args.into_iter()
-        .filter(|a| !matches!(a.as_str(), "--minimized" | "--tray"))
+        .filter(|a| !matches!(a.as_str(), "--minimized" | "--tray" | "--wait-instance"))
         .map(|a| quote_win32_arg(&a))
         .collect::<Vec<_>>()
         .join(" ")
@@ -727,6 +729,8 @@ struct App {
     context: Option<Context<Rc<Window>>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     tray: Option<TrayHandle>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    instance_guard: Option<SingleInstanceGuard>,
     start_minimized: bool,
     window_visible: bool,
     text: TextRenderer,
@@ -817,6 +821,7 @@ impl App {
         initial_page: Page,
         fans_unlocked_override: bool,
         tray: Option<TrayHandle>,
+        instance_guard: Option<SingleInstanceGuard>,
     ) -> Self {
         platform::apply_priority(cfg.high_priority);
         let lang = resolve_lang(cfg.language);
@@ -879,6 +884,7 @@ impl App {
             context: None,
             surface: None,
             tray,
+            instance_guard,
             start_minimized,
             window_visible,
             text: TextRenderer::load_system_font(),
@@ -1816,11 +1822,16 @@ impl App {
             }
             #[cfg(target_os = "windows")]
             Action::RunAsAdmin => {
-                let args = format_relaunch_args(std::env::args().skip(1));
+                let mut args = format_relaunch_args(std::env::args().skip(1));
+                if !args.is_empty() {
+                    args.push(' ');
+                }
+                args.push_str("--wait-instance");
                 if platform::relaunch_elevated(&args) {
                     logger::log_info("relaunched elevated");
                     self.fan_controller.restore_motherboard_control();
                     let _ = self.tray.take();
+                    let _ = self.instance_guard.take();
                     std::process::exit(0);
                 }
             }
@@ -3241,6 +3252,21 @@ fn main() {
         }
     }
     let cli = parse_cli_args(std::env::args().skip(1));
+    let instance_guard = if cli.force_demo {
+        None
+    } else {
+        let wait_ms = if cli.wait_instance { 5_000 } else { 0 };
+        match platform::acquire_single_instance(wait_ms) {
+            SingleInstance::Acquired(guard) => Some(guard),
+            SingleInstance::AlreadyRunning => {
+                logger::log_info("another deeprust-gui instance is already running; exiting");
+                if !cli.start_minimized {
+                    platform::notify_existing_instance();
+                }
+                return;
+            }
+        }
+    };
     let cfg_path = Config::default_path();
     let mut cfg = Config::load_or_default(&cfg_path);
     // Session overrides only — never auto-saved unless the user interacts with a setting.
@@ -3279,6 +3305,7 @@ fn main() {
         initial_page,
         cli.fans_unlocked,
         tray,
+        instance_guard,
     );
     let _ = event_loop.run_app(&mut app);
 }
@@ -3454,6 +3481,7 @@ mod tests {
             [
                 "--minimized",
                 "--tray",
+                "--wait-instance",
                 "--theme",
                 "dark",
                 "--page",

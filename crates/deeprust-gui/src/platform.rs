@@ -73,6 +73,7 @@ mod imp {
     const WM_APP: u32 = 0x8000;
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_SET_HOTKEYS: u32 = WM_APP + 2;
+    const WM_SHOW_EXISTING: u32 = WM_APP + 3;
     const WM_COMMAND: u32 = 0x0111;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
@@ -132,6 +133,13 @@ mod imp {
     const REG_SZ: u32 = 1;
     const REG_DWORD: u32 = 4;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+    const MSGFLT_ALLOW: u32 = 1;
+    const INSTANCE_MUTEX_NAME: &str = r"Local\DeepRustGuiSingleInstance";
+    const TRAY_WND_CLASS: &str = "DeepRustTrayMsgWnd";
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const IDI_APPLICATION: usize = 32512;
@@ -207,6 +215,9 @@ mod imp {
         fn GetCurrentProcess() -> isize;
         fn SetPriorityClass(process: isize, class: u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+        fn CreateMutexW(mutex_attrs: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn ReleaseMutex(handle: isize) -> i32;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
         fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
         fn GlobalFree(mem: isize) -> isize;
         fn GlobalLock(mem: isize) -> *mut c_void;
@@ -231,6 +242,13 @@ mod imp {
             param: *mut c_void,
         ) -> isize;
         fn DestroyWindow(hwnd: isize) -> i32;
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: isize,
+            message: u32,
+            action: u32,
+            change_filter_struct: *mut c_void,
+        ) -> i32;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
@@ -418,6 +436,10 @@ mod imp {
                 }
                 0
             }
+            WM_SHOW_EXISTING => {
+                send_tray(TrayEvent::Show);
+                0
+            }
             WM_HOTKEY => {
                 if wparam == HOTKEY_ID_POWER as usize {
                     send_tray(TrayEvent::TogglePower);
@@ -521,7 +543,7 @@ mod imp {
             let (tx, rx) = std::sync::mpsc::channel::<isize>();
             let join = thread::spawn(move || unsafe {
                 let hinst = GetModuleHandleW(ptr::null());
-                let cls_name = wide_z("DeepRustTrayMsgWnd");
+                let cls_name = wide_z(TRAY_WND_CLASS);
                 let wc = WndClassW {
                     style: 0,
                     lpfn_wnd_proc: Some(tray_wnd_proc),
@@ -578,6 +600,12 @@ mod imp {
                 }
 
                 let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    WM_SHOW_EXISTING,
+                    MSGFLT_ALLOW,
+                    ptr::null_mut(),
+                );
                 if hotkeys_enabled {
                     register_hotkeys(hwnd);
                 }
@@ -708,6 +736,66 @@ mod imp {
             );
             CloseHandle(token);
             ok != 0 && elev != 0
+        }
+    }
+
+    pub struct SingleInstanceGuard(isize);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = ReleaseMutex(self.0);
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub enum SingleInstance {
+        Acquired(SingleInstanceGuard),
+        AlreadyRunning,
+    }
+
+    fn acquire_named_instance(name: &str, wait_ms: u32) -> SingleInstance {
+        let wide = wide_z(name);
+        unsafe {
+            let handle = CreateMutexW(ptr::null(), 1, wide.as_ptr());
+            let err = GetLastError();
+            if handle == 0 {
+                if err == ERROR_ACCESS_DENIED {
+                    return SingleInstance::AlreadyRunning;
+                }
+                logger::log_warn(&format!(
+                    "CreateMutexW({name}) failed (err={err}); continuing without single-instance lock"
+                ));
+                return SingleInstance::Acquired(SingleInstanceGuard(0));
+            }
+            if err == ERROR_ALREADY_EXISTS {
+                if wait_ms > 0 {
+                    let rc = WaitForSingleObject(handle, wait_ms);
+                    if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
+                        return SingleInstance::Acquired(SingleInstanceGuard(handle));
+                    }
+                }
+                let _ = CloseHandle(handle);
+                return SingleInstance::AlreadyRunning;
+            }
+            SingleInstance::Acquired(SingleInstanceGuard(handle))
+        }
+    }
+
+    pub fn acquire_single_instance(wait_ms: u32) -> SingleInstance {
+        acquire_named_instance(INSTANCE_MUTEX_NAME, wait_ms)
+    }
+
+    pub fn notify_existing_instance() {
+        let cls = wide_z(TRAY_WND_CLASS);
+        unsafe {
+            let hwnd = FindWindowW(cls.as_ptr(), ptr::null());
+            if hwnd != 0 {
+                let _ = PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0);
+            }
         }
     }
 
@@ -987,6 +1075,42 @@ mod imp {
             assert!(p.is_absolute());
             assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("schtasks.exe"));
         }
+
+        #[test]
+        fn single_instance_mutex_blocks_duplicate_and_waits_for_release() {
+            let name = format!(
+                r"Local\DeepRustGuiSingleInstanceTest_{}",
+                std::process::id()
+            );
+            let first = match acquire_named_instance(&name, 0) {
+                SingleInstance::Acquired(g) => g,
+                SingleInstance::AlreadyRunning => panic!("first acquisition must succeed"),
+            };
+
+            // Verify duplicate acquisition fails from another thread (same thread re-enters mutexes).
+            let name_dup = name.clone();
+            let dup_blocked = std::thread::spawn(move || {
+                matches!(
+                    acquire_named_instance(&name_dup, 0),
+                    SingleInstance::AlreadyRunning
+                )
+            })
+            .join()
+            .expect("thread join");
+            assert!(dup_blocked);
+
+            // Verify waiting acquisition succeeds once the first guard is dropped.
+            let name_wait = name.clone();
+            let waiter = std::thread::spawn(move || {
+                matches!(
+                    acquire_named_instance(&name_wait, 2_000),
+                    SingleInstance::Acquired(_)
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(first);
+            assert!(waiter.join().expect("waiter join"));
+        }
     }
 }
 
@@ -1051,6 +1175,20 @@ mod imp {
         });
         true
     }
+
+    pub struct SingleInstanceGuard;
+
+    pub enum SingleInstance {
+        Acquired(SingleInstanceGuard),
+        #[allow(dead_code)]
+        AlreadyRunning,
+    }
+
+    pub fn acquire_single_instance(_wait_ms: u32) -> SingleInstance {
+        SingleInstance::Acquired(SingleInstanceGuard)
+    }
+
+    pub fn notify_existing_instance() {}
 
     pub fn apply_priority(fast: bool) {
         #[cfg(target_os = "linux")]
@@ -1173,8 +1311,9 @@ mod imp {
 }
 
 pub use imp::{
-    apply_priority, copy_to_clipboard, is_autostart_enabled, open_path_in_os, set_autostart,
-    system_prefers_dark, update_tray_labels, TrayHandle,
+    acquire_single_instance, apply_priority, copy_to_clipboard, is_autostart_enabled,
+    notify_existing_instance, open_path_in_os, set_autostart, system_prefers_dark,
+    update_tray_labels, SingleInstance, SingleInstanceGuard, TrayHandle,
 };
 #[cfg(target_os = "windows")]
 pub use imp::{
