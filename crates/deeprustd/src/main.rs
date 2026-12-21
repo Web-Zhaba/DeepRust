@@ -665,11 +665,9 @@ fn spawn_ipc_server(
     shared: Arc<Mutex<Config>>,
     config_path: PathBuf,
 ) -> Option<thread::JoinHandle<()>> {
-    use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+    use std::fs::{self, File, OpenOptions, Permissions};
     use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::fs::{
-        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
-    };
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -692,49 +690,6 @@ fn spawn_ipc_server(
     const O_NOFOLLOW: i32 = 0o100000;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     const O_NOFOLLOW: i32 = 0o400000;
-
-    fn ensure_socket_parent_dir(path: &Path) -> std::io::Result<()> {
-        let Some(parent) = path.parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() {
-            return Ok(());
-        }
-        let euid = unsafe { geteuid() };
-        let is_deeprust_tmp = parent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == format!("deeprust-{euid}"));
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        "IPC socket parent is not a real directory",
-                    ));
-                }
-                if meta.uid() != euid {
-                    return Err(std::io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        "IPC socket parent is not owned by current user",
-                    ));
-                }
-                if is_deeprust_tmp && (meta.mode() & 0o077) != 0 {
-                    fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-                fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
-    }
 
     fn acquire_ipc_lock(socket_path: &Path) -> std::io::Result<Option<File>> {
         let mut lock_os = socket_path.as_os_str().to_os_string();
@@ -847,7 +802,7 @@ fn spawn_ipc_server(
     }
 
     let path = ipc::socket_path();
-    if let Err(e) = ensure_socket_parent_dir(&path) {
+    if let Err(e) = ipc::ensure_socket_parent_dir(&path) {
         logger::log_warn(&format!(
             "IPC parent dir check failed for {}: {e}",
             path.display()

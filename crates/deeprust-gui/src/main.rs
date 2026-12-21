@@ -16,7 +16,7 @@ mod views;
 use deeprust_core::config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
 use deeprust_core::fan_control::{FanChannelState, FanControlConfig, FanController, FanPreset};
 use deeprust_core::hid::{list_devices, HidDeviceHandle, HidError};
-use deeprust_core::ipc;
+use deeprust_core::ipc::{self, decode_ipc_value, encode_ipc_value};
 use deeprust_core::logger;
 use deeprust_core::protocol::{
     active_frame_len, build_close_report, build_init_report, build_update_report_with_alert,
@@ -439,45 +439,6 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
         }
     }
     cli
-}
-
-fn encode_ipc_value(s: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            ' ' => out.push_str("%20"),
-            '\t' => out.push_str("%09"),
-            '\n' => out.push_str("%0A"),
-            '\r' => out.push_str("%0D"),
-            c if c.is_ascii_control() => {
-                let _ = write!(out, "%{:02X}", c as u8);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn decode_ipc_value(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (h1, h2) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_ipc_bool(v: &str) -> Option<bool> {
