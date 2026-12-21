@@ -375,10 +375,12 @@ impl Config {
         }
         cfg.warn_temp_c = cfg.warn_temp_c.clamp(40, 110);
         cfg.crit_temp_c = cfg.crit_temp_c.clamp(45, 115).max(cfg.warn_temp_c);
-        // Global hotkeys are implemented only on Windows; Linux users bind the
-        // daemon IPC commands from their desktop environment instead.
+        // Global hotkeys and elevated process priority are implemented only on
+        // Windows; Linux users bind the daemon IPC commands from their desktop
+        // environment instead.
         if !cfg!(target_os = "windows") {
             cfg.hotkeys_enabled = false;
+            cfg.high_priority = false;
         }
         cfg
     }
@@ -682,7 +684,7 @@ mod tests {
             device_serial: "1F88F14005A6".to_string(),
             psu_rated_w: 750,
             hide_to_tray: true,
-            high_priority: true,
+            high_priority: cfg!(target_os = "windows"),
             theme: Theme::Light,
             warn_temp_c: 70,
             crit_temp_c: 92,
@@ -721,10 +723,12 @@ mod tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn hotkeys_are_always_disabled_on_non_windows() {
-        let cfg = Config::parse_toml("hotkeys_enabled = true\n");
+    fn windows_only_startup_settings_are_disabled_on_non_windows() {
+        let cfg = Config::parse_toml("hotkeys_enabled = true\nhigh_priority = true\n");
         assert!(!cfg.hotkeys_enabled);
+        assert!(!cfg.high_priority);
         assert!(!Config::default().hotkeys_enabled);
+        assert!(!Config::default().high_priority);
     }
 
     #[test]

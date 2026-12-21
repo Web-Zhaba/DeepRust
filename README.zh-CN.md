@@ -10,7 +10,9 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.4.2`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 6 屏控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.5.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 6 屏控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
+
+> **Linux 一键安装：** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
 > **硬件验证状态：** 目前仅 **CH270-DIGITAL (`3633:0016`)** 已在实体硬件上**确认可用**。下文列出的其余 DeepCool Digital 型号均基于静态协议分析实现，在用户完成实机测试前仍标记为**未确认**。如果你拥有其中任意型号，欢迎提交 [设备兼容性报告](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)！
 
@@ -25,17 +27,30 @@
 3. 在原生 Linux 实体硬件上确认稳定运行（而不仅限于 CI 构建通过）。
 
 ```text
-总体进度:                [██████████░░░░░░░░░░]  52%  (三项标准均值: 5% / 100% / 50%)
+总体进度:                [██████████████░░░░░░]  68%  (三项标准均值: 5% / 100% / 100%)
 
 设备硬件验证             [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 款设备已实机确认)
-完整功能对等 (v0.3.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、设置)
-Linux 实机测试           [██████████░░░░░░░░░░]  50%  (CI 构建与测试通过；待实机验证)
-Windows 套件 (v0.3.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
+完整功能对等 (v0.5.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、设置)
+Linux 实机测试           [████████████████████] 100%  (已在实体硬件确认；CH270-DIGITAL、hwmon、SMBIOS)
+Windows 套件 (v0.5.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
 ```
 
 > **说明：** 早期版本的进度条排除了监控图表与风扇控制。自 `v0.3.0` 起，进度条按**完整 100% 标准**如实评估上述三项发布门槛（20 款设备实机验证、DeepCool 1.2.18 全功能对等、原生 Linux 实机测试）。关于 DeepCool 1.2.18 的净室（clean-room）审计，请参阅 [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)。
 
-## v0.3.0 更新亮点
+## v0.5.0 更新亮点
+
+- **原生 Linux 正式版（实机验证）** —— 已在实体硬件上确认（CH270-DIGITAL、CPU/GPU/PSU 遥测、SMBIOS 内存模块、`pci.ids` GPU 名称，以及在 ASUS `nct6799` 主板上通过 `hwmon` 控制风扇）。Linux 一键安装：
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+  ```
+
+  脚本会安装 udev 规则（hidraw、RAPL、hwmon PWM）、DMI tmpfiles 规则、可执行文件、桌面快捷方式与 `deeprustd.service`。
+- **Linux 硬件信息与风扇控制修复** —— “电脑配置”现在从 SMBIOS 读取真实 DDR5 内存条（并以 `/proc/meminfo` 作为回退），GPU 名称通过 `pci.ids` 解析而不再显示 PCI 代码。智能风扇控制改进了 hwmon 诊断，为 Nuvoton/ITE/Fintek/Winbond Super I/O 的 PWM 通道添加 udev 权限，并在通道不可写时显示明确提示。
+- **Linux 启动设置** —— 全局快捷键与高优先级在 Linux 下禁用，设置页仅保留开机自启，自启时打开可见的 GUI 窗口（`--minimized` 仅用于 Windows）。Super I/O 风扇驱动（`nct6775`、`it87` 等）可通过 `/etc/modules-load.d/deeprust-sensors.conf` 设为开机加载。
+- **MCP 服务器** —— `deeprustd --mcp` 的全部 7 个工具均已端到端验证，OpenCode V2 客户端配置记录在 [docs/MCP.md](docs/MCP.md)。
+
+### 早期版本（`v0.3.0`）
 
 `v0.3.0` 将 DeepRust 扩展为对标 DeepCool 1.2.18 的**完整 6 屏套件** —— 依然保持零 GPU 开销纯软件渲染与零冗余依赖：
 
@@ -186,7 +201,7 @@ deeprust-gui --demo # 使用合成遥测数据启动（不接触 HID）
 
 若 `deeprustd` 已在运行，`deeprust-gui` 会通过 `$XDG_RUNTIME_DIR/deeprust.sock` 与其通信，不会争用 `/dev/hidraw*`；若未检测到守护进程或设备，GUI 会平滑回退至直连 USB 或 Demo 演示模式。Linux 下可在桌面环境中将全局快捷键绑定至 `deeprustd --toggle-power` 与 `deeprustd --next-mode`（示例见 [docs/MCP.md](docs/MCP.md)）。
 
-Linux 下没有系统托盘，全局快捷键默认关闭（`hotkeys_enabled` 强制为 `false`）——请使用上面的桌面环境快捷键绑定。因此设置页的启动项在 Linux 下只保留**开机自启**：它写入 `~/.config/autostart/deeprust.desktop`，登录后显示 GUI 窗口。主板风扇控制需要加载 Super I/O 驱动（`nct6775`、`it87` 等）：运行 `sudo sensors-detect` 或 `sudo modprobe nct6775`；安装脚本的 udev 规则会让已暴露的 `pwm*` 通道对用户守护进程可写。
+Linux 下没有系统托盘，全局快捷键默认关闭（`hotkeys_enabled` 强制为 `false`）——请使用上面的桌面环境快捷键绑定。因此设置页的启动项在 Linux 下只保留**开机自启**：它写入 `~/.config/autostart/deeprust.desktop`，登录后显示 GUI 窗口。主板风扇控制需要加载 Super I/O 驱动（`nct6775`、`it87` 等）：运行 `sudo sensors-detect` 或 `sudo modprobe nct6775`，并用例如 `echo nct6775 | sudo tee /etc/modules-load.d/deeprust-sensors.conf` 使其开机自动加载；安装脚本的 udev 规则会让已暴露的 `pwm*` 通道对用户守护进程可写。
 
 ## CLI 用法
 

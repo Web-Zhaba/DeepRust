@@ -10,7 +10,9 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#quick-start)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.4.2`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.2 MB native binary suite and full 6-screen control panel.
+Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.5.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.2 MB native binary suite and full 6-screen control panel.
+
+> **Linux one-command install:** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
 > **Hardware verification status:** Only **CH270-DIGITAL (`3633:0016`)** is currently **confirmed working** on physical hardware. All other DeepCool Digital models listed below are implemented from static protocol analysis and remain **unconfirmed** until tested by users on real hardware. Have one of them? Please open a [Device Compatibility Report](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)!
 
@@ -25,17 +27,30 @@ DeepRust reaches **100%** only when **all three** of the following criteria are 
 3. Confirmed stable real-hardware operation on native Linux (not just CI builds).
 
 ```text
-Overall:                 [██████████░░░░░░░░░░]  52%  (avg of 3 criteria: 5% / 100% / 50%)
+Overall:                 [██████████████░░░░░░]  68%  (avg of 3 criteria: 5% / 100% / 100%)
 
 Device Verification      [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 devices confirmed on hardware)
-Full App Parity (v0.4.2) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, Settings)
-Linux Hardware Testing   [██████████░░░░░░░░░░]  50%  (CI build & tests pass; awaiting real HW test)
-Windows Suite (v0.4.2)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
+Full App Parity (v0.5.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, Settings)
+Linux Hardware Testing   [████████████████████] 100%  (verified on real hardware; CH270-DIGITAL, hwmon fans, SMBIOS RAM)
+Windows Suite (v0.5.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
 ```
 
 > **Note:** Previous releases excluded monitoring graphs and fan control from the parity bar. Starting with `v0.3.0`, the progress bar measures the **full 100% criterion** across all three release gates (20-device hardware verification, full DeepCool 1.2.18 suite parity, and native Linux real-hardware testing). See [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md) for the clean-room audit against DeepCool 1.2.18.
 
-## What's New in v0.4.2
+## What's New in v0.5.0
+
+- **Native Linux release, verified on real hardware** — confirmed on physical hardware (CH270-DIGITAL, CPU/GPU/PSU telemetry, SMBIOS memory modules, `pci.ids` GPU names, and motherboard fan control via `hwmon` on an ASUS `nct6799` board). One-command Linux install:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+  ```
+
+  It installs the udev rules (hidraw, RAPL power, hwmon PWM), the DMI tmpfiles rule, binaries, desktop entry, and `deeprustd.service`.
+- **Linux specs & fan control fixes** — System Configuration now reads real DDR5 modules from SMBIOS (with `/proc/meminfo` fallback) and resolves GPU names from `pci.ids` instead of showing PCI IDs. Smart Fan Control gets actionable hwmon diagnostics and udev permissions for Nuvoton/ITE/Fintek/Winbond Super I/O PWM channels, plus a clear notice when channels are not writable.
+- **Linux startup settings** — global hotkeys and elevated priority are disabled on Linux, Settings keeps only Autostart, and autostart launches the visible GUI window (`--minimized` is Windows-only). Super I/O fan drivers (`nct6775`, `it87`, etc.) can be persisted at boot via `/etc/modules-load.d/deeprust-sensors.conf`.
+- **MCP server** — all 7 `deeprustd --mcp` tools verified end-to-end, with OpenCode V2 client configuration documented in [docs/MCP.md](docs/MCP.md).
+
+### Earlier (`v0.4.2`)
 
 - **Single-instance guard on Windows** — `deeprust-gui` now acquires a per-session named mutex (`Local\DeepRustGuiSingleInstance`) so two GUI processes can no longer open the same HID display simultaneously and fight over `CPU`/`GPU`/`PSU` modes. Launching a second copy brings the existing window to the front (unless started with `--minimized`), and **Run as Admin** performs a clean mutex handoff via `--wait-instance`.
 
@@ -196,7 +211,7 @@ deeprust-gui --demo # Launch with synthetic telemetry (does not touch HID)
 
 If `deeprustd` is already running, `deeprust-gui` communicates with it over `$XDG_RUNTIME_DIR/deeprust.sock` without contending on `/dev/hidraw*`. If no daemon or device is active, the GUI seamlessly falls back to direct USB mode or Demo telemetry mode. On Linux, bind your desktop environment's global shortcuts to `deeprustd --toggle-power` and `deeprustd --next-mode` (examples in [docs/MCP.md](docs/MCP.md)).
 
-On Linux there is no system tray, and global hotkeys are off by default (`hotkeys_enabled` is forced to `false`) — use desktop environment shortcuts as shown above. The Settings startup section therefore exposes only **Autostart**, which writes `~/.config/autostart/deeprust.desktop` and launches the visible GUI window on login. For motherboard fan control, load your board's Super I/O driver (`nct6775`, `it87`, etc.) via `sudo sensors-detect` / `sudo modprobe nct6775`; the installer's udev rule makes the exposed `pwm*` channels writable by the user daemon.
+On Linux there is no system tray, and global hotkeys are off by default (`hotkeys_enabled` is forced to `false`) — use desktop environment shortcuts as shown above. The Settings startup section therefore exposes only **Autostart**, which writes `~/.config/autostart/deeprust.desktop` and launches the visible GUI window on login. For motherboard fan control, load your board's Super I/O driver (`nct6775`, `it87`, etc.) via `sudo sensors-detect` / `sudo modprobe nct6775`, and persist it across reboots with e.g. `echo nct6775 | sudo tee /etc/modules-load.d/deeprust-sensors.conf`; the installer's udev rule makes the exposed `pwm*` channels writable by the user daemon.
 
 ## CLI Usage
 
