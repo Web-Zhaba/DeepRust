@@ -747,6 +747,68 @@ mod imp {
         rc > 32
     }
 
+    pub fn launch_migrate_pawnio_elevated() -> bool {
+        relaunch_elevated("--migrate-pawnio")
+    }
+
+    fn powershell_path() -> Option<PathBuf> {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            return None;
+        }
+        let dir = if (len as usize) < buf.len() {
+            PathBuf::from(OsString::from_wide(&buf[..len as usize]))
+        } else {
+            let mut dyn_buf = vec![0u16; len as usize];
+            let len2 = unsafe { GetSystemDirectoryW(dyn_buf.as_mut_ptr(), dyn_buf.len() as u32) };
+            if len2 == 0 || (len2 as usize) >= dyn_buf.len() {
+                return None;
+            }
+            PathBuf::from(OsString::from_wide(&dyn_buf[..len2 as usize]))
+        };
+        if !dir.is_absolute() {
+            return None;
+        }
+        let ps = dir
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        ps.is_file().then_some(ps)
+    }
+
+    /// Launch an elevated PowerShell window to install PawnIO (via `winget`) and/or download
+    /// official signed modules (`AMDFamily17.bin`, `IntelMSR.bin`, `LpcIO.bin`) into
+    /// `%ProgramFiles%\PawnIO\modules`. Uses a static script with zero interpolated input.
+    pub fn install_pawnio_elevated(install_driver: bool) -> bool {
+        let Some(ps_exe) = powershell_path() else {
+            return open_path_in_os(Path::new("https://pawnio.eu"));
+        };
+        let driver_step = if install_driver {
+            "if(!(Test-Path (Join-Path $pd 'PawnIOLib.dll'))){$w=Get-Command winget -ErrorAction SilentlyContinue;if($w){Write-Host 'Installing PawnIO via winget...';winget install --id namazso.PawnIO --exact --source winget --accept-package-agreements --accept-source-agreements}else{Start-Process 'https://pawnio.eu';Write-Host 'winget not found. Opened https://pawnio.eu';Read-Host 'Press Enter to close';exit 0}};"
+        } else {
+            ""
+        };
+        let script = format!(
+            "try{{$ErrorActionPreference='Stop';$pd=Join-Path $env:ProgramFiles 'PawnIO';$md=Join-Path $pd 'modules';{driver_step}if(!(Test-Path (Join-Path $pd 'PawnIOLib.dll'))){{Write-Host 'PawnIO driver is not installed yet.';Start-Process 'https://pawnio.eu';Read-Host 'Press Enter to close';exit 1}};Write-Host 'Downloading signed PawnIO modules...';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$rel=Invoke-RestMethod -Uri 'https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest' -Headers @{{'User-Agent'='DeepRust'}};$asset=$rel.assets|Where-Object{{$_.name -like '*.zip'}}|Select-Object -First 1;if(!$asset -or $asset.browser_download_url -notmatch '^https://github\\.com/namazso/PawnIO\\.Modules/releases/download/'){{throw 'Unexpected release URL'}};$tmp=Join-Path $env:TEMP 'deeprust-pawnio-modules.zip';try{{Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmp -UseBasicParsing;New-Item -ItemType Directory -Force -Path $md|Out-Null;Add-Type -AssemblyName System.IO.Compression.FileSystem;$zip=[IO.Compression.ZipFile]::OpenRead($tmp);try{{$allow=@('AMDFamily17.bin','IntelMSR.bin','LpcIO.bin');foreach($e in $zip.Entries){{if($allow -contains $e.Name -and $e.Length -gt 0 -and $e.Length -le 1048576){{$dst=Join-Path $md $e.Name;$s=$e.Open();try{{$fs=[IO.File]::Create($dst);try{{$s.CopyTo($fs)}}finally{{$fs.Dispose()}}}}finally{{$s.Dispose()}};Write-Host ('Installed ' + $e.Name)}}}}}}finally{{$zip.Dispose()}}}}finally{{Remove-Item $tmp -Force -ErrorAction SilentlyContinue}};Write-Host 'Done!';Start-Sleep -Seconds 2}}catch{{Write-Host $_ -ForegroundColor Red;Read-Host 'Press Enter to close';exit 1}}"
+        );
+        let args = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{script}\"");
+        let op = wide_z("runas");
+        let file = wide_z(&ps_exe.to_string_lossy());
+        let params = wide_z(&args);
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        rc > 32
+    }
+
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VAL: &str = "DeepRust";
     const TASK_NAME: &str = "DeepRust";
@@ -1110,9 +1172,11 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub use imp::relaunch_elevated;
 pub use imp::{
     apply_priority, copy_to_clipboard, is_autostart_enabled, open_path_in_os, set_autostart,
     system_prefers_dark, update_tray_labels, TrayHandle,
+};
+#[cfg(target_os = "windows")]
+pub use imp::{
+    install_pawnio_elevated, is_elevated, launch_migrate_pawnio_elevated, relaunch_elevated,
 };

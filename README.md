@@ -10,9 +10,11 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#quick-start)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.3.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a tiny zero-bloat daemon and full 6-screen control suite.
+Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.4.1`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.2 MB native binary suite and full 6-screen control panel.
 
 > **Hardware verification status:** Only **CH270-DIGITAL (`3633:0016`)** is currently **confirmed working** on physical hardware. All other DeepCool Digital models listed below are implemented from static protocol analysis and remain **unconfirmed** until tested by users on real hardware. Have one of them? Please open a [Device Compatibility Report](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)!
+
+> **Windows dependency note (PawnIO):** DeepRust's Rust binaries themselves have **no bundled runtime frameworks** (no Electron, WebView2, or external crates in `deeprust-core`/`deeprustd`). On **Linux**, everything works natively out of the box via `hwmon`, `RAPL`, and `/dev/hidraw*`. On **Windows**, full functionality is **not strictly zero-dependency**: reading **CPU temperature/package power** and controlling **motherboard fans** requires a kernel-mode sensor driver — DeepRust uses the optional, third-party **[PawnIO](https://pawnio.eu)** signed driver + official modules (`AMDFamily17.bin`, `IntelMSR.bin`, `LpcIO.bin`) in `%ProgramFiles%\PawnIO\modules\` (**not bundled**, requires Admin/UAC), or **HWiNFO64 Shared Memory** as an alternative. The Fan Control tab includes one-click **Install PawnIO**, **Install modules**, and **Move modules** buttons. Basic CPU usage/clock, RAM, GPU (ADLX/NVML), and estimated PSU telemetry work without PawnIO.
 
 ## Project Completion
 
@@ -26,14 +28,20 @@ DeepRust reaches **100%** only when **all three** of the following criteria are 
 Overall:                 [██████████░░░░░░░░░░]  52%  (avg of 3 criteria: 5% / 100% / 50%)
 
 Device Verification      [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 devices confirmed on hardware)
-Full App Parity (v0.3.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, Settings)
+Full App Parity (v0.4.1) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, Settings)
 Linux Hardware Testing   [██████████░░░░░░░░░░]  50%  (CI build & tests pass; awaiting real HW test)
-Windows Suite (v0.3.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
+Windows Suite (v0.4.1)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
 ```
 
 > **Note:** Previous releases excluded monitoring graphs and fan control from the parity bar. Starting with `v0.3.0`, the progress bar measures the **full 100% criterion** across all three release gates (20-device hardware verification, full DeepCool 1.2.18 suite parity, and native Linux real-hardware testing). See [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md) for the clean-room audit against DeepCool 1.2.18.
 
-## What's New in v0.3.0
+## What's New in v0.4.1
+
+- **One-click PawnIO setup & migration on Windows** — the Fan Control screen now detects whether `PawnIOLib.dll` and the signed modules (`AMDFamily17.bin`, `IntelMSR.bin`, `LpcIO.bin`) are installed in `%ProgramFiles%\PawnIO\modules\`, and offers **Install PawnIO** (via `winget` + official release download), **Install modules**, or **Move modules** (for upgrading from legacy `v0.3.x` module folders) with a standard UAC prompt.
+- **Security & reliability hardening (`v0.4.0`–`v0.4.1`)** — stricter PawnIO module lookup (only `%ProgramFiles%\PawnIO\modules\` / `%ProgramFiles%\PawnIO\`), allowlisted legacy migration, IPC reuse, and CI/systemd hardening.
+- **Honest dependency docs** — clearly documents that Windows CPU temp/power and motherboard fan control require external PawnIO (or HWiNFO64 Shared Memory).
+
+### Earlier Highlights (`v0.3.0`)
 
 `v0.3.0` expands DeepRust from a display control panel into a **full 6-screen suite** matching DeepCool 1.2.18 — still zero-GPU software-rendered and zero external runtime bloat:
 
@@ -78,21 +86,19 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 | `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC + stdio MCP server (7 tools) | `deeprust-core` only |
 | `deeprust-gui` | 6-screen suite (Monitoring, Specs, Devices, Detail, Fan Control, Settings & Diagnostics), mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` |
 
-### Measured Resource Usage (Windows x86_64 — v0.3.0)
+### Measured Resource Usage (Windows x86_64 — v0.4.1)
 
-Measured on **`v0.3.0`** release builds (`target/release/`): **320 KB** (`deeprustd.exe`, 327,680 B) and **804 KB** (`deeprust-gui.exe`, 822,784 B) are the **on-disk binary sizes**. Runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache.
+Measured on **`v0.4.1`** release builds (`target/release/`): **344 KB** (`deeprustd.exe`, 352,256 B) and **842 KB** (`deeprust-gui.exe`, 862,208 B) are the **on-disk binary sizes** (**1.16 MB total**, ~621 KB zipped). Runtime memory on Windows includes OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache.
 
 | Mode | Binary Size | Working Set (RAM) | Private Bytes | CPU (startup) |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 320 KB | 7.1 MB | 1.3 MB | 0.016 s |
-| `deeprustd.exe --dry-run` *(live telemetry)* | 320 KB | **21.5 MB** | **9.1 MB** | 0.250 s |
-| `deeprust-gui.exe --demo --minimized` *(EN)* | 804 KB | **29.2 MB** | **15.7 MB** | 0.047 s |
-| `deeprust-gui.exe --demo` *(EN, dashboard)* | 804 KB | **36.9 MB** | **22.5 MB** | 0.172 s |
-| `deeprust-gui.exe --demo --page settings --lang ru` | 804 KB | **36.4 MB** | **22.3 MB** | 0.094 s |
-| `deeprust-gui.exe --minimized` *(live, EN)* | 804 KB | **28.7 MB** | **16.0 MB** | 0.047 s |
-| `deeprust-gui.exe --demo --lang zh` *(lazy CJK)* | 804 KB | 181.7 MB | 169.6 MB | 0.406 s |
+| `deeprustd.exe --demo --dry-run` | 344 KB | 8.3 MB | 1.5 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *(live telemetry)* | 344 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
+| `deeprust-gui.exe --demo --minimized` *(EN)* | 842 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
+| `deeprust-gui.exe --demo` *(EN, dashboard)* | 842 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
+| `deeprust-gui.exe --minimized` *(live, EN)* | 842 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
 
-> Compared to the ~750 MB official DeepCool Electron suite and its background services on Windows, `deeprustd` uses **~9.1 MB private / ~21.5 MB working set**, and `deeprust-gui` uses only **~16–22.5 MB private / ~29–37 MB working set** (**~20× lighter!**). The system CJK font (`msyh.ttc`) is now loaded lazily only when Simplified Chinese (`ZH`) is active.
+> Compared to the ~750 MB official DeepCool Electron suite and its background services on Windows, `deeprustd` uses **~3.7 MB private / ~16.9 MB working set**, and `deeprust-gui` uses only **~18.3–24.9 MB private / ~31.8–39.2 MB working set** (**~19–44× lighter!**). The system CJK font (`msyh.ttc`) is loaded lazily only when Simplified Chinese (`ZH`) is active.
 
 ## Supported Devices
 

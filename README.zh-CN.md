@@ -10,9 +10,11 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.3.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以极小体积的守护进程和完整的 6 屏控制套件替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.4.1`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 6 屏控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
 
 > **硬件验证状态：** 目前仅 **CH270-DIGITAL (`3633:0016`)** 已在实体硬件上**确认可用**。下文列出的其余 DeepCool Digital 型号均基于静态协议分析实现，在用户完成实机测试前仍标记为**未确认**。如果你拥有其中任意型号，欢迎提交 [设备兼容性报告](https://github.com/Web-Zhaba/DeepRust/issues/new?template=device-report.yml)！
+
+> **Windows 依赖说明（PawnIO）：** DeepRust 本身不包含 Electron/WebView2 等运行时框架（`deeprust-core` 与 `deeprustd` 为零外部 crate）。在 **Linux** 上通过 `hwmon`、`RAPL` 和 `/dev/hidraw*` 开箱即用。但在 **Windows** 上，完整功能**并非完全零依赖**：读取 **CPU 温度/功耗** 及控制 **主板风扇** 需要内核级驱动 —— DeepRust 支持可选的第三方签名驱动 **[PawnIO](https://pawnio.eu)** 及官方模块（`AMDFamily17.bin`、`IntelMSR.bin`、`LpcIO.bin`，位于 `%ProgramFiles%\PawnIO\modules\`，**未内置**，需要管理员权限/UAC），或使用 **HWiNFO64 共享内存** 作为替代。风扇控制页面已提供一键 **安装 PawnIO**、**安装模块** 与 **迁移模块** 按钮。基础 CPU 占用/频率、内存、GPU（ADLX/NVML）及电源估算无需 PawnIO。
 
 ## 项目完成度
 
@@ -78,21 +80,19 @@ Windows 套件 (v0.3.0)    [█████████████████�
 | `deeprustd` | 无头 CLI + 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（7 工具） | 仅 `deeprust-core` |
 | `deeprust-gui` | 6 屏套件（监控、配置、设备、详情、风扇控制、设置与诊断）、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue` |
 
-### 实测资源占用（Windows x86_64 — v0.3.0）
+### 实测资源占用（Windows x86_64 — v0.4.1）
 
-以下数据测自 **`v0.3.0`** Release 构建（`target/release/`）：**320 KB**（`deeprustd.exe`，327,680 B）和 **804 KB**（`deeprust-gui.exe`，822,784 B）为**磁盘可执行文件大小**；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
+以下数据测自 **`v0.4.1`** Release 构建（`target/release/`）：**344 KB**（`deeprustd.exe`，352,256 B）和 **842 KB**（`deeprust-gui.exe`，862,208 B）为**磁盘可执行文件大小**（**合计 1.16 MB**，zip 约 621 KB）；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
 
 | 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（启动） |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 320 KB | 7.1 MB | 1.3 MB | 0.016 s |
-| `deeprustd.exe --dry-run` *（实时遥测）* | 320 KB | **21.5 MB** | **9.1 MB** | 0.250 s |
-| `deeprust-gui.exe --demo --minimized` *（EN）* | 804 KB | **29.2 MB** | **15.7 MB** | 0.047 s |
-| `deeprust-gui.exe --demo` *（EN，监控面板）* | 804 KB | **36.9 MB** | **22.5 MB** | 0.172 s |
-| `deeprust-gui.exe --demo --page settings --lang ru` | 804 KB | **36.4 MB** | **22.3 MB** | 0.094 s |
-| `deeprust-gui.exe --minimized` *（实时，EN）* | 804 KB | **28.7 MB** | **16.0 MB** | 0.047 s |
-| `deeprust-gui.exe --demo --lang zh` *（按需加载 CJK）* | 804 KB | 181.7 MB | 169.6 MB | 0.406 s |
+| `deeprustd.exe --demo --dry-run` | 344 KB | 8.3 MB | 1.5 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *（实时遥测）* | 344 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
+| `deeprust-gui.exe --demo --minimized` *（EN）* | 842 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
+| `deeprust-gui.exe --demo` *（EN，监控面板）* | 842 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
+| `deeprust-gui.exe --minimized` *（实时，EN）* | 842 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
 
-> 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 占用 **~9.1 MB private / ~21.5 MB working set**，`deeprust-gui` 仅占用 **~16–22.5 MB private / ~29–37 MB working set**（**轻量约 20 倍！**）。系统中文字体（`msyh.ttc`）现已改为按需懒加载，仅在启用简体中文（`ZH`）时载入。
+> 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 占用 **~3.7 MB private / ~16.9 MB working set**，`deeprust-gui` 仅占用 **~18.3–24.9 MB private / ~31.8–39.2 MB working set**（**轻量约 19–44 倍！**）。系统中文字体（`msyh.ttc`）按需懒加载，仅在启用简体中文（`ZH`）时载入。
 
 ## 支持设备列表
 

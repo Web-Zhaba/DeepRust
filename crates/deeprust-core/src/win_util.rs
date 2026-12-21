@@ -11,7 +11,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -203,6 +203,162 @@ pub fn find_pawnio_module(name: &str) -> Option<PathBuf> {
         .into_iter()
         .map(|d| d.join(name))
         .find(|p| p.is_absolute() && p.is_file())
+}
+
+/// Official signed PawnIO module names used by DeepRust.
+pub const PAWNIO_MODULES: &[&str] = &["AMDFamily17.bin", "IntelMSR.bin", "LpcIO.bin"];
+const MAX_PAWNIO_MODULE_BYTES: u64 = 1024 * 1024;
+
+/// Directories used by DeepRust <= v0.3.x for PawnIO modules.
+/// Never loaded from directly; inspected only to offer explicit user-initiated migration.
+fn legacy_pawnio_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(pd) = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push(pd.join("deeprust").join("pawnio"));
+    }
+    if let Some(ad) = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push(ad.join("DeepRust").join("pawnio"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent().filter(|p| p.is_absolute()) {
+            dirs.push(p.join("pawnio"));
+        }
+    }
+    dirs
+}
+
+fn is_valid_legacy_module(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() <= MAX_PAWNIO_MODULE_BYTES
+}
+
+pub fn detect_pawnio_setup_in(
+    pawnio_dir: &Path,
+    legacy_dirs: &[PathBuf],
+) -> crate::fan_control::PawnIoSetupState {
+    use crate::fan_control::PawnIoSetupState;
+
+    if !pawnio_dir.join("PawnIOLib.dll").is_file() {
+        return PawnIoSetupState::DllMissing;
+    }
+    let mod_dir = pawnio_dir.join("modules");
+    let has_module = |name: &str| mod_dir.join(name).is_file() || pawnio_dir.join(name).is_file();
+    if has_module("LpcIO.bin") {
+        return PawnIoSetupState::Ready;
+    }
+    for dir in legacy_dirs {
+        let Ok(dmeta) = std::fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        for &name in PAWNIO_MODULES {
+            if !has_module(name) && is_valid_legacy_module(&dir.join(name)) {
+                files.push(name.to_string());
+            }
+        }
+        if files.iter().any(|f| f == "LpcIO.bin") {
+            return PawnIoSetupState::LegacyModulesFound {
+                from: dir.clone(),
+                files,
+            };
+        }
+    }
+    PawnIoSetupState::ModulesMissing
+}
+
+pub fn detect_pawnio_setup() -> crate::fan_control::PawnIoSetupState {
+    let Some(pf) = program_files_dir() else {
+        return crate::fan_control::PawnIoSetupState::DllMissing;
+    };
+    detect_pawnio_setup_in(&pf.join("PawnIO"), &legacy_pawnio_dirs())
+}
+
+pub fn migrate_legacy_pawnio_modules_in(
+    pawnio_dir: &Path,
+    legacy_dirs: &[PathBuf],
+) -> Result<usize, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mod_dir = pawnio_dir.join("modules");
+    std::fs::create_dir_all(&mod_dir)
+        .map_err(|e| format!("failed to create {}: {e}", mod_dir.display()))?;
+
+    let mut copied = 0usize;
+    let mut last_err: Option<String> = None;
+    for dir in legacy_dirs {
+        let Ok(dmeta) = std::fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+            continue;
+        }
+        for &name in PAWNIO_MODULES {
+            let dest = mod_dir.join(name);
+            if dest.is_file() || pawnio_dir.join(name).is_file() {
+                continue;
+            }
+            let src = dir.join(name);
+            if !is_valid_legacy_module(&src) {
+                continue;
+            }
+            let data = match std::fs::read(&src) {
+                Ok(b) if !b.is_empty() && (b.len() as u64) <= MAX_PAWNIO_MODULE_BYTES => b,
+                Ok(_) => continue,
+                Err(e) => {
+                    last_err = Some(format!("failed to read {}: {e}", src.display()));
+                    continue;
+                }
+            };
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = mod_dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+            let write_res = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    f.write_all(&data)?;
+                    f.sync_all()
+                });
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to write {}: {e}", dest.display()));
+            }
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to install {}: {e}", dest.display()));
+            }
+            copied += 1;
+        }
+    }
+
+    if copied == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok(copied)
+}
+
+pub fn migrate_legacy_pawnio_modules() -> Result<usize, String> {
+    let pf = program_files_dir().ok_or_else(|| "ProgramFiles path unavailable".to_string())?;
+    migrate_legacy_pawnio_modules_in(&pf.join("PawnIO"), &legacy_pawnio_dirs())
 }
 
 // ---------------------------------------------------------------------------
@@ -776,5 +932,69 @@ impl SharedLpcIo {
             }
             rpms
         })
+    }
+}
+
+#[cfg(test)]
+mod pawnio_setup_tests {
+    use super::*;
+    use crate::fan_control::PawnIoSetupState;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn detect_and_migrate_allowlisted_modules_only() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "deeprust_pawnio_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let pf_pawnio = root.join("pf_pawnio");
+        let legacy = root.join("legacy");
+        let _ = std::fs::create_dir_all(&pf_pawnio);
+        let _ = std::fs::create_dir_all(&legacy);
+
+        assert_eq!(
+            detect_pawnio_setup_in(&pf_pawnio, std::slice::from_ref(&legacy)),
+            PawnIoSetupState::DllMissing
+        );
+
+        std::fs::write(pf_pawnio.join("PawnIOLib.dll"), b"dll").unwrap();
+        assert_eq!(
+            detect_pawnio_setup_in(&pf_pawnio, std::slice::from_ref(&legacy)),
+            PawnIoSetupState::ModulesMissing
+        );
+
+        std::fs::write(legacy.join("LpcIO.bin"), b"lpc").unwrap();
+        std::fs::write(legacy.join("AMDFamily17.bin"), b"amd").unwrap();
+        std::fs::write(legacy.join("evil.bin"), b"nope").unwrap();
+        std::fs::write(legacy.join("COPYING"), b"gpl").unwrap();
+
+        match detect_pawnio_setup_in(&pf_pawnio, std::slice::from_ref(&legacy)) {
+            PawnIoSetupState::LegacyModulesFound { from, files } => {
+                assert_eq!(from, legacy);
+                assert!(files.contains(&"LpcIO.bin".to_string()));
+                assert!(files.contains(&"AMDFamily17.bin".to_string()));
+                assert!(!files.contains(&"evil.bin".to_string()));
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+
+        let count = migrate_legacy_pawnio_modules_in(&pf_pawnio, std::slice::from_ref(&legacy))
+            .expect("migrate");
+        assert_eq!(count, 2);
+        assert!(pf_pawnio.join("modules").join("LpcIO.bin").is_file());
+        assert!(pf_pawnio.join("modules").join("AMDFamily17.bin").is_file());
+        assert!(!pf_pawnio.join("modules").join("evil.bin").exists());
+        assert!(!pf_pawnio.join("modules").join("COPYING").exists());
+        assert_eq!(
+            detect_pawnio_setup_in(&pf_pawnio, std::slice::from_ref(&legacy)),
+            PawnIoSetupState::Ready
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

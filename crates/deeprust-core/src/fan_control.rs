@@ -813,6 +813,35 @@ pub struct FanControllerStatus {
     pub note: String,
 }
 
+/// Windows PawnIO installation/migration state used by the GUI to offer one-click setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PawnIoSetupState {
+    NotApplicable,
+    Ready,
+    DllMissing,
+    LegacyModulesFound { from: PathBuf, files: Vec<String> },
+    ModulesMissing,
+}
+
+/// Inspect `%ProgramFiles%\PawnIO` and legacy v0.3.x module directories without loading from them.
+pub fn detect_pawnio_setup() -> PawnIoSetupState {
+    #[cfg(target_os = "windows")]
+    {
+        crate::win_util::detect_pawnio_setup()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PawnIoSetupState::NotApplicable
+    }
+}
+
+/// Explicitly copy allowlisted PawnIO modules (`AMDFamily17.bin`, `IntelMSR.bin`, `LpcIO.bin`)
+/// from legacy v0.3.x folders into `%ProgramFiles%\PawnIO\modules`.
+#[cfg(target_os = "windows")]
+pub fn migrate_legacy_pawnio_modules() -> Result<usize, String> {
+    crate::win_util::migrate_legacy_pawnio_modules()
+}
+
 struct DemoBackend {
     current_pwm: [f32; DEMO_CHANNEL_COUNT],
     saved_bios_pwm: [Option<u8>; DEMO_CHANNEL_COUNT],

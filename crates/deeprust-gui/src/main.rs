@@ -14,7 +14,10 @@ mod render;
 mod views;
 
 use deeprust_core::config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
-use deeprust_core::fan_control::{FanChannelState, FanControlConfig, FanController, FanPreset};
+use deeprust_core::fan_control::{
+    detect_pawnio_setup, FanChannelState, FanControlConfig, FanController, FanPreset,
+    PawnIoSetupState,
+};
 use deeprust_core::hid::{list_devices, HidDeviceHandle, HidError};
 use deeprust_core::ipc::{self, decode_ipc_value, encode_ipc_value};
 use deeprust_core::logger;
@@ -271,6 +274,12 @@ pub(crate) enum Action {
     OpenGithub,
     #[cfg(target_os = "windows")]
     RunAsAdmin,
+    #[cfg(target_os = "windows")]
+    InstallPawnIo,
+    #[cfg(target_os = "windows")]
+    InstallPawnIoModules,
+    #[cfg(target_os = "windows")]
+    MigratePawnIo,
 }
 
 fn action_hint(action: Action, s: &Strings) -> &'static str {
@@ -317,6 +326,12 @@ fn action_hint(action: Action, s: &Strings) -> &'static str {
         Action::OpenGithub => s.set_github,
         #[cfg(target_os = "windows")]
         Action::RunAsAdmin => s.hint_run_admin,
+        #[cfg(target_os = "windows")]
+        Action::InstallPawnIo => s.hint_install_pawnio,
+        #[cfg(target_os = "windows")]
+        Action::InstallPawnIoModules => s.hint_install_modules,
+        #[cfg(target_os = "windows")]
+        Action::MigratePawnIo => s.hint_move_modules,
     }
 }
 
@@ -722,6 +737,9 @@ struct App {
     fans_session_unlock_override: bool,
     fan_controller: FanController,
     fan_states: Vec<FanChannelState>,
+    pawnio_setup: PawnIoSetupState,
+    pawnio_setup_pending: bool,
+    last_pawnio_check: Instant,
     active_page: Page,
     autostart_on: bool,
     collector: TelemetryCollector,
@@ -871,6 +889,13 @@ impl App {
             fans_session_unlock_override: fans_unlocked_override,
             fan_controller,
             fan_states,
+            pawnio_setup: if demo_mode {
+                PawnIoSetupState::NotApplicable
+            } else {
+                detect_pawnio_setup()
+            },
+            pawnio_setup_pending: false,
+            last_pawnio_check: now,
             active_page: initial_page,
             autostart_on,
             collector,
@@ -1234,6 +1259,24 @@ impl App {
         let now = Instant::now();
         self.poll_daemon_if_active(now);
         self.try_reconnect();
+
+        if !self.demo_mode
+            && !self.fan_controller.status().available
+            && now.saturating_duration_since(self.last_pawnio_check) >= Duration::from_secs(2)
+        {
+            self.last_pawnio_check = now;
+            let next_setup = detect_pawnio_setup();
+            let became_ready = next_setup == PawnIoSetupState::Ready
+                && (self.pawnio_setup != PawnIoSetupState::Ready || self.pawnio_setup_pending);
+            self.pawnio_setup = next_setup;
+            if became_ready {
+                self.pawnio_setup_pending = false;
+                logger::log_info("PawnIO setup completed; re-initializing sensors and fan control");
+                self.fan_controller = FanController::new(false);
+                self.collector = TelemetryCollector::new(false);
+                self.specs = SystemSpecs::collect(false);
+            }
+        }
 
         let mut next = self.collector.sample();
         next.apply_psu_rating(self.cfg.psu_rated_w);
@@ -1704,6 +1747,12 @@ impl App {
                 self.demo_mode = !self.demo_mode;
                 self.fan_controller.restore_motherboard_control();
                 self.fan_controller = FanController::new(self.demo_mode);
+                self.pawnio_setup = if self.demo_mode {
+                    PawnIoSetupState::NotApplicable
+                } else {
+                    detect_pawnio_setup()
+                };
+                self.pawnio_setup_pending = false;
                 self.collector = TelemetryCollector::new(self.demo_mode);
                 if self.demo_mode {
                     let _ = self.collector.sample();
@@ -1773,6 +1822,52 @@ impl App {
                     self.fan_controller.restore_motherboard_control();
                     let _ = self.tray.take();
                     std::process::exit(0);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Action::InstallPawnIo => {
+                if platform::install_pawnio_elevated(true) {
+                    logger::log_info("launched elevated PawnIO driver + modules installer");
+                    self.pawnio_setup_pending = true;
+                    self.last_pawnio_check = Instant::now();
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Action::InstallPawnIoModules => {
+                if platform::install_pawnio_elevated(false) {
+                    logger::log_info("launched elevated PawnIO modules installer");
+                    self.pawnio_setup_pending = true;
+                    self.last_pawnio_check = Instant::now();
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Action::MigratePawnIo => {
+                if platform::is_elevated() {
+                    match deeprust_core::fan_control::migrate_legacy_pawnio_modules() {
+                        Ok(n) => {
+                            logger::log_info(&format!(
+                                "migrated {n} legacy PawnIO module(s) into Program Files"
+                            ));
+                            self.pawnio_setup = detect_pawnio_setup();
+                            self.pawnio_setup_pending = false;
+                            self.fan_controller = FanController::new(false);
+                            self.collector = TelemetryCollector::new(false);
+                            self.specs = SystemSpecs::collect(false);
+                            self.fan_states = self.fan_controller.update(
+                                &self.fan_cfg,
+                                self.snap.cpu_temp_c,
+                                &self.snap.fans,
+                                0.25,
+                            );
+                        }
+                        Err(e) => {
+                            logger::log_warn(&format!("legacy PawnIO migration failed: {e}"));
+                        }
+                    }
+                } else if platform::launch_migrate_pawnio_elevated() {
+                    logger::log_info("launched elevated legacy PawnIO module migration");
+                    self.pawnio_setup_pending = true;
+                    self.last_pawnio_check = Instant::now();
                 }
             }
         }
@@ -2077,6 +2172,8 @@ impl App {
             fan_cfg: &self.fan_cfg,
             fan_states: &self.fan_states,
             fan_status: self.fan_controller.status(),
+            pawnio_setup: &self.pawnio_setup,
+            pawnio_setup_pending: self.pawnio_setup_pending,
             snap: &self.snap,
             specs: &self.specs,
             devices: &self.devices,
@@ -3128,6 +3225,21 @@ impl ApplicationHandler<TrayEvent> for App {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if std::env::args().skip(1).any(|a| a == "--migrate-pawnio") {
+        match deeprust_core::fan_control::migrate_legacy_pawnio_modules() {
+            Ok(n) => {
+                logger::log_info(&format!(
+                    "elevated helper migrated {n} PawnIO module(s) into Program Files"
+                ));
+                std::process::exit(0);
+            }
+            Err(e) => {
+                logger::log_error(&format!("elevated helper PawnIO migration failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
     let cli = parse_cli_args(std::env::args().skip(1));
     let cfg_path = Config::default_path();
     let mut cfg = Config::load_or_default(&cfg_path);

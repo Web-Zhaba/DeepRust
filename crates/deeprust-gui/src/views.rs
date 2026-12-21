@@ -9,7 +9,7 @@ use crate::{fill_rect, truncate_to_width, Action, ConnectionMode, HitMap, Page, 
 use deeprust_core::config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
 use deeprust_core::fan_control::{
     evaluate_curve, CurvePoint, FanChannelConfig, FanChannelState, FanControlConfig,
-    FanControllerStatus, FanPreset,
+    FanControllerStatus, FanPreset, PawnIoSetupState,
 };
 use deeprust_core::protocol::convert_temp;
 use deeprust_core::sysinfo::SystemSpecs;
@@ -63,6 +63,10 @@ pub struct ViewContext<'a> {
     pub fan_cfg: &'a FanControlConfig,
     pub fan_states: &'a [FanChannelState],
     pub fan_status: &'a FanControllerStatus,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub pawnio_setup: &'a PawnIoSetupState,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub pawnio_setup_pending: bool,
     pub snap: &'a TelemetrySnapshot,
     pub specs: &'a SystemSpecs,
     pub devices: &'a [DeviceInfo],
@@ -2424,19 +2428,56 @@ pub fn render_fans(
     if show_notice {
         let notice = r(96, 160, 928, 25);
         fb.fill_rounded_rect(notice, sf(6.0), p.amber_tint, Some(p.amber));
-        let msg = if ctx.fan_status.needs_admin {
-            s.fans_admin_note
-        } else if !ctx.fan_status.note.is_empty() {
-            ctx.fan_status.note.as_str()
+        #[cfg(target_os = "windows")]
+        let (msg, btn): (&str, Option<(&'static str, Action)>) = if ctx.fan_status.needs_admin {
+            (
+                s.fans_admin_note,
+                Some((s.btn_run_admin, Action::RunAsAdmin)),
+            )
+        } else if ctx.pawnio_setup_pending {
+            match ctx.pawnio_setup {
+                PawnIoSetupState::DllMissing => (
+                    s.fans_pawnio_waiting,
+                    Some((s.btn_install_pawnio, Action::InstallPawnIo)),
+                ),
+                PawnIoSetupState::LegacyModulesFound { .. } => (
+                    s.fans_pawnio_waiting,
+                    Some((s.btn_move_modules, Action::MigratePawnIo)),
+                ),
+                PawnIoSetupState::ModulesMissing => (
+                    s.fans_pawnio_waiting,
+                    Some((s.btn_install_modules, Action::InstallPawnIoModules)),
+                ),
+                _ => (s.fans_pawnio_waiting, None),
+            }
         } else {
-            s.fans_no_sensors
+            match ctx.pawnio_setup {
+                PawnIoSetupState::DllMissing => (
+                    s.fans_pawnio_missing,
+                    Some((s.btn_install_pawnio, Action::InstallPawnIo)),
+                ),
+                PawnIoSetupState::LegacyModulesFound { .. } => (
+                    s.fans_pawnio_legacy_found,
+                    Some((s.btn_move_modules, Action::MigratePawnIo)),
+                ),
+                PawnIoSetupState::ModulesMissing => (
+                    s.fans_pawnio_modules_missing,
+                    Some((s.btn_install_modules, Action::InstallPawnIoModules)),
+                ),
+                _ if !ctx.fan_status.note.is_empty() => (ctx.fan_status.note.as_str(), None),
+                _ => (s.fans_no_sensors, None),
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (msg, _btn): (&str, Option<(&'static str, Action)>) = if ctx.fan_status.needs_admin {
+            (s.fans_admin_note, None)
+        } else if !ctx.fan_status.note.is_empty() {
+            (ctx.fan_status.note.as_str(), None)
+        } else {
+            (s.fans_no_sensors, None)
         };
         #[cfg(target_os = "windows")]
-        let msg_max = if ctx.fan_status.needs_admin {
-            sf(760.0)
-        } else {
-            sf(896.0)
-        };
+        let msg_max = if btn.is_some() { sf(744.0) } else { sf(896.0) };
         #[cfg(not(target_os = "windows"))]
         let msg_max = sf(896.0);
         let nd = truncate_to_width(text, msg, msg_max, sf(11.5));
@@ -2449,16 +2490,16 @@ pub fn render_fans(
             p.amber,
         );
         #[cfg(target_os = "windows")]
-        if ctx.fan_status.needs_admin {
+        if let Some((label, action)) = btn {
             draw_chip_action(
                 text,
                 hits,
                 ctx.hovered,
                 fb,
-                r(892, 162, 124, 21),
-                s.btn_run_admin,
+                r(852, 162, 164, 21),
+                label,
                 true,
-                Action::RunAsAdmin,
+                action,
                 p,
                 sf,
                 None,
@@ -3896,6 +3937,8 @@ mod tests {
                     fan_cfg: fcfg,
                     fan_states: &fan_states,
                     fan_status: &fan_status,
+                    pawnio_setup: &PawnIoSetupState::NotApplicable,
+                    pawnio_setup_pending: false,
                     snap: &snap,
                     specs: &specs,
                     devices: &[],
