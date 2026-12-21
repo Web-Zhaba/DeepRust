@@ -1,6 +1,8 @@
 # DeepCool Digital HID devices (Vendor ID 0x3633)
-# Install to: /etc/udev/rules.d/99-deeprust.rules
+# Install to: /etc/udev/rules.d/70-deeprust.rules
 # Reload with: sudo udevadm control --reload-rules && sudo udevadm trigger
+# Keep the filename numbered below 73: systemd's 73-seat-late.rules turns
+# TAG+="uaccess" into the ACL grant, so a higher number is processed too late.
 
 # CH270-DIGITAL (verified) and CH-series digital cases
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3633", MODE="0660", TAG+="uaccess"

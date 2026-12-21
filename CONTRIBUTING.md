@@ -6,7 +6,7 @@ Thank you for your interest in **DeepRust**! Contributions of all kinds are welc
 
 Currently, only **CH270-DIGITAL (`3633:0016`)** is confirmed working on physical hardware. If you own another DeepCool Digital case, air cooler, or AIO cooler (`CH170`, `CH160`, `CH690`, `CH760`, `CH560`, `CH360`, `MORPHEUS`, `AK400`, `AK500`, `AK620`, `LD-Series`, `LQ-Series`, `LS-SE`):
 
-1. Close the official DeepCool app (on Windows) or install `packaging/99-deeprust.rules` (on Linux).
+1. Close the official DeepCool app (on Windows) or install `packaging/70-deeprust.rules` (on Linux).
 2. Run:
    ```bash
    deeprustd --list

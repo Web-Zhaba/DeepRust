@@ -171,7 +171,7 @@ cargo build --workspace --release
 #### 2. 安装 udev 规则（非 root 访问 `/dev/hidraw*`）
 
 ```bash
-sudo cp packaging/99-deeprust.rules /etc/udev/rules.d/
+sudo cp packaging/70-deeprust.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 

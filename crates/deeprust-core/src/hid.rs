@@ -32,7 +32,7 @@ impl fmt::Display for HidError {
                 } else {
                     write!(
                         f,
-                        "permission denied opening {path} — install packaging/99-deeprust.rules and reload udev (or run as root)"
+                        "permission denied opening {path} — install packaging/70-deeprust.rules and reload udev (or run as root)"
                     )
                 }
             }
