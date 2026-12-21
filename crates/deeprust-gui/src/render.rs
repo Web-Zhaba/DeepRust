@@ -7,6 +7,9 @@
 use fontdue::{Font, FontSettings};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::PathBuf;
+
+const MAX_GLYPH_CACHE_ENTRIES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -88,106 +91,229 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// Returns `true` for CJK ideograph / punctuation / fullwidth code points that
-/// require loading the optional system CJK fallback font (`msyh.ttc`,
-/// `NotoSansCJK`, etc.).
-fn is_cjk_char(ch: char) -> bool {
+/// Returns `true` for CJK ideograph / kana / bopomofo / CJK punctuation code points
+/// that require loading the optional system CJK fallback font (`msyh.ttc`,
+/// `NotoSansCJK`, etc.). Excludes stray fullwidth ASCII forms (`U+FF00..=U+FFEF`)
+/// so unexpected punctuation in a device name or log line never triggers a ~170 MB
+/// font load.
+pub(crate) fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{2E80}'..='\u{303F}'
+        '\u{3000}'..='\u{303F}'
             | '\u{3040}'..='\u{30FF}'
             | '\u{3100}'..='\u{312F}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
             | '\u{F900}'..='\u{FAFF}'
             | '\u{FE30}'..='\u{FE4F}'
-            | '\u{FF00}'..='\u{FFEF}'
     )
 }
 
+#[cfg(target_os = "windows")]
+fn windows_fonts_dir() -> PathBuf {
+    let root = std::env::var_os("WINDIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("SystemRoot").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("Fonts")
+}
+
+/// Inspect a TrueType/OpenType Collection (`ttcf`) for a Simplified Chinese (`SC` / `Hans`)
+/// face index, falling back to index `2` for `NotoSansCJK` multi-face collections (>= 3 faces)
+/// and `0` otherwise.
+#[cfg(any(not(target_os = "windows"), test))]
+fn pick_cjk_ttc_index(bytes: &[u8], is_noto_cjk: bool) -> u32 {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off.checked_add(2)?)?;
+        Some(u16::from_be_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off.checked_add(4)?)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if bytes.get(0..4) != Some(b"ttcf") {
+        return 0;
+    }
+    let Some(num_fonts) = read_u32(8) else {
+        return 0;
+    };
+    let scan_count = num_fonts.min(16);
+    for idx in 0..scan_count {
+        let Some(face_off) = read_u32(12 + (idx as usize) * 4).map(|v| v as usize) else {
+            break;
+        };
+        if face_has_sc_name(bytes, face_off, read_u16, read_u32) {
+            return idx;
+        }
+    }
+    if is_noto_cjk && num_fonts >= 3 {
+        2
+    } else {
+        0
+    }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn face_has_sc_name(
+    bytes: &[u8],
+    face_off: usize,
+    read_u16: impl Fn(usize) -> Option<u16>,
+    read_u32: impl Fn(usize) -> Option<u32>,
+) -> bool {
+    let Some(num_tables) = read_u16(face_off.saturating_add(4)).map(|v| v as usize) else {
+        return false;
+    };
+    let mut name_off = None;
+    let mut name_len = 0usize;
+    for t in 0..num_tables.min(64) {
+        let rec = match face_off.checked_add(12 + t * 16) {
+            Some(v) => v,
+            None => return false,
+        };
+        if bytes.get(rec..rec + 4) == Some(b"name") {
+            let Some(off) = read_u32(rec + 8) else {
+                return false;
+            };
+            let Some(len) = read_u32(rec + 12) else {
+                return false;
+            };
+            name_off = Some(off as usize);
+            name_len = len as usize;
+            break;
+        }
+    }
+    let Some(noff) = name_off else {
+        return false;
+    };
+    let Some(ntbl) = bytes.get(noff..noff.saturating_add(name_len)) else {
+        return false;
+    };
+    if ntbl.len() < 6 {
+        return false;
+    }
+    let count = u16::from_be_bytes([ntbl[2], ntbl[3]]) as usize;
+    let str_base = u16::from_be_bytes([ntbl[4], ntbl[5]]) as usize;
+    for i in 0..count.min(256) {
+        let r = 6 + i * 12;
+        let Some(rec) = ntbl.get(r..r + 12) else {
+            break;
+        };
+        let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
+        let name_id = u16::from_be_bytes([rec[6], rec[7]]);
+        if !matches!(name_id, 1 | 4 | 6) {
+            continue;
+        }
+        let len = u16::from_be_bytes([rec[8], rec[9]]) as usize;
+        let off = u16::from_be_bytes([rec[10], rec[11]]) as usize;
+        let Some(raw) = ntbl
+            .get(str_base.saturating_add(off)..str_base.saturating_add(off).saturating_add(len))
+        else {
+            continue;
+        };
+        let decoded = if platform_id == 3 && raw.len() % 2 == 0 {
+            let u16s: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&u16s).to_ascii_lowercase()
+        } else if platform_id == 1 {
+            String::from_utf8_lossy(raw).to_ascii_lowercase()
+        } else {
+            continue;
+        };
+        if decoded.contains("cjk sc")
+            || decoded.contains("cjksc")
+            || decoded.contains("hans")
+            || decoded.contains("sc-regular")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// System-font text renderer with ordered fallback chain (Latin -> Cyrillic ->
-/// lazily loaded CJK) and per-`(char, size)` glyph caching.
+/// lazily loaded CJK) and bounded per-`(char, size)` glyph caching.
 pub struct TextRenderer {
     fonts: Vec<Font>,
-    cjk_paths: &'static [&'static str],
+    eager_font_count: usize,
+    cjk_paths: Vec<PathBuf>,
     cjk_loaded: bool,
-    settings: FontSettings,
     cache: HashMap<(char, u16), CachedGlyph>,
 }
 
 impl TextRenderer {
     pub fn load_system_font() -> Self {
-        let eager_tiers: &[&[&str]] = if cfg!(target_os = "windows") {
-            &[
+        #[cfg(target_os = "windows")]
+        let (eager_tiers, cjk_paths): (Vec<Vec<PathBuf>>, Vec<PathBuf>) = {
+            let fdir = windows_fonts_dir();
+            let join = |names: &[&str]| names.iter().map(|n| fdir.join(n)).collect::<Vec<_>>();
+            (
+                vec![
+                    // Tier 1: Primary Latin (Barlow per docs/DESIGN.md)
+                    join(&[
+                        "Barlow-Regular.ttf",
+                        "Barlow-Medium.ttf",
+                        "Barlow-SemiBold.ttf",
+                    ]),
+                    // Tier 2: System Sans with Cyrillic
+                    join(&["segoeui.ttf", "arial.ttf", "calibri.ttf", "consola.ttf"]),
+                ],
+                // Tier 3: System CJK (Simplified Chinese) — loaded lazily on first CJK glyph
+                // because fontdue eagerly parses every glyph outline (~170 MB RAM for msyh.ttc).
+                join(&["msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf"]),
+            )
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (eager_tiers, cjk_paths): (Vec<Vec<PathBuf>>, Vec<PathBuf>) = (
+            vec![
                 // Tier 1: Primary Latin (Barlow per docs/DESIGN.md)
-                &[
-                    r"C:\Windows\Fonts\Barlow-Regular.ttf",
-                    r"C:\Windows\Fonts\Barlow-Medium.ttf",
-                    r"C:\Windows\Fonts\Barlow-SemiBold.ttf",
+                vec![
+                    PathBuf::from("/usr/share/fonts/truetype/barlow/Barlow-Regular.ttf"),
+                    PathBuf::from("/usr/share/fonts/TTF/Barlow-Regular.ttf"),
+                    PathBuf::from("/usr/share/fonts/barlow/Barlow-Regular.ttf"),
                 ],
                 // Tier 2: System Sans with Cyrillic
-                &[
-                    r"C:\Windows\Fonts\segoeui.ttf",
-                    r"C:\Windows\Fonts\arial.ttf",
-                    r"C:\Windows\Fonts\calibri.ttf",
-                    r"C:\Windows\Fonts\consola.ttf",
+                vec![
+                    PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                    PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+                    PathBuf::from(
+                        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    ),
+                    PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+                    PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
+                    PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf"),
+                    PathBuf::from("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"),
                 ],
-            ]
-        } else {
-            &[
-                // Tier 1: Primary Latin (Barlow per docs/DESIGN.md)
-                &[
-                    "/usr/share/fonts/truetype/barlow/Barlow-Regular.ttf",
-                    "/usr/share/fonts/TTF/Barlow-Regular.ttf",
-                    "/usr/share/fonts/barlow/Barlow-Regular.ttf",
-                ],
-                // Tier 2: System Sans with Cyrillic
-                &[
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                    "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-                ],
-            ]
-        };
+            ],
+            // Tier 3: System CJK (Simplified Chinese) — loaded lazily on first CJK glyph.
+            vec![
+                PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+                PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+                PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+            ],
+        );
 
-        // Tier 3: System CJK (Simplified Chinese) — loaded lazily on first CJK glyph
-        // because fontdue eagerly parses every glyph outline (~170 MB RAM for msyh.ttc).
-        let cjk_paths: &'static [&'static str] = if cfg!(target_os = "windows") {
-            &[
-                r"C:\Windows\Fonts\msyh.ttc",
-                r"C:\Windows\Fonts\msyh.ttf",
-                r"C:\Windows\Fonts\simsun.ttc",
-                r"C:\Windows\Fonts\simhei.ttf",
-            ]
-        } else {
-            &[
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            ]
-        };
-
-        // Disable unused GSUB substitution loading and tune outline subdivision scale
-        // for our 11-24 px UI typography to reduce heap usage.
-        let settings = FontSettings {
+        // Keep scale 40.0 for compact Tier 1/2 Latin/Cyrillic fonts so large numerals
+        // (38 px / 27 px, up to 54–76 px on HiDPI) stay crisp.
+        let eager_settings = FontSettings {
             collection_index: 0,
-            scale: 20.0,
+            scale: 40.0,
             load_substitutions: false,
         };
         let mut fonts = Vec::with_capacity(3);
         let mut seen = HashSet::new();
         for tier in eager_tiers {
-            for &path in *tier {
-                if seen.contains(path) {
+            for path in tier {
+                if seen.contains(&path) {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(path) {
-                    if let Ok(f) = Font::from_bytes(bytes, settings) {
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Ok(f) = Font::from_bytes(bytes, eager_settings) {
                         seen.insert(path);
                         fonts.push(f);
                         break;
@@ -195,13 +321,18 @@ impl TextRenderer {
                 }
             }
         }
-        Self {
+        let eager_font_count = fonts.len();
+        let mut renderer = Self {
             fonts,
+            eager_font_count,
             cjk_paths,
             cjk_loaded: false,
-            settings,
             cache: HashMap::with_capacity(192),
+        };
+        if renderer.fonts.is_empty() {
+            renderer.ensure_cjk_loaded();
         }
+        renderer
     }
 
     fn ensure_cjk_loaded(&mut self) {
@@ -209,23 +340,74 @@ impl TextRenderer {
             return;
         }
         self.cjk_loaded = true;
-        for &path in self.cjk_paths {
-            if let Ok(bytes) = fs::read(path) {
-                if let Ok(f) = Font::from_bytes(bytes, self.settings) {
-                    self.fonts.push(f);
-                    break;
+        for path in &self.cjk_paths {
+            let Ok(bytes) = fs::read(path) else {
+                continue;
+            };
+            #[cfg(not(target_os = "windows"))]
+            let idx = {
+                let is_noto = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("notosanscjk"));
+                pick_cjk_ttc_index(&bytes, is_noto)
+            };
+            #[cfg(target_os = "windows")]
+            let idx = 0u32;
+
+            // Use scale 20.0 + load_substitutions: false ONLY for the huge CJK font.
+            let cjk_settings = FontSettings {
+                collection_index: idx,
+                scale: 20.0,
+                load_substitutions: false,
+            };
+            let loaded = Font::from_bytes(bytes.as_slice(), cjk_settings).or_else(|_| {
+                if idx != 0 {
+                    Font::from_bytes(
+                        bytes.as_slice(),
+                        FontSettings {
+                            collection_index: 0,
+                            scale: 20.0,
+                            load_substitutions: false,
+                        },
+                    )
+                } else {
+                    Err("font load failed")
                 }
+            });
+            if let Ok(f) = loaded {
+                self.fonts.push(f);
+                break;
             }
         }
     }
 
+    /// Release the lazily loaded CJK fallback font when switching away from Chinese UI
+    /// if eager Latin/Cyrillic fonts are present.
+    pub fn unload_cjk_if_unused(&mut self) {
+        if self.cjk_loaded && self.eager_font_count > 0 && self.fonts.len() > self.eager_font_count
+        {
+            self.fonts.truncate(self.eager_font_count);
+            self.cjk_loaded = false;
+            self.cache.clear();
+        }
+    }
+
     fn glyph_font(&mut self, ch: char) -> Option<&Font> {
-        if let Some(idx) = self.fonts.iter().position(|f| f.lookup_glyph_index(ch) != 0) {
+        if let Some(idx) = self
+            .fonts
+            .iter()
+            .position(|f| f.lookup_glyph_index(ch) != 0)
+        {
             return self.fonts.get(idx);
         }
         if !self.cjk_loaded && is_cjk_char(ch) {
             self.ensure_cjk_loaded();
-            if let Some(idx) = self.fonts.iter().position(|f| f.lookup_glyph_index(ch) != 0) {
+            if let Some(idx) = self
+                .fonts
+                .iter()
+                .position(|f| f.lookup_glyph_index(ch) != 0)
+            {
                 return self.fonts.get(idx);
             }
         }
@@ -239,6 +421,9 @@ impl TextRenderer {
                 let font = self.glyph_font(ch)?;
                 font.rasterize(ch, key_sz as f32)
             };
+            if self.cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
+                self.cache.clear();
+            }
             self.cache.insert(
                 key,
                 CachedGlyph {
@@ -254,8 +439,22 @@ impl TextRenderer {
         self.cache.get(&key)
     }
 
+    pub fn measure_char(&mut self, ch: char, size_px: f32) -> f32 {
+        if self.fonts.is_empty() && self.cjk_loaded {
+            return size_px * 0.62;
+        }
+        let key_sz = (size_px.round().clamp(6.0, 96.0)) as u16;
+        self.cached_glyph(ch, key_sz)
+            .map(|entry| entry.advance)
+            .unwrap_or(if self.fonts.is_empty() {
+                size_px * 0.62
+            } else {
+                0.0
+            })
+    }
+
     pub fn measure(&mut self, text: &str, size_px: f32) -> f32 {
-        if self.fonts.is_empty() {
+        if self.fonts.is_empty() && self.cjk_loaded {
             return (text.chars().count() as f32) * (size_px * 0.62);
         }
         let key_sz = (size_px.round().clamp(6.0, 96.0)) as u16;
@@ -264,6 +463,9 @@ impl TextRenderer {
             if let Some(entry) = self.cached_glyph(ch, key_sz) {
                 width += entry.advance;
             }
+        }
+        if self.fonts.is_empty() && !text.is_empty() {
+            return (text.chars().count() as f32) * (size_px * 0.62);
         }
         width
     }
@@ -277,7 +479,7 @@ impl TextRenderer {
         size_px: f32,
         color: u32,
     ) {
-        if self.fonts.is_empty() {
+        if self.fonts.is_empty() && self.cjk_loaded {
             return;
         }
         let key_sz = (size_px.round().clamp(6.0, 96.0)) as u16;
@@ -356,7 +558,10 @@ impl<'a> Canvas<'a> {
     /// Blit a square or rectangular RGBA8 image scaled with bilinear sampling.
     pub fn draw_rgba_scaled(&mut self, dst: Rect, src: &[u8], sw: usize, sh: usize) {
         let (dx, dy, dw, dh) = (dst.x, dst.y, dst.w, dst.h);
-        if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        let Some(needed) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 || src.len() < needed {
             return;
         }
         for oy in 0..dh {
@@ -404,13 +609,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Anti-aliased SDF rounded rectangle fill with optional 1 px border.
-    pub fn fill_rounded_rect(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        fill: u32,
-        border: Option<u32>,
-    ) {
+    pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, fill: u32, border: Option<u32>) {
         let x0 = rect.x.max(0);
         let y0 = rect.y.max(0);
         let x1 = (rect.x + rect.w).min(self.width as i32);
@@ -551,15 +750,7 @@ impl<'a> Canvas<'a> {
 
     /// Crisp anti-aliased SDF line segment with rounded endcaps (capsule SDF).
     #[allow(dead_code)]
-    pub fn draw_line_aa(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        thickness: f32,
-        color: u32,
-    ) {
+    pub fn draw_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32) {
         if thickness <= 0.0 {
             return;
         }
@@ -705,7 +896,12 @@ impl<'a> Canvas<'a> {
                     mxy = mxy.max(py);
                 }
             }
-            (cx + mnx - pad, cy + mny - pad, cx + mxx + pad, cy + mxy + pad)
+            (
+                cx + mnx - pad,
+                cy + mny - pad,
+                cx + mxx + pad,
+                cy + mxy + pad,
+            )
         };
 
         let x0 = min_x.floor().max(0.0) as i32;
@@ -947,8 +1143,11 @@ impl<'a> Canvas<'a> {
             }
             VectorIcon::NavFans => {
                 // Horizontal slider/equalizer bars matching Screen 1 nav icon.
-                for (y, kx, col) in [(0.26, 0.36, color), (0.50, 0.66, accent), (0.74, 0.44, color)]
-                {
+                for (y, kx, col) in [
+                    (0.26, 0.36, color),
+                    (0.50, 0.66, accent),
+                    (0.74, 0.44, color),
+                ] {
                     self.draw_line_aa(px(0.14), py(y), px(0.86), py(y), t_thin, color);
                     let knob = Rect::new(
                         (px(kx) - s * 0.075).round() as i32,
@@ -965,7 +1164,15 @@ impl<'a> Canvas<'a> {
                 self.stroke_circle(px(0.5), py(0.5), s * 0.10, t_thin, accent);
                 for i in 0..8 {
                     let ang = (i as f32) * 45.0;
-                    self.draw_radial_tick(px(0.5), py(0.5), s * 0.35, s * 0.14, ang, t * 1.15, color);
+                    self.draw_radial_tick(
+                        px(0.5),
+                        py(0.5),
+                        s * 0.35,
+                        s * 0.14,
+                        ang,
+                        t * 1.15,
+                        color,
+                    );
                 }
             }
             VectorIcon::CpuChip => {
@@ -1056,7 +1263,11 @@ impl<'a> Canvas<'a> {
                 self.stroke_circle(px(0.5), py(0.5), s * 0.38, t_thin, color);
                 self.draw_line_aa(px(0.5), py(0.69), px(0.5), py(0.31), t, accent);
                 self.draw_polyline_aa(
-                    &[(px(0.34), py(0.46)), (px(0.5), py(0.30)), (px(0.66), py(0.46))],
+                    &[
+                        (px(0.34), py(0.46)),
+                        (px(0.5), py(0.30)),
+                        (px(0.66), py(0.46)),
+                    ],
                     t,
                     accent,
                 );
@@ -1065,21 +1276,33 @@ impl<'a> Canvas<'a> {
                 self.stroke_circle(px(0.5), py(0.5), s * 0.38, t_thin, color);
                 self.draw_line_aa(px(0.5), py(0.31), px(0.5), py(0.69), t, accent);
                 self.draw_polyline_aa(
-                    &[(px(0.34), py(0.54)), (px(0.5), py(0.70)), (px(0.66), py(0.54))],
+                    &[
+                        (px(0.34), py(0.54)),
+                        (px(0.5), py(0.70)),
+                        (px(0.66), py(0.54)),
+                    ],
                     t,
                     accent,
                 );
             }
             VectorIcon::ChevronRight => {
                 self.draw_polyline_aa(
-                    &[(px(0.35), py(0.22)), (px(0.65), py(0.50)), (px(0.35), py(0.78))],
+                    &[
+                        (px(0.35), py(0.22)),
+                        (px(0.65), py(0.50)),
+                        (px(0.35), py(0.78)),
+                    ],
                     t * 1.15,
                     color,
                 );
             }
             VectorIcon::ChevronDown => {
                 self.draw_polyline_aa(
-                    &[(px(0.22), py(0.36)), (px(0.50), py(0.64)), (px(0.78), py(0.36))],
+                    &[
+                        (px(0.22), py(0.36)),
+                        (px(0.50), py(0.64)),
+                        (px(0.78), py(0.36)),
+                    ],
                     t * 1.15,
                     color,
                 );
@@ -1107,13 +1330,22 @@ impl<'a> Canvas<'a> {
                 self.draw_line_aa(px(0.64), py(0.24), px(0.76), py(0.36), t_thin, color);
                 self.draw_line_aa(px(0.58), py(0.30), px(0.70), py(0.42), t_thin, accent);
                 self.draw_polyline_aa(
-                    &[(px(0.64), py(0.24)), (px(0.73), py(0.15)), (px(0.85), py(0.27)), (px(0.76), py(0.36))],
+                    &[
+                        (px(0.64), py(0.24)),
+                        (px(0.73), py(0.15)),
+                        (px(0.85), py(0.27)),
+                        (px(0.76), py(0.36)),
+                    ],
                     t_thin,
                     accent,
                 );
                 // Tapered pencil tip bottom-left
                 self.draw_polyline_aa(
-                    &[(px(0.28), py(0.60)), (px(0.17), py(0.83)), (px(0.40), py(0.72))],
+                    &[
+                        (px(0.28), py(0.60)),
+                        (px(0.17), py(0.83)),
+                        (px(0.40), py(0.72)),
+                    ],
                     t_thin,
                     color,
                 );
@@ -1122,13 +1354,21 @@ impl<'a> Canvas<'a> {
             VectorIcon::SyncArrows => {
                 self.draw_line_aa(px(0.18), py(0.36), px(0.80), py(0.36), t, color);
                 self.draw_polyline_aa(
-                    &[(px(0.66), py(0.22)), (px(0.82), py(0.36)), (px(0.66), py(0.50))],
+                    &[
+                        (px(0.66), py(0.22)),
+                        (px(0.82), py(0.36)),
+                        (px(0.66), py(0.50)),
+                    ],
                     t,
                     color,
                 );
                 self.draw_line_aa(px(0.82), py(0.64), px(0.20), py(0.64), t, accent);
                 self.draw_polyline_aa(
-                    &[(px(0.34), py(0.50)), (px(0.18), py(0.64)), (px(0.34), py(0.78))],
+                    &[
+                        (px(0.34), py(0.50)),
+                        (px(0.18), py(0.64)),
+                        (px(0.34), py(0.78)),
+                    ],
                     t,
                     accent,
                 );
@@ -1313,7 +1553,14 @@ impl<'a> Canvas<'a> {
                 self.fill_circle(px(0.50), py(0.41), s * 0.05, color);
                 // Fin lines
                 for fy in [0.22, 0.60] {
-                    self.draw_line_aa(px(0.28), py(fy), px(0.72), py(fy), (t_thin * 0.7).max(0.9), color);
+                    self.draw_line_aa(
+                        px(0.28),
+                        py(fy),
+                        px(0.72),
+                        py(fy),
+                        (t_thin * 0.7).max(0.9),
+                        color,
+                    );
                 }
                 // Heatpipes + coldplate base
                 self.draw_line_aa(px(0.38), py(0.68), px(0.38), py(0.84), t, color);
@@ -1358,13 +1605,13 @@ impl<'a> Canvas<'a> {
         let g = 2;
 
         let segs = [
-            Rect::new(x + t, y, (w - 2 * t).max(1), t),                           // top
-            Rect::new(x + w - t, y + t - g + 1, t, (half - t).max(1)),            // tr
-            Rect::new(x + w - t, y + half + g, t, (half - t).max(1)),             // br
-            Rect::new(x + t, y + h - t, (w - 2 * t).max(1), t),                   // bot
-            Rect::new(x, y + half + g, t, (half - t).max(1)),                     // bl
-            Rect::new(x, y + t - g + 1, t, (half - t).max(1)),                    // tl
-            Rect::new(x + t, y + half - t / 2, (w - 2 * t).max(1), t),            // mid
+            Rect::new(x + t, y, (w - 2 * t).max(1), t), // top
+            Rect::new(x + w - t, y + t - g + 1, t, (half - t).max(1)), // tr
+            Rect::new(x + w - t, y + half + g, t, (half - t).max(1)), // br
+            Rect::new(x + t, y + h - t, (w - 2 * t).max(1), t), // bot
+            Rect::new(x, y + half + g, t, (half - t).max(1)), // bl
+            Rect::new(x, y + t - g + 1, t, (half - t).max(1)), // tl
+            Rect::new(x + t, y + half - t / 2, (w - 2 * t).max(1), t), // mid
         ];
 
         for (i, seg) in segs.iter().enumerate() {
@@ -1391,8 +1638,12 @@ impl<'a> Canvas<'a> {
         lit_color: u32,
         dim_color: u32,
     ) {
-        let max_val = 10u32.pow(digits as u32).saturating_sub(1);
         let mut buf = [None; 5];
+        let digits = digits.min(buf.len());
+        if digits == 0 {
+            return;
+        }
+        let max_val = 10u32.pow(digits as u32).saturating_sub(1);
         if let Some(val) = value {
             let mut v = val.min(max_val);
             for i in (0..digits).rev() {
@@ -1449,8 +1700,43 @@ mod tests {
 
         let mut buf = vec![0x110e0cu32; 200 * 60];
         let mut canvas = Canvas::new(&mut buf, 200, 60);
-        tr.draw(&mut canvas, 4.0, 4.0, "DeepRust Настройки 设置", 14.0, 0xf2eeea);
+        tr.draw(
+            &mut canvas,
+            4.0,
+            4.0,
+            "DeepRust Настройки 设置",
+            14.0,
+            0xf2eeea,
+        );
         assert!(canvas.pixels.iter().any(|&px| px != 0x110e0c));
+    }
+
+    #[test]
+    fn ttc_sc_fallback_and_glyph_cache_bound() {
+        // Synthetic 3-face TTC with no name tables should select index 2 for NotoSansCJK.
+        let mut fake_ttc = Vec::new();
+        fake_ttc.extend_from_slice(b"ttcf");
+        fake_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        fake_ttc.extend_from_slice(&3u32.to_be_bytes());
+        fake_ttc.extend_from_slice(&24u32.to_be_bytes());
+        fake_ttc.extend_from_slice(&24u32.to_be_bytes());
+        fake_ttc.extend_from_slice(&24u32.to_be_bytes());
+        assert_eq!(pick_cjk_ttc_index(&fake_ttc, true), 2);
+        assert_eq!(pick_cjk_ttc_index(&fake_ttc, false), 0);
+
+        // Fullwidth ASCII punctuation should not trigger the ~170 MB CJK font load.
+        assert!(!is_cjk_char('：'));
+        assert!(is_cjk_char('设'));
+        assert!(is_cjk_char('あ'));
+
+        // draw_7seg_number must clamp digits > 5 and handle digits == 0 without panicking.
+        let mut px = vec![0u32; 200 * 60];
+        let mut fb = Canvas::new(&mut px, 200, 60);
+        fb.draw_7seg_number(0, 0, 0, 10, 20, 2, Some(123), 0xffffff, 0x222222);
+        fb.draw_7seg_number(0, 0, 99, 10, 20, 2, Some(12345), 0xffffff, 0x222222);
+
+        // draw_rgba_scaled must reject overflowing dimensions safely.
+        fb.draw_rgba_scaled(Rect::new(0, 0, 10, 10), &[0; 16], usize::MAX / 2, 4);
     }
 
     #[test]
@@ -1507,7 +1793,15 @@ mod tests {
         assert_eq!(canvas.pixels[22 * 240 + 180], track);
 
         // Edge cases: 0% and 100%, no border, partially off-screen.
-        canvas.draw_hatched_bar(Rect::new(10, 36, 200, 8), 2.0, 0.0, fill, hatch, track, None);
+        canvas.draw_hatched_bar(
+            Rect::new(10, 36, 200, 8),
+            2.0,
+            0.0,
+            fill,
+            hatch,
+            track,
+            None,
+        );
         canvas.draw_hatched_bar(
             Rect::new(-10, -4, 60, 16),
             3.0,

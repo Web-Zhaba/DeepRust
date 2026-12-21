@@ -120,7 +120,6 @@ pub struct Strings {
     pub sys_tray: &'static str,
     pub sys_prio: &'static str,
     pub prio_fast: &'static str,
-    #[allow(dead_code)]
     pub prio_norm: &'static str,
     pub row_theme: &'static str,
     pub theme_auto: &'static str,
@@ -285,9 +284,11 @@ pub struct Strings {
     pub set_appearance_title: &'static str,
     pub set_protection_title: &'static str,
     pub set_about_title: &'static str,
+    pub set_about_diag_title: &'static str,
     pub set_version: &'static str,
     pub set_github: &'static str,
     pub set_diag_title: &'static str,
+    pub log_empty: &'static str,
     pub set_lang_name_en: &'static str,
     pub set_lang_name_ru: &'static str,
     pub set_lang_name_zh: &'static str,
@@ -403,7 +404,7 @@ const EN: Strings = Strings {
     hint_psu_watts: "Set rated PSU watts to compute load %. Off hides %.",
     hint_fan: "Select a fan header for RPM; Auto picks fastest active fan.",
     hint_poll: "Sensor polling rate: 500ms, 1s (balanced), or 2s.",
-    hint_alert_warn: "Amber warning temperature threshold (click to cycle).",
+    hint_alert_warn: "Amber warning temperature threshold (±2°C steppers).",
     hint_alert_crit: "Critical red alert threshold (also sent to AK Classic).",
     hint_blank_sleep: "Turn off display automatically when system sleeps.",
     hint_blank_lock: "Turn off display automatically when session locks.",
@@ -509,9 +510,11 @@ const EN: Strings = Strings {
     set_appearance_title: "Appearance",
     set_protection_title: "Monitoring & Protection",
     set_about_title: "About",
+    set_about_diag_title: "About & Diagnostics",
     set_version: "Version",
     set_github: "GitHub Repository",
     set_diag_title: "Diagnostics",
+    log_empty: "(empty)",
     set_lang_name_en: "English",
     set_lang_name_ru: "Русский",
     set_lang_name_zh: "Chinese (ZH)",
@@ -627,7 +630,7 @@ const RU: Strings = Strings {
     hint_psu_watts: "Номинал БП (Вт) для расчёта % нагрузки. Выкл скрывает %.",
     hint_fan: "Выбор разъёма вентилятора; Авто берёт самый быстрый.",
     hint_poll: "Частота опроса датчиков: 500мс, 1с или 2с.",
-    hint_alert_warn: "Жёлтый порог предупреждения температуры.",
+    hint_alert_warn: "Жёлтый порог предупреждения температуры (шаг ±2°C).",
     hint_alert_crit: "Критический красный порог (также для AK Classic).",
     hint_blank_sleep: "Гасить экран автоматически при переходе в сон.",
     hint_blank_lock: "Гасить экран автоматически при блокировке сеанса.",
@@ -733,9 +736,11 @@ const RU: Strings = Strings {
     set_appearance_title: "Оформление",
     set_protection_title: "Мониторинг и защита",
     set_about_title: "О программе",
+    set_about_diag_title: "О программе и диагностика",
     set_version: "Версия",
     set_github: "Страница GitHub",
     set_diag_title: "Диагностика",
+    log_empty: "(пусто)",
     set_lang_name_en: "English",
     set_lang_name_ru: "Русский",
     set_lang_name_zh: "Китайский (ZH)",
@@ -851,7 +856,7 @@ const ZH: Strings = Strings {
     hint_psu_watts: "设置电源额定功率以计算负载百分比，关闭则隐藏。",
     hint_fan: "选择主板风扇接口；自动模式选取最快运转风扇。",
     hint_poll: "传感器采集频率：500ms、1s（均衡）或 2s。",
-    hint_alert_warn: "温度警告（琥珀色）阈值，点击循环切换。",
+    hint_alert_warn: "温度警告（琥珀色）阈值（±2°C 步进调节）。",
     hint_alert_crit: "临界高温（红色）阈值，同步发送给 AK Classic。",
     hint_blank_sleep: "系统睡眠时自动关闭屏幕。",
     hint_blank_lock: "锁屏时自动关闭屏幕。",
@@ -957,9 +962,11 @@ const ZH: Strings = Strings {
     set_appearance_title: "外观",
     set_protection_title: "监控与保护",
     set_about_title: "关于",
+    set_about_diag_title: "关于与诊断",
     set_version: "版本",
     set_github: "GitHub 仓库",
     set_diag_title: "诊断",
+    log_empty: "(空)",
     set_lang_name_en: "English",
     set_lang_name_ru: "Русский",
     set_lang_name_zh: "简体中文",
@@ -1180,18 +1187,17 @@ mod tests {
             ("set_appearance_title", s.set_appearance_title),
             ("set_protection_title", s.set_protection_title),
             ("set_about_title", s.set_about_title),
+            ("set_about_diag_title", s.set_about_diag_title),
             ("set_version", s.set_version),
             ("set_github", s.set_github),
             ("set_diag_title", s.set_diag_title),
+            ("log_empty", s.log_empty),
             ("set_lang_name_en", s.set_lang_name_en),
             ("set_lang_name_ru", s.set_lang_name_ru),
             ("set_lang_name_zh", s.set_lang_name_zh),
         ];
         for (name, val) in fields {
-            assert!(
-                !val.trim().is_empty(),
-                "empty string for {tag}.{name}"
-            );
+            assert!(!val.trim().is_empty(), "empty string for {tag}.{name}");
         }
     }
 
@@ -1200,6 +1206,20 @@ mod tests {
         assert_all_non_empty(strings(ResolvedLang::En), "En");
         assert_all_non_empty(strings(ResolvedLang::Ru), "Ru");
         assert_all_non_empty(strings(ResolvedLang::Zh), "Zh");
+    }
+
+    #[test]
+    fn en_and_ru_strings_contain_no_cjk_chars() {
+        for (tag, s) in [
+            ("En", strings(ResolvedLang::En)),
+            ("Ru", strings(ResolvedLang::Ru)),
+        ] {
+            let debug = format!("{s:?}");
+            assert!(
+                !debug.chars().any(crate::render::is_cjk_char),
+                "{tag} string table unexpectedly contains CJK characters"
+            );
+        }
     }
 
     #[test]
