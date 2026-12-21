@@ -153,7 +153,7 @@ Windows 套件 (v0.3.0)    [█████████████████�
   - **其他 GPU**：通过 PDH（`\GPU Engine(*)\Utilization Percentage`）回退采集 3D 占用率。
   - **PSU 估算**：`cpu_power + gpu_power`，配合 `--psu-watts <W>` 计算负载百分比。
 - **可选的 CPU 温度、CPU 封装功耗、主板风扇与数字电源数据：**
-  - **PawnIO**（可选，未内置于 DeepRust；**需要管理员权限**）：若已安装 [PawnIO](https://pawnio.eu)（`%ProgramFiles%\PawnIO\PawnIOLib.dll`），可将 [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) 提供的官方签名模块 —— `AMDFamily17.bin`（Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT）、`IntelMSR.bin`（Intel DTS + RAPL）和/或 `LpcIO.bin`（Nuvoton NCT677x/679x 主板风扇转速）—— 放入 `%ProgramData%\deeprust\pawnio\`、`%APPDATA%\DeepRust\pawnio\`、`%ProgramFiles%\PawnIO\modules\` 或 `<exe_dir>\pawnio\`。
+  - **PawnIO**（可选，未内置于 DeepRust；**需要管理员权限**）：若已安装 [PawnIO](https://pawnio.eu)（`%ProgramFiles%\PawnIO\PawnIOLib.dll`），可将 [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) 提供的官方签名模块 —— `AMDFamily17.bin`（Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT）、`IntelMSR.bin`（Intel DTS + RAPL）和/或 `LpcIO.bin`（Nuvoton NCT677x/679x 主板风扇转速）—— 放入 `%ProgramFiles%\PawnIO\modules\` 或 `%ProgramFiles%\PawnIO\`。
   - 当 PawnIO 需要提权时，`deeprust-gui` 会显示一键 **Run as Admin** 按钮（触发标准 Windows UAC 提示）。
   - **HWiNFO64 共享内存**（可选）：在 HWiNFO64 中启用 *Shared Memory Support*，即可读取 CPU 温度/功耗、主板/机箱风扇转速及数字电源传感器（`Global\HWiNFO_SENS_SM2`）。
 - **系统托盘、全局快捷键、休眠/锁屏与开机自启**：`deeprust-gui` 内置原生 Win32 系统托盘图标（`Shell_NotifyIconW`，支持 `--minimized`）、关闭至托盘、全局快捷键（`Ctrl+Alt+D` 开关屏、`Ctrl+Alt+M` 切模式）、休眠与锁屏自动熄屏（`WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE`）、一键自启（提权时使用 `schtasks /RL HIGHEST`，否则写入 `HKCU\Run`）及 `ABOVE_NORMAL` 进程优先级模式。
