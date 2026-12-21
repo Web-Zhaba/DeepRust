@@ -6,6 +6,7 @@
 mod mcp;
 
 use deeprust_core::config::{Config, DisplayMode, RotateInterval, TempUnit};
+use deeprust_core::devices::{lookup_device, DEEPCOOL_VID};
 use deeprust_core::hid::{list_devices, HidDeviceHandle, HidError};
 use deeprust_core::ipc;
 use deeprust_core::logger;
@@ -14,7 +15,11 @@ use deeprust_core::protocol::{
     format_hex,
 };
 use deeprust_core::telemetry::TelemetryCollector;
+use deeprust_core::{DeviceInfo, ProtocolFamily};
 use std::env;
+use std::ffi::OsString;
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,39 +27,268 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+#[cfg(windows)]
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+const MAX_IPC_LINE: usize = 4096;
 
 #[cfg(unix)]
 extern "C" fn handle_signal(_sig: i32) {
-    RUNNING.store(false, Ordering::Relaxed);
+    RUNNING.store(false, Ordering::SeqCst);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn install_signal_handlers() {
-    extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_IGN: usize = 1;
+
+    // Matches both glibc (<bits/sigaction.h>) and musl (<signal.h>) on Linux.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SigSet {
+        #[allow(dead_code)]
+        val: [usize; 128 / std::mem::size_of::<usize>()],
     }
-    unsafe {
-        signal(2, handle_signal); // SIGINT
-        signal(15, handle_signal); // SIGTERM
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SigAction {
+        sa_handler: usize,
+        #[allow(dead_code)]
+        sa_mask: SigSet,
+        #[allow(dead_code)]
+        sa_flags: i32,
+        #[allow(dead_code)]
+        sa_restorer: usize,
+    }
+
+    extern "C" {
+        fn sigemptyset(set: *mut SigSet) -> i32;
+        fn sigaction(sig: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+    }
+
+    for sig in [SIGINT, SIGTERM] {
+        let mut old = SigAction {
+            sa_handler: 0,
+            sa_mask: SigSet {
+                val: [0; 128 / std::mem::size_of::<usize>()],
+            },
+            sa_flags: 0,
+            sa_restorer: 0,
+        };
+        if unsafe { sigaction(sig, std::ptr::null(), &mut old) } != 0 {
+            logger::log_warn(&format!("sigaction query failed for signal {sig}"));
+            continue;
+        }
+        if old.sa_handler == SIG_IGN {
+            continue;
+        }
+        let mut act = SigAction {
+            sa_handler: handle_signal as *const () as usize,
+            sa_mask: SigSet {
+                val: [0; 128 / std::mem::size_of::<usize>()],
+            },
+            sa_flags: 0,
+            sa_restorer: 0,
+        };
+        if unsafe { sigemptyset(&mut act.sa_mask) } != 0 {
+            logger::log_warn(&format!("sigemptyset failed for signal {sig}"));
+        }
+        if unsafe { sigaction(sig, &act, std::ptr::null_mut()) } != 0 {
+            logger::log_warn(&format!("sigaction install failed for signal {sig}"));
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn install_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_IGN: usize = 1;
+    const SIG_ERR: usize = usize::MAX;
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    for sig in [SIGINT, SIGTERM] {
+        unsafe {
+            let prev = signal(sig, handle_signal as *const () as usize);
+            if prev == SIG_IGN {
+                let _ = signal(sig, SIG_IGN);
+            } else if prev == SIG_ERR {
+                logger::log_warn(&format!("signal({sig}) install failed"));
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 fn install_signal_handlers() {
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
     extern "system" {
         fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
     }
-    extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-        RUNNING.store(false, Ordering::Relaxed);
+    extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+        RUNNING.store(false, Ordering::SeqCst);
+        if matches!(
+            ctrl_type,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            let start = Instant::now();
+            while !SHUTDOWN_DONE.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3)
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         1
     }
-    unsafe {
-        SetConsoleCtrlHandler(ctrl_handler, 1);
+    if unsafe { SetConsoleCtrlHandler(ctrl_handler, 1) } == 0 {
+        logger::log_warn("SetConsoleCtrlHandler registration failed");
     }
 }
 
 #[cfg(not(any(unix, windows)))]
 fn install_signal_handlers() {}
+
+fn apply_process_priority(high_priority: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetPriorityClass(process: isize, class: u32) -> i32;
+        }
+        let class = if high_priority {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        if unsafe { SetPriorityClass(GetCurrentProcess(), class) } == 0 {
+            logger::log_warn(&format!(
+                "SetPriorityClass(high_priority={high_priority}) failed"
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = high_priority;
+    }
+}
+
+pub(crate) fn select_device<'a>(
+    devices: &'a [DeviceInfo],
+    serial: &str,
+    pid: Option<u16>,
+) -> Option<&'a DeviceInfo> {
+    devices.iter().find(|d| {
+        let sn_ok = serial.is_empty() || d.serial.eq_ignore_ascii_case(serial);
+        let pid_ok = pid.is_none_or(|p| d.pid == p);
+        sn_ok && pid_ok
+    })
+}
+
+pub(crate) fn resolve_protocol(
+    devices: &[DeviceInfo],
+    serial: &str,
+    pid: Option<u16>,
+) -> ProtocolFamily {
+    if let Some(d) = select_device(devices, serial, pid) {
+        return d.protocol;
+    }
+    if let Some(p) = pid {
+        if let Some(spec) = lookup_device(DEEPCOOL_VID, p) {
+            return spec.protocol;
+        }
+    }
+    ProtocolFamily::ChDigital06
+}
+
+struct DisplayCycleState {
+    cycle_mode: DisplayMode,
+    alt_phase: bool,
+    last_rotate: Instant,
+    prev_auto_cycle: bool,
+}
+
+impl DisplayCycleState {
+    fn new(cfg: &Config, now: Instant) -> Self {
+        let mut cycle_mode = cfg.mode;
+        if cfg.auto_cycle && !cfg.is_cycle_enabled(cycle_mode) {
+            cycle_mode = cfg.next_cycle_mode(cycle_mode);
+        }
+        Self {
+            cycle_mode,
+            alt_phase: false,
+            last_rotate: now,
+            prev_auto_cycle: cfg.auto_cycle,
+        }
+    }
+
+    fn step(
+        &mut self,
+        cfg: &Config,
+        proto: ProtocolFamily,
+        fan_rpm: u16,
+        now: Instant,
+    ) -> (DisplayMode, bool) {
+        if cfg.auto_cycle != self.prev_auto_cycle {
+            self.prev_auto_cycle = cfg.auto_cycle;
+            self.alt_phase = false;
+            self.last_rotate = now;
+            if cfg.auto_cycle && !cfg.is_cycle_enabled(self.cycle_mode) {
+                self.cycle_mode = cfg.next_cycle_mode(self.cycle_mode);
+            }
+        }
+
+        let rot = Duration::from_secs(cfg.rotate_interval.secs());
+        if cfg.auto_cycle {
+            if !cfg.is_cycle_enabled(self.cycle_mode) {
+                self.cycle_mode = cfg.next_cycle_mode(self.cycle_mode);
+                self.alt_phase = false;
+                self.last_rotate = now;
+            } else if now.saturating_duration_since(self.last_rotate) >= rot {
+                if proto == ProtocolFamily::AkClassic {
+                    self.alt_phase = !self.alt_phase;
+                } else if self.cycle_mode == DisplayMode::Cpu && !self.alt_phase && fan_rpm > 0 {
+                    self.alt_phase = true;
+                } else {
+                    self.alt_phase = false;
+                    self.cycle_mode = cfg.next_cycle_mode(self.cycle_mode);
+                }
+                self.last_rotate = now;
+            }
+        } else if self.cycle_mode != cfg.mode {
+            self.cycle_mode = cfg.mode;
+            self.alt_phase = false;
+            self.last_rotate = now;
+        } else if now.saturating_duration_since(self.last_rotate) >= rot {
+            self.alt_phase = !self.alt_phase;
+            self.last_rotate = now;
+        }
+
+        if proto == ProtocolFamily::AkClassic {
+            // protocol.rs shows CPU usage only when alt_phase && mode != Cpu.
+            if cfg.auto_cycle && self.alt_phase && self.cycle_mode == DisplayMode::Cpu {
+                (DisplayMode::Gpu, true)
+            } else {
+                (self.cycle_mode, self.alt_phase)
+            }
+        } else {
+            let effective_alt = if self.cycle_mode == DisplayMode::Cpu && fan_rpm == 0 {
+                false
+            } else {
+                self.alt_phase
+            };
+            (self.cycle_mode, effective_alt)
+        }
+    }
+}
 
 struct CliOptions {
     config_path: PathBuf,
@@ -87,7 +321,9 @@ struct CliOptions {
 fn parse_cycle_modes(csv: &str) -> Result<(bool, bool, bool), String> {
     let trimmed = csv.trim();
     if trimmed.is_empty() {
-        return Err("empty value for --cycle-modes (expected comma-separated cpu,gpu,psu)".to_string());
+        return Err(
+            "empty value for --cycle-modes (expected comma-separated cpu,gpu,psu)".to_string(),
+        );
     }
     let (mut cpu, mut gpu, mut psu) = (false, false, false);
     for raw in trimmed.split(',') {
@@ -112,7 +348,37 @@ fn parse_cycle_modes(csv: &str) -> Result<(bool, bool, bool), String> {
     Ok((cpu, gpu, psu))
 }
 
+fn parse_hex_pid(v: &str) -> Result<u16, String> {
+    let s = v.trim();
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid hex PID (expected e.g. 0x0016)".to_string());
+    }
+    u16::from_str_radix(hex, 16).map_err(|_| "invalid hex PID (expected e.g. 0x0016)".to_string())
+}
+
+fn next_utf8_arg<I>(args: &mut I, flag: &str) -> Result<String, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let val = args
+        .next()
+        .ok_or_else(|| format!("missing value after {flag}"))?;
+    val.into_string()
+        .map_err(|_| format!("non-UTF-8 value after {flag}"))
+}
+
 fn parse_args() -> Result<Option<CliOptions>, String> {
+    parse_args_from(env::args_os().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     let mut opts = CliOptions {
         config_path: Config::default_path(),
         list: false,
@@ -140,10 +406,17 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         psu_rated_w: None,
         blank_on_exit: None,
     };
+    let mut config_overridden = false;
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut args = args.into_iter();
+    while let Some(arg_os) = args.next() {
+        let Some(arg) = arg_os.to_str() else {
+            return Err(format!(
+                "unknown non-UTF-8 argument: {}",
+                arg_os.to_string_lossy()
+            ));
+        };
+        match arg {
             "-h" | "--help" => {
                 print_help();
                 return Ok(None);
@@ -166,63 +439,107 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
             "--dry-run" => opts.dry_run = true,
             "--packet-hex" => opts.packet_hex = true,
             "--blank-on-exit" => opts.blank_on_exit = Some(true),
+            "--no-blank-on-exit" => opts.blank_on_exit = Some(false),
             "--cycle-modes" => {
-                let v = args.next().ok_or("missing csv after --cycle-modes")?;
+                let v = next_utf8_arg(&mut args, "--cycle-modes")?;
                 opts.cycle_modes = Some(parse_cycle_modes(&v)?);
             }
             "--config" => {
                 let p = args.next().ok_or("missing path after --config")?;
                 opts.config_path = PathBuf::from(p);
+                config_overridden = true;
             }
             "--auto" => opts.auto_cycle = Some(true),
             "--mode" => {
-                let v = args.next().ok_or("missing value after --mode")?;
+                let v = next_utf8_arg(&mut args, "--mode")?;
                 if v.trim().eq_ignore_ascii_case("auto") {
                     opts.auto_cycle = Some(true);
                 } else {
-                    opts.mode = Some(
-                        DisplayMode::parse(&v).ok_or("expected cpu, gpu, psu, or auto")?,
-                    );
+                    opts.mode =
+                        Some(DisplayMode::parse(&v).ok_or("expected cpu, gpu, psu, or auto")?);
                     opts.auto_cycle = Some(false);
                 }
             }
             "--unit" => {
-                let v = args.next().ok_or("missing value after --unit")?;
+                let v = next_utf8_arg(&mut args, "--unit")?;
                 opts.unit = Some(TempUnit::parse(&v).ok_or("expected c or f")?);
             }
             "--interval" => {
-                let v = args.next().ok_or("missing seconds after --interval")?;
+                let v = next_utf8_arg(&mut args, "--interval")?;
                 let n = v.parse::<u64>().map_err(|_| "invalid --interval number")?;
-                opts.rotate_secs = Some(n);
+                match n {
+                    3 | 5 | 7 => opts.rotate_secs = Some(n),
+                    _ => return Err("invalid --interval value (expected 3, 5, or 7)".to_string()),
+                }
             }
             "--poll-ms" => {
-                let v = args.next().ok_or("missing ms after --poll-ms")?;
+                let v = next_utf8_arg(&mut args, "--poll-ms")?;
                 let n = v.parse::<u64>().map_err(|_| "invalid --poll-ms number")?;
                 opts.poll_ms = Some(n.clamp(250, 10_000));
             }
             "--fan" => {
-                let v = args.next().ok_or("missing sensor id after --fan")?;
+                let v = next_utf8_arg(&mut args, "--fan")?;
                 opts.fan_sensor = Some(v);
             }
             "--device-sn" => {
-                let v = args.next().ok_or("missing serial after --device-sn")?;
+                let v = next_utf8_arg(&mut args, "--device-sn")?;
                 opts.device_serial = Some(v);
             }
             "--psu-watts" => {
-                let v = args.next().ok_or("missing wattage after --psu-watts")?;
-                let w = v.parse::<u16>().map_err(|_| "invalid --psu-watts value (expected e.g. 750)")?;
+                let v = next_utf8_arg(&mut args, "--psu-watts")?;
+                let w = v
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --psu-watts value (expected e.g. 750)")?;
                 opts.psu_rated_w = Some(w);
             }
             "--pid" => {
-                let v = args.next().ok_or("missing hex PID after --pid")?;
-                let trimmed = v.trim_start_matches("0x").trim_start_matches("0X");
-                let pid = u16::from_str_radix(trimmed, 16)
-                    .map_err(|_| "invalid hex PID (expected e.g. 0x0016)")?;
-                opts.pid_filter = Some(pid);
+                let v = next_utf8_arg(&mut args, "--pid")?;
+                opts.pid_filter = Some(parse_hex_pid(&v)?);
             }
             other => return Err(format!("unknown argument: {other} (try --help)")),
         }
     }
+
+    let has_other_mode = opts.list
+        || opts.list_supported
+        || opts.status
+        || opts.dump_log
+        || opts.off
+        || opts.once
+        || opts.save
+        || opts.dry_run
+        || opts.packet_hex;
+    let has_cfg_override = opts.mode.is_some()
+        || opts.auto_cycle.is_some()
+        || opts.cycle_modes.is_some()
+        || opts.unit.is_some()
+        || opts.rotate_secs.is_some()
+        || opts.poll_ms.is_some()
+        || opts.fan_sensor.is_some()
+        || opts.device_serial.is_some()
+        || opts.psu_rated_w.is_some()
+        || opts.blank_on_exit.is_some();
+
+    let exclusive_count =
+        usize::from(opts.mcp) + usize::from(opts.toggle_power) + usize::from(opts.next_mode);
+    if exclusive_count > 1 {
+        return Err("--mcp, --toggle-power, and --next-mode are mutually exclusive".to_string());
+    }
+    if opts.mcp && (has_other_mode || has_cfg_override) {
+        return Err("--mcp only accepts --config, --demo, and --pid".to_string());
+    }
+    if (opts.toggle_power || opts.next_mode)
+        && (has_other_mode
+            || has_cfg_override
+            || opts.demo
+            || opts.pid_filter.is_some()
+            || config_overridden)
+    {
+        return Err(
+            "--toggle-power and --next-mode cannot be combined with other options".to_string(),
+        );
+    }
+
     Ok(Some(opts))
 }
 
@@ -257,6 +574,7 @@ fn print_help() {
          \t--demo                 Use animated synthetic telemetry (no sensors required)\n\
          \t--dry-run              Do not open or write to physical HID hardware\n\
          \t--blank-on-exit        Blank display when receiving SIGINT/SIGTERM\n\
+         \t--no-blank-on-exit     Do not blank display on exit (overrides config)\n\
          \t--config <path>        Override config file path\n\
          \t--save                 Persist CLI options into config file\n\
          \t-V, --version          Print version\n\
@@ -265,88 +583,434 @@ fn print_help() {
     );
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn handle_ipc_command(
+    cmd: &str,
+    shared: &Mutex<Config>,
+    save_lock: &Mutex<()>,
+    config_path: &Path,
+) -> String {
+    if cmd == "GET" {
+        let cfg = shared.lock().unwrap_or_else(|e| e.into_inner());
+        ipc::format_state_reply(&cfg)
+    } else if let Some(rest) = cmd.strip_prefix("SET ") {
+        // Lock ordering: always acquire save_lock before shared, and release
+        // shared before disk I/O or logging.
+        let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (changed, snapshot) = {
+            let mut cfg = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = ipc::apply_set_command(&mut cfg, rest);
+            (changed, cfg.clone())
+        };
+        let save_err = if changed {
+            snapshot.save(config_path).err()
+        } else {
+            None
+        };
+        drop(_save_guard);
+        if changed {
+            if let Some(e) = save_err {
+                logger::log_warn(&format!("IPC SET save failed: {e}"));
+                return format!("ERR save_failed: {e}\n");
+            }
+            logger::log_info(&format!(
+                "IPC SET applied: screen_on={} mode={} auto_cycle={} unit={}",
+                snapshot.screen_on,
+                snapshot.mode.as_str(),
+                snapshot.auto_cycle,
+                snapshot.unit.as_str()
+            ));
+        }
+        ipc::format_state_reply(&snapshot)
+    } else if matches!(cmd, "TOGGLE_POWER" | "NEXT_MODE") {
+        let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (changed, snapshot) = {
+            let mut cfg = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = ipc::apply_action_command(&mut cfg, cmd);
+            (changed, cfg.clone())
+        };
+        let save_err = if changed {
+            snapshot.save(config_path).err()
+        } else {
+            None
+        };
+        drop(_save_guard);
+        if changed {
+            if let Some(e) = save_err {
+                logger::log_warn(&format!("IPC {cmd} save failed: {e}"));
+                return format!("ERR save_failed: {e}\n");
+            }
+            logger::log_info(&format!(
+                "IPC {cmd}: screen_on={} mode={} auto_cycle={}",
+                snapshot.screen_on,
+                snapshot.mode.as_str(),
+                snapshot.auto_cycle
+            ));
+        }
+        ipc::format_state_reply(&snapshot)
+    } else if cmd == "SAVE" {
+        let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = { shared.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+        match snapshot.save(config_path) {
+            Ok(()) => "OK saved\n".to_string(),
+            Err(e) => format!("ERR save_failed: {e}\n"),
+        }
+    } else {
+        "ERR unknown_command\n".to_string()
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn spawn_ipc_server(shared: Arc<Mutex<Config>>, config_path: PathBuf) {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
+fn spawn_ipc_server(
+    shared: Arc<Mutex<Config>>,
+    config_path: PathBuf,
+) -> Option<thread::JoinHandle<()>> {
+    use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+        fn geteuid() -> u32;
+        fn getsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+        fn umask(mask: u32) -> u32;
+    }
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o400000;
+
+    fn ensure_socket_parent_dir(path: &Path) -> std::io::Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let euid = unsafe { geteuid() };
+        let is_deeprust_tmp = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == format!("deeprust-{euid}"));
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "IPC socket parent is not a real directory",
+                    ));
+                }
+                if meta.uid() != euid {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "IPC socket parent is not owned by current user",
+                    ));
+                }
+                if is_deeprust_tmp && (meta.mode() & 0o077) != 0 {
+                    fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+                fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn acquire_ipc_lock(socket_path: &Path) -> std::io::Result<Option<File>> {
+        let mut lock_os = socket_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&lock_path)?;
+        loop {
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(file));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    }
+
+    fn peer_uid_matches_euid(stream: &UnixStream) -> bool {
+        #[repr(C)]
+        struct UCred {
+            #[allow(dead_code)]
+            pid: i32,
+            uid: u32,
+            #[allow(dead_code)]
+            gid: u32,
+        }
+        const SOL_SOCKET: i32 = 1;
+        const SO_PEERCRED: i32 = 17;
+        let mut cred = UCred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<UCred>() as u32;
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut UCred).cast::<std::ffi::c_void>(),
+                &mut len,
+            )
+        };
+        rc == 0 && len as usize == std::mem::size_of::<UCred>() && cred.uid == unsafe { geteuid() }
+    }
+
+    enum IpcRead {
+        Eof,
+        Line(Vec<u8>),
+        TooLong,
+        Timeout,
+    }
+
+    fn read_ipc_line_bounded(
+        stream: &mut UnixStream,
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> IpcRead {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return IpcRead::Timeout;
+            };
+            if remaining.is_zero() {
+                return IpcRead::Timeout;
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    return if buf.is_empty() {
+                        IpcRead::Eof
+                    } else {
+                        IpcRead::Line(buf)
+                    };
+                }
+                Ok(n) => {
+                    let chunk = &tmp[..n];
+                    if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                        if buf.len() + nl > max_bytes {
+                            return IpcRead::TooLong;
+                        }
+                        buf.extend_from_slice(&chunk[..nl]);
+                        return IpcRead::Line(buf);
+                    }
+                    if buf.len() + n > max_bytes {
+                        return IpcRead::TooLong;
+                    }
+                    buf.extend_from_slice(chunk);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return IpcRead::Timeout;
+                }
+                Err(_) => return IpcRead::Eof,
+            }
+        }
+    }
 
     let path = ipc::socket_path();
-    let _ = std::fs::remove_file(&path);
-    let Ok(listener) = UnixListener::bind(&path) else {
-        return;
-    };
-    let _ = listener.set_nonblocking(true);
+    if let Err(e) = ensure_socket_parent_dir(&path) {
+        logger::log_warn(&format!(
+            "IPC parent dir check failed for {}: {e}",
+            path.display()
+        ));
+        return None;
+    }
 
-    thread::spawn(move || {
+    let lock_file = match acquire_ipc_lock(&path) {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            logger::log_warn(&format!(
+                "IPC lock held by another deeprustd instance ({}); skipping IPC listener",
+                path.display()
+            ));
+            return None;
+        }
+        Err(e) => {
+            logger::log_warn(&format!(
+                "IPC lock failed for {}: {e}; skipping IPC listener",
+                path.display()
+            ));
+            return None;
+        }
+    };
+
+    // Guard against older deeprustd instances that did not hold a .lock file,
+    // and never unlink non-socket files or symlinks.
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                logger::log_warn(&format!(
+                    "IPC path {} exists and is not a socket; skipping IPC listener",
+                    path.display()
+                ));
+                return None;
+            }
+            if UnixStream::connect(&path).is_ok() {
+                logger::log_warn(&format!(
+                    "another deeprustd is already listening on {}; skipping IPC listener",
+                    path.display()
+                ));
+                return None;
+            }
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != ErrorKind::NotFound {
+                    logger::log_warn(&format!(
+                        "failed to remove stale IPC socket {}: {e}",
+                        path.display()
+                    ));
+                    return None;
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            logger::log_warn(&format!(
+                "IPC metadata check failed for {}: {e}; skipping IPC listener",
+                path.display()
+            ));
+            return None;
+        }
+    }
+
+    // Bind under restrictive umask so the socket is never momentarily world-accessible.
+    // spawn_ipc_server runs before the main loop spawns any other threads.
+    let old_umask = unsafe { umask(0o177) };
+    let bind_res = UnixListener::bind(&path);
+    unsafe {
+        umask(old_umask);
+    }
+    let listener = match bind_res {
+        Ok(l) => l,
+        Err(e) => {
+            logger::log_warn(&format!("IPC bind failed for {}: {e}", path.display()));
+            return None;
+        }
+    };
+    if let Err(e) = fs::set_permissions(&path, Permissions::from_mode(0o600)) {
+        logger::log_warn(&format!(
+            "IPC chmod 0600 failed for {}: {e}; aborting IPC listener",
+            path.display()
+        ));
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    if let Err(e) = listener.set_nonblocking(true) {
+        logger::log_warn(&format!("IPC set_nonblocking failed: {e}"));
+    }
+
+    let save_lock = Arc::new(Mutex::new(()));
+    Some(thread::spawn(move || {
+        let _lock_guard = lock_file;
         while RUNNING.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                    let mut line = String::new();
-                    if let Ok(mut reader) = stream.try_clone().map(BufReader::new) {
-                        if reader.read_line(&mut line).is_ok() {
-                            let cmd = line.trim();
-                            let reply = if cmd == "GET" {
-                                let cfg = shared.lock().unwrap();
-                                ipc::format_state_reply(&cfg)
-                            } else if let Some(rest) = cmd.strip_prefix("SET ") {
-                                let mut cfg = shared.lock().unwrap();
-                                if ipc::apply_set_command(&mut cfg, rest) {
-                                    if let Err(e) = cfg.save(&config_path) {
-                                        logger::log_warn(&format!("IPC SET save failed: {e}"));
-                                    }
-                                    logger::log_info(&format!(
-                                        "IPC SET applied: screen_on={} mode={} auto_cycle={} unit={}",
-                                        cfg.screen_on,
-                                        cfg.mode.as_str(),
-                                        cfg.auto_cycle,
-                                        cfg.unit.as_str()
-                                    ));
-                                }
-                                ipc::format_state_reply(&cfg)
-                            } else if matches!(cmd, "TOGGLE_POWER" | "NEXT_MODE") {
-                                let mut cfg = shared.lock().unwrap();
-                                if ipc::apply_action_command(&mut cfg, cmd) {
-                                    if let Err(e) = cfg.save(&config_path) {
-                                        logger::log_warn(&format!("IPC {cmd} save failed: {e}"));
-                                    }
-                                    logger::log_info(&format!(
-                                        "IPC {cmd}: screen_on={} mode={} auto_cycle={}",
-                                        cfg.screen_on,
-                                        cfg.mode.as_str(),
-                                        cfg.auto_cycle
-                                    ));
-                                }
-                                ipc::format_state_reply(&cfg)
-                            } else if cmd == "SAVE" {
-                                let cfg = shared.lock().unwrap();
-                                match cfg.save(&config_path) {
-                                    Ok(()) => "OK saved\n".to_string(),
-                                    Err(e) => format!("ERR {e}\n"),
-                                }
-                            } else {
-                                "ERR unknown_command\n".to_string()
-                            };
-                            let _ = stream.write_all(reply.as_bytes());
-                        }
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                    if !peer_uid_matches_euid(&stream) {
+                        logger::log_warn("IPC rejected connection from mismatched peer UID");
+                        continue;
                     }
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    let reply = match read_ipc_line_bounded(&mut stream, MAX_IPC_LINE, deadline) {
+                        IpcRead::Eof | IpcRead::Timeout => continue,
+                        IpcRead::TooLong => "ERR line_too_long\n".to_string(),
+                        IpcRead::Line(bytes) => match std::str::from_utf8(&bytes) {
+                            Ok(s) => {
+                                let cmd = s.trim();
+                                if cmd.is_empty() {
+                                    continue;
+                                }
+                                handle_ipc_command(cmd, &shared, &save_lock, &config_path)
+                            }
+                            Err(_) => "ERR invalid_utf8\n".to_string(),
+                        },
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(120));
                 }
-                Err(_) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    logger::log_warn(&format!("IPC accept error (retrying): {e}"));
+                    thread::sleep(Duration::from_millis(200));
+                }
             }
         }
-        let _ = std::fs::remove_file(&path);
-    });
+        let _ = fs::remove_file(&path);
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_ipc_server(_shared: Arc<Mutex<Config>>, _config_path: PathBuf) {}
+fn spawn_ipc_server(
+    _shared: Arc<Mutex<Config>>,
+    _config_path: PathBuf,
+) -> Option<thread::JoinHandle<()>> {
+    None
+}
+
+fn is_ipc_error(reply: &str) -> bool {
+    reply.trim_start().starts_with("ERR")
+}
 
 fn send_ipc_action(cmd: &str) {
     match ipc::send_command(cmd) {
         Some(reply) => {
+            if is_ipc_error(&reply) {
+                eprint!("{reply}");
+                if !reply.ends_with('\n') {
+                    eprintln!();
+                }
+                std::process::exit(1);
+            }
             print!("{reply}");
             if !reply.ends_with('\n') {
                 println!();
@@ -391,7 +1055,7 @@ fn main() {
     };
 
     if opts.mcp {
-        mcp::run_stdio_mcp(opts.config_path, opts.demo);
+        mcp::run_stdio_mcp(opts.config_path, opts.demo, opts.pid_filter);
         return;
     }
 
@@ -478,17 +1142,9 @@ fn main() {
             std::process::exit(1);
         }
     }
+    let mut applied_high_priority = cfg.high_priority;
     if cfg.high_priority {
-        #[cfg(target_os = "windows")]
-        {
-            extern "system" {
-                fn GetCurrentProcess() -> isize;
-                fn SetPriorityClass(process: isize, class: u32) -> i32;
-            }
-            unsafe {
-                let _ = SetPriorityClass(GetCurrentProcess(), 0x0000_8000);
-            }
-        }
+        apply_process_priority(true);
     }
 
     let mut collector = TelemetryCollector::new(opts.demo);
@@ -500,10 +1156,7 @@ fn main() {
         }
         let mut snap = collector.sample();
         snap.apply_psu_rating(cfg.psu_rated_w);
-        let proto = devices
-            .first()
-            .map(|d| d.protocol)
-            .unwrap_or(deeprust_core::ProtocolFamily::ChDigital06);
+        let proto = resolve_protocol(&devices, &cfg.device_serial, opts.pid_filter);
         let fan_rpm = snap.fan_rpm(&cfg.fan_sensor);
         let pkt = if cfg.screen_on {
             build_update_report_with_alert(
@@ -534,10 +1187,14 @@ fn main() {
     }
 
     if opts.status {
-        // Take a second sample after 250ms so CPU usage delta is non-zero.
-        let _ = collector.sample();
-        thread::sleep(Duration::from_millis(250));
-        let mut s = collector.sample();
+        // Take a second sample after 250ms in live mode so CPU usage delta is non-zero.
+        let mut s = if opts.demo {
+            collector.sample()
+        } else {
+            let _ = collector.sample();
+            thread::sleep(Duration::from_millis(250));
+            collector.sample()
+        };
         s.apply_psu_rating(cfg.psu_rated_w);
         let cpu_name_part = if s.cpu_name.trim().is_empty() {
             String::new()
@@ -591,7 +1248,7 @@ fn main() {
 
     if opts.off {
         if opts.dry_run {
-            let proto = deeprust_core::ProtocolFamily::ChDigital06;
+            let proto = resolve_protocol(&[], &cfg.device_serial, opts.pid_filter);
             let pkt = build_close_report(proto);
             if opts.packet_hex {
                 println!(
@@ -618,15 +1275,17 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-            Err(e) if opts.demo && opts.packet_hex => {
-                let proto = deeprust_core::ProtocolFamily::ChDigital06;
+            Err(HidError::NotFound) if opts.demo => {
+                let proto = resolve_protocol(&[], &cfg.device_serial, opts.pid_filter);
                 let pkt = build_close_report(proto);
-                println!(
-                    "close [{}]: {}",
-                    proto.as_str(),
-                    format_hex(&pkt[..active_frame_len(proto)])
-                );
-                eprintln!("(dry-run: {e})");
+                if opts.packet_hex {
+                    println!(
+                        "close [{}]: {}",
+                        proto.as_str(),
+                        format_hex(&pkt[..active_frame_len(proto)])
+                    );
+                }
+                eprintln!("deeprustd: no device found, demo dry-run (hardware untouched)");
             }
             Err(e) => {
                 eprintln!("{e}");
@@ -654,7 +1313,11 @@ fn main() {
         eprintln!("deeprustd: dry-run mode (HID hardware untouched)");
         None
     } else {
-        match HidDeviceHandle::open_matching(&cfg.device_serial, opts.pid_filter) {
+        let open_res = select_device(&discovered, &cfg.device_serial, opts.pid_filter)
+            .cloned()
+            .ok_or(HidError::NotFound)
+            .and_then(HidDeviceHandle::open);
+        match open_res {
             Ok(mut dev) => {
                 if let Some(init_pkt) = build_init_report(dev.info.protocol) {
                     if let Err(e) = dev.write_report(&init_pkt) {
@@ -698,71 +1361,61 @@ fn main() {
     };
 
     let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
-    if !opts.once {
-        spawn_ipc_server(Arc::clone(&shared_cfg), opts.config_path.clone());
-    }
+    let ipc_handle = if !opts.once {
+        spawn_ipc_server(Arc::clone(&shared_cfg), opts.config_path.clone())
+    } else {
+        None
+    };
 
     let mut last_packet = [0u8; deeprust_core::HID_REPORT_SIZE];
     let mut has_sent = false;
     let mut last_send = Instant::now();
     // CH270-DIGITAL auto-blanks if it receives no reports for several seconds.
     const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
-    let mut cycle_mode = cfg.mode;
-    let mut alt_phase = false;
-    let mut last_rotate = Instant::now();
+    let mut cycle_state = DisplayCycleState::new(&cfg, Instant::now());
     let mut reconnect_at = Instant::now();
 
     // Warm up delta-based sensors (CPU usage / RAPL power) before sending first packet.
     let warmup = collector.sample();
     logger::log_info(&format!(
         "telemetry backend initialized: source={} psu_source={}",
-        if warmup.source_note.is_empty() { "-" } else { warmup.source_note },
-        if warmup.psu_source.is_empty() { "estimated" } else { warmup.psu_source }
+        if warmup.source_note.is_empty() {
+            "-"
+        } else {
+            warmup.source_note
+        },
+        if warmup.psu_source.is_empty() {
+            "estimated"
+        } else {
+            warmup.psu_source
+        }
     ));
-    if opts.once && !opts.demo {
+    if !opts.demo {
         thread::sleep(Duration::from_millis(200));
     }
 
     while RUNNING.load(Ordering::Relaxed) {
-        let cur_cfg = shared_cfg.lock().unwrap().clone();
+        let cur_cfg = shared_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if cur_cfg.high_priority != applied_high_priority {
+            apply_process_priority(cur_cfg.high_priority);
+            applied_high_priority = cur_cfg.high_priority;
+        }
         let mut snap = collector.sample();
         snap.apply_psu_rating(cur_cfg.psu_rated_w);
         let fan_rpm = snap.fan_rpm(&cur_cfg.fan_sensor);
 
-        let rot = Duration::from_secs(cur_cfg.rotate_interval.secs());
-        if cur_cfg.auto_cycle {
-            if last_rotate.elapsed() >= rot {
-                if cycle_mode == DisplayMode::Cpu && !alt_phase && fan_rpm > 0 {
-                    alt_phase = true;
-                } else {
-                    alt_phase = false;
-                    cycle_mode = cur_cfg.next_cycle_mode(cycle_mode);
-                }
-                last_rotate = Instant::now();
-            }
-        } else {
-            cycle_mode = cur_cfg.mode;
-            if last_rotate.elapsed() >= rot {
-                alt_phase = !alt_phase;
-                last_rotate = Instant::now();
-            }
-        }
-
         let proto = device
             .as_ref()
             .map(|d| d.info.protocol)
-            .unwrap_or(deeprust_core::ProtocolFamily::ChDigital06);
+            .unwrap_or_else(|| resolve_protocol(&[], &cur_cfg.device_serial, opts.pid_filter));
 
-        let effective_alt = if cycle_mode == DisplayMode::Cpu && fan_rpm == 0 {
-            false
-        } else {
-            alt_phase
-        };
+        let (effective_mode, effective_alt) =
+            cycle_state.step(&cur_cfg, proto, fan_rpm, Instant::now());
         let pkt = if cur_cfg.screen_on {
             build_update_report_with_alert(
                 proto,
                 &snap,
-                cycle_mode,
+                effective_mode,
                 cur_cfg.unit,
                 effective_alt,
                 fan_rpm,
@@ -799,7 +1452,7 @@ fn main() {
                     }
                 }
             }
-        } else if !opts.demo && !opts.dry_run && Instant::now() >= reconnect_at {
+        } else if !opts.once && !opts.demo && !opts.dry_run && Instant::now() >= reconnect_at {
             if let Ok(mut dev) =
                 HidDeviceHandle::open_matching(&cur_cfg.device_serial, opts.pid_filter)
             {
@@ -843,9 +1496,13 @@ fn main() {
         }
     }
 
-    let final_cfg = shared_cfg.lock().unwrap().clone();
+    if let Some(handle) = ipc_handle {
+        let _ = handle.join();
+    }
+
+    let final_cfg = shared_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut blanked = false;
-    if final_cfg.blank_on_exit {
+    if !opts.once && final_cfg.blank_on_exit {
         if let Some(ref mut dev) = device {
             match dev.write_report(&build_close_report(dev.info.protocol)) {
                 Ok(()) => blanked = true,
@@ -857,11 +1514,30 @@ fn main() {
         "deeprustd shutting down (blank_on_exit={}, blanked={blanked})",
         final_cfg.blank_on_exit
     ));
+    #[cfg(windows)]
+    SHUTDOWN_DONE.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cycle_modes;
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "deeprustd-test-{tag}-{}-{nanos}.toml",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn parse_cycle_modes_valid_and_invalid() {
@@ -872,5 +1548,229 @@ mod tests {
         assert!(parse_cycle_modes("   ").is_err());
         assert!(parse_cycle_modes("cpu,").is_err());
         assert!(parse_cycle_modes("cpu,ram").is_err());
+    }
+
+    #[test]
+    fn parse_hex_pid_strict() {
+        assert_eq!(parse_hex_pid("0x0016"), Ok(0x0016));
+        assert_eq!(parse_hex_pid("0X1a"), Ok(0x001a));
+        assert_eq!(parse_hex_pid("0016"), Ok(0x0016));
+        assert_eq!(parse_hex_pid(" ffff "), Ok(0xffff));
+        assert!(parse_hex_pid("").is_err());
+        assert!(parse_hex_pid("0x").is_err());
+        assert!(parse_hex_pid("0x0x16").is_err());
+        assert!(parse_hex_pid("+0016").is_err());
+        assert!(parse_hex_pid("0x+16").is_err());
+        assert!(parse_hex_pid("0x10000").is_err());
+        assert!(parse_hex_pid("0x00zz").is_err());
+    }
+
+    #[test]
+    fn parse_args_validates_interval_blank_and_conflicts() {
+        let o = parse_args_from(os_args(&[
+            "--interval",
+            "5",
+            "--no-blank-on-exit",
+            "--pid",
+            "0x0016",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(o.rotate_secs, Some(5));
+        assert_eq!(o.blank_on_exit, Some(false));
+        assert_eq!(o.pid_filter, Some(0x0016));
+
+        let o2 = parse_args_from(os_args(&["--blank-on-exit"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(o2.blank_on_exit, Some(true));
+
+        assert!(parse_args_from(os_args(&["--interval", "4"])).is_err());
+        assert!(parse_args_from(os_args(&["--interval", "10"])).is_err());
+
+        // Allowed flags with --mcp.
+        assert!(parse_args_from(os_args(&[
+            "--mcp", "--demo", "--pid", "0x0016", "--config", "a.toml"
+        ]))
+        .unwrap()
+        .is_some());
+        // Conflicting flags rejected.
+        assert!(parse_args_from(os_args(&["--mcp", "--status"])).is_err());
+        assert!(parse_args_from(os_args(&["--mcp", "--mode", "gpu"])).is_err());
+        assert!(parse_args_from(os_args(&["--mcp", "--toggle-power"])).is_err());
+        assert!(parse_args_from(os_args(&["--toggle-power", "--demo"])).is_err());
+        assert!(parse_args_from(os_args(&["--next-mode", "--config", "x.toml"])).is_err());
+        assert!(parse_args_from(os_args(&["--toggle-power", "--next-mode"])).is_err());
+    }
+
+    #[test]
+    fn select_device_and_resolve_protocol_match_filters() {
+        let devs = vec![
+            DeviceInfo {
+                path: "p1".to_string(),
+                vid: DEEPCOOL_VID,
+                pid: 0x0016,
+                product: "CH270".to_string(),
+                manufacturer: "DC".to_string(),
+                serial: "SN-A".to_string(),
+                protocol: ProtocolFamily::ChDigital06,
+            },
+            DeviceInfo {
+                path: "p2".to_string(),
+                vid: DEEPCOOL_VID,
+                pid: 0x0001,
+                product: "AK400".to_string(),
+                manufacturer: "DC".to_string(),
+                serial: "SN-B".to_string(),
+                protocol: ProtocolFamily::AkClassic,
+            },
+        ];
+
+        assert_eq!(
+            select_device(&devs, "sn-b", None).map(|d| d.path.as_str()),
+            Some("p2")
+        );
+        assert_eq!(
+            select_device(&devs, "", Some(0x0001)).map(|d| d.path.as_str()),
+            Some("p2")
+        );
+        assert!(select_device(&devs, "SN-A", Some(0x0001)).is_none());
+        assert_eq!(
+            resolve_protocol(&devs, "SN-B", None),
+            ProtocolFamily::AkClassic
+        );
+        // Disconnected fallback uses catalog lookup by PID.
+        assert_eq!(
+            resolve_protocol(&[], "", Some(0x0001)),
+            ProtocolFamily::AkClassic
+        );
+        assert_eq!(resolve_protocol(&[], "", None), ProtocolFamily::ChDigital06);
+    }
+
+    #[test]
+    fn display_cycle_state_startup_toggle_and_ak_classic() {
+        let base = Instant::now();
+        let mut cfg = Config {
+            mode: DisplayMode::Cpu,
+            auto_cycle: true,
+            cycle_cpu: false,
+            cycle_gpu: true,
+            cycle_psu: true,
+            rotate_interval: RotateInterval::ThreeSec,
+            ..Config::default()
+        };
+
+        // Disabled initial mode advances immediately on startup.
+        let mut st = DisplayCycleState::new(&cfg, base);
+        assert_eq!(st.cycle_mode, DisplayMode::Gpu);
+        assert_eq!(
+            st.step(&cfg, ProtocolFamily::ChDigital06, 1200, base),
+            (DisplayMode::Gpu, false)
+        );
+
+        // Switching auto_cycle off resets alt_phase and adopts cfg.mode.
+        cfg.cycle_cpu = true;
+        cfg.mode = DisplayMode::Cpu;
+        st.alt_phase = true;
+        cfg.auto_cycle = false;
+        assert_eq!(
+            st.step(&cfg, ProtocolFamily::ChDigital06, 1200, base),
+            (DisplayMode::Cpu, false)
+        );
+        assert!(!st.alt_phase);
+
+        // AkClassic auto_cycle alternates temp (Cpu, false) and usage (Gpu, true).
+        cfg.auto_cycle = true;
+        let mut ak = DisplayCycleState::new(&cfg, base);
+        assert_eq!(
+            ak.step(&cfg, ProtocolFamily::AkClassic, 0, base),
+            (DisplayMode::Cpu, false)
+        );
+        assert_eq!(
+            ak.step(
+                &cfg,
+                ProtocolFamily::AkClassic,
+                0,
+                base + Duration::from_secs(3)
+            ),
+            (DisplayMode::Gpu, true)
+        );
+        assert_eq!(
+            ak.step(
+                &cfg,
+                ProtocolFamily::AkClassic,
+                0,
+                base + Duration::from_secs(6)
+            ),
+            (DisplayMode::Cpu, false)
+        );
+
+        // All cycle modes disabled does not loop or panic.
+        cfg.cycle_cpu = false;
+        cfg.cycle_gpu = false;
+        cfg.cycle_psu = false;
+        let mut none_enabled = DisplayCycleState::new(&cfg, base);
+        assert_eq!(
+            none_enabled.step(
+                &cfg,
+                ProtocolFamily::ChDigital06,
+                0,
+                base + Duration::from_secs(10)
+            ),
+            (DisplayMode::Cpu, false)
+        );
+    }
+
+    #[test]
+    fn handle_ipc_command_and_save_error_reporting() {
+        let cfg_path = temp_path("ipc");
+        let _ = fs::remove_file(&cfg_path);
+        let shared = Mutex::new(Config::default());
+        let save_lock = Mutex::new(());
+
+        let get_reply = handle_ipc_command("GET", &shared, &save_lock, &cfg_path);
+        assert!(get_reply.starts_with("OK "));
+        assert!(!is_ipc_error(&get_reply));
+
+        let set_reply = handle_ipc_command(
+            "SET auto_cycle=0 mode=gpu screen_on=0",
+            &shared,
+            &save_lock,
+            &cfg_path,
+        );
+        assert!(set_reply.starts_with("OK screen_on=0 mode=gpu auto_cycle=0"));
+        assert!(!Config::load_or_default(&cfg_path).screen_on);
+
+        let tog_reply = handle_ipc_command("TOGGLE_POWER", &shared, &save_lock, &cfg_path);
+        assert!(tog_reply.starts_with("OK screen_on=1"));
+
+        let next_reply = handle_ipc_command("NEXT_MODE", &shared, &save_lock, &cfg_path);
+        assert!(next_reply.starts_with("OK screen_on=1 mode=psu"));
+
+        let save_reply = handle_ipc_command("SAVE", &shared, &save_lock, &cfg_path);
+        assert_eq!(save_reply, "OK saved\n");
+
+        let unk_reply = handle_ipc_command("BOGUS", &shared, &save_lock, &cfg_path);
+        assert_eq!(unk_reply, "ERR unknown_command\n");
+        assert!(is_ipc_error(&unk_reply));
+
+        // Point config_path at an existing directory to force save failure deterministically.
+        let dir_path = temp_path("ipc-dir");
+        fs::create_dir_all(&dir_path).unwrap();
+        let err_set = handle_ipc_command("SET unit=f", &shared, &save_lock, &dir_path);
+        assert!(err_set.starts_with("ERR save_failed: "), "got {err_set}");
+        assert!(is_ipc_error(&err_set));
+
+        let err_tog = handle_ipc_command("TOGGLE_POWER", &shared, &save_lock, &dir_path);
+        assert!(err_tog.starts_with("ERR save_failed: "), "got {err_tog}");
+
+        let err_next = handle_ipc_command("NEXT_MODE", &shared, &save_lock, &dir_path);
+        assert!(err_next.starts_with("ERR save_failed: "), "got {err_next}");
+
+        let err_save = handle_ipc_command("SAVE", &shared, &save_lock, &dir_path);
+        assert!(err_save.starts_with("ERR save_failed: "), "got {err_save}");
+
+        let _ = fs::remove_file(&cfg_path);
+        let _ = fs::remove_dir(&dir_path);
     }
 }

@@ -11,19 +11,23 @@ use deeprust_core::protocol::{
     active_frame_len, build_close_report, build_update_report_with_alert, format_hex,
 };
 use deeprust_core::sysinfo::SystemSpecs;
-use deeprust_core::telemetry::TelemetryCollector;
-use deeprust_core::{DeviceInfo, ProtocolFamily};
+use deeprust_core::telemetry::{TelemetryCollector, TelemetrySnapshot};
+use deeprust_core::DeviceInfo;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_MCP_LINE_BYTES: usize = 1_048_576;
+const MAX_BATCH_LEN: usize = 128;
 
 /// Minimal JSON value representation with zero external dependencies.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
+    Int(i64),
     Number(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -45,7 +49,7 @@ impl JsonValue {
     }
 
     pub fn int(n: i64) -> Self {
-        Self::Number(n as f64)
+        Self::Int(n)
     }
 
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
@@ -69,8 +73,17 @@ impl JsonValue {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            Self::Int(n) => Some(*n as f64),
             Self::Number(n) if n.is_finite() => Some(*n),
             _ => None,
         }
@@ -88,14 +101,16 @@ impl JsonValue {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
+            Self::Int(n) => out.push_str(&n.to_string()),
             Self::Number(n) => {
                 if !n.is_finite() {
                     out.push_str("null");
-                } else if n.fract() == 0.0 && n.abs() < (1i64 << 53) as f64 {
-                    let i = *n as i64;
-                    out.push_str(&i.to_string());
                 } else {
-                    out.push_str(&n.to_string());
+                    let s = n.to_string();
+                    out.push_str(&s);
+                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                        out.push_str(".0");
+                    }
                 }
             }
             Self::String(s) => write_json_string(s, out),
@@ -152,7 +167,10 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let value = parser.parse_value(0)?;
     parser.skip_ws();
     if !parser.is_eof() {
-        return Err(format!("unexpected trailing character at byte {}", parser.pos));
+        return Err(format!(
+            "unexpected trailing character at byte {}",
+            parser.pos
+        ));
     }
     Ok(value)
 }
@@ -161,6 +179,14 @@ struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+}
+
+fn fmt_byte(b: u8) -> String {
+    if b.is_ascii_graphic() || b == b' ' {
+        format!("'{}'", b as char)
+    } else {
+        format!("0x{b:02X}")
+    }
 }
 
 impl<'a> JsonParser<'a> {
@@ -197,8 +223,10 @@ impl<'a> JsonParser<'a> {
                 Ok(())
             }
             Some(b) => Err(format!(
-                "expected '{}' at byte {}, found '{}'",
-                expected as char, self.pos, b as char
+                "expected '{}' at byte {}, found {}",
+                expected as char,
+                self.pos,
+                fmt_byte(b)
             )),
             None => Err(format!(
                 "expected '{}' at byte {}, found EOF",
@@ -229,7 +257,11 @@ impl<'a> JsonParser<'a> {
             Some(b'[') => self.parse_array(depth + 1),
             Some(b'{') => self.parse_object(depth + 1),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b) => Err(format!("unexpected character '{}' at byte {}", b as char, self.pos)),
+            Some(b) => Err(format!(
+                "unexpected byte {} at byte {}",
+                fmt_byte(b),
+                self.pos
+            )),
             None => Err("unexpected end of JSON input".to_string()),
         }
     }
@@ -259,7 +291,9 @@ impl<'a> JsonParser<'a> {
             }
             _ => return Err(format!("invalid number at byte {start}")),
         }
+        let mut has_frac_or_exp = false;
         if self.peek() == Some(b'.') {
+            has_frac_or_exp = true;
             self.pos += 1;
             let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -270,6 +304,7 @@ impl<'a> JsonParser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_frac_or_exp = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -283,6 +318,11 @@ impl<'a> JsonParser<'a> {
             }
         }
         let slice = &self.src[start..self.pos];
+        if !has_frac_or_exp {
+            if let Ok(i) = slice.parse::<i64>() {
+                return Ok(JsonValue::Int(i));
+            }
+        }
         let n = slice
             .parse::<f64>()
             .map_err(|_| format!("invalid number '{slice}' at byte {start}"))?;
@@ -349,7 +389,7 @@ impl<'a> JsonParser<'a> {
                             }
                         }
                         other => {
-                            return Err(format!("invalid escape '\\{}'", other as char));
+                            return Err(format!("invalid escape byte {}", fmt_byte(other)));
                         }
                     }
                 }
@@ -363,11 +403,18 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex_u16(&mut self) -> Result<u16, String> {
-        let end = self.pos + 4;
-        if end > self.bytes.len() {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| "incomplete \\uXXXX escape".to_string())?;
+        let Some(slice) = self.bytes.get(self.pos..end) else {
             return Err("incomplete \\uXXXX escape".to_string());
+        };
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid \\uXXXX escape at byte {}", self.pos));
         }
-        let hex = &self.src[self.pos..end];
+        let hex = std::str::from_utf8(slice)
+            .map_err(|_| format!("invalid \\uXXXX escape at byte {}", self.pos))?;
         let val = u16::from_str_radix(hex, 16)
             .map_err(|_| format!("invalid \\uXXXX escape '\\u{hex}'"))?;
         self.pos = end;
@@ -415,7 +462,11 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             self.expect_byte(b':')?;
             let val = self.parse_value(depth)?;
-            entries.push((key, val));
+            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
+                *existing = val;
+            } else {
+                entries.push((key, val));
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -435,15 +486,61 @@ pub struct McpServer {
     config_path: PathBuf,
     collector: TelemetryCollector,
     demo: bool,
+    pid_filter: Option<u16>,
+    warmed: bool,
+    last_snap: Option<TelemetrySnapshot>,
+    last_sample_at: Option<Instant>,
 }
 
 impl McpServer {
+    #[cfg(test)]
     pub fn new(config_path: PathBuf, demo: bool) -> Self {
+        Self::with_pid_filter(config_path, demo, None)
+    }
+
+    pub fn with_pid_filter(config_path: PathBuf, demo: bool, pid_filter: Option<u16>) -> Self {
         Self {
             config_path,
             collector: TelemetryCollector::new(demo),
             demo,
+            pid_filter,
+            warmed: false,
+            last_snap: None,
+            last_sample_at: None,
         }
+    }
+
+    fn sample_for_status(&mut self) -> TelemetrySnapshot {
+        if !self.warmed {
+            let first = self.collector.sample();
+            self.warmed = true;
+            let snap = if self.demo {
+                first
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
+                self.collector.sample()
+            };
+            self.last_snap = Some(snap.clone());
+            self.last_sample_at = Some(Instant::now());
+            return snap;
+        }
+        let snap = self.collector.sample();
+        self.last_snap = Some(snap.clone());
+        self.last_sample_at = Some(Instant::now());
+        snap
+    }
+
+    fn sample_for_log(&mut self) -> TelemetrySnapshot {
+        if let (Some(snap), Some(at)) = (&self.last_snap, self.last_sample_at) {
+            if at.elapsed() < Duration::from_secs(2) {
+                return snap.clone();
+            }
+        }
+        let snap = self.collector.sample();
+        self.warmed = true;
+        self.last_snap = Some(snap.clone());
+        self.last_sample_at = Some(Instant::now());
+        snap
     }
 
     /// Process a single JSON-RPC line. Returns `None` for blank lines and notifications.
@@ -465,33 +562,88 @@ impl McpServer {
     }
 
     fn handle_message(&mut self, msg: &JsonValue) -> Option<JsonValue> {
-        let has_id = msg.get("id").is_some();
-        let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+        if let JsonValue::Array(items) = msg {
+            if items.is_empty() {
+                return Some(jsonrpc_error(
+                    JsonValue::Null,
+                    -32600,
+                    "Invalid Request: empty batch",
+                ));
+            }
+            if items.len() > MAX_BATCH_LEN {
+                return Some(jsonrpc_error(
+                    JsonValue::Null,
+                    -32600,
+                    "Invalid Request: batch too large",
+                ));
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(resp) = self.handle_single_message(item) {
+                    responses.push(resp);
+                }
+            }
+            return (!responses.is_empty()).then_some(JsonValue::Array(responses));
+        }
+        self.handle_single_message(msg)
+    }
 
+    fn handle_single_message(&mut self, msg: &JsonValue) -> Option<JsonValue> {
         if !matches!(msg, JsonValue::Object(_)) {
             return Some(jsonrpc_error(JsonValue::Null, -32600, "Invalid Request"));
         }
-        if let Some(ver) = msg.get("jsonrpc") {
-            if ver.as_str() != Some("2.0") {
-                return has_id.then(|| jsonrpc_error(id, -32600, "Invalid Request: expected jsonrpc 2.0"));
-            }
+
+        if msg.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+            return Some(jsonrpc_error(
+                JsonValue::Null,
+                -32600,
+                "Invalid Request: expected jsonrpc 2.0",
+            ));
         }
-        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
-            return has_id.then(|| jsonrpc_error(id, -32600, "Invalid Request: missing method"));
+
+        let id = match msg.get("id") {
+            None => None,
+            Some(v @ (JsonValue::String(_) | JsonValue::Int(_))) => Some(v.clone()),
+            Some(_) => {
+                return Some(jsonrpc_error(
+                    JsonValue::Null,
+                    -32600,
+                    "Invalid Request: id must be a string or integer",
+                ));
+            }
         };
 
-        // Notifications have no `id` and MUST NOT produce a response.
-        if !has_id {
-            return None;
-        }
+        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+            return Some(jsonrpc_error(
+                id.unwrap_or(JsonValue::Null),
+                -32600,
+                "Invalid Request: missing method",
+            ));
+        };
 
         let params = msg.get("params");
+        if let Some(p) = params {
+            if !matches!(p, JsonValue::Object(_) | JsonValue::Array(_)) {
+                return Some(jsonrpc_error(
+                    id.unwrap_or(JsonValue::Null),
+                    -32600,
+                    "Invalid Request: params must be an object or array",
+                ));
+            }
+        }
+
+        // Notifications have no `id` and MUST NOT produce a response.
+        let id = id?;
+
         let resp = match method {
             "initialize" => jsonrpc_result(
                 id,
                 JsonValue::obj(vec![
                     ("protocolVersion", JsonValue::str(MCP_PROTOCOL_VERSION)),
-                    ("capabilities", JsonValue::obj(vec![("tools", JsonValue::obj(vec![]))])),
+                    (
+                        "capabilities",
+                        JsonValue::obj(vec![("tools", JsonValue::obj(vec![]))]),
+                    ),
                     (
                         "serverInfo",
                         JsonValue::obj(vec![
@@ -507,7 +659,6 @@ impl McpServer {
                 let result = self.handle_tool_call(params);
                 jsonrpc_result(id, result)
             }
-            "notifications/initialized" => return None,
             _ => jsonrpc_error(id, -32601, &format!("Method not found: {method}")),
         };
         Some(resp)
@@ -521,20 +672,56 @@ impl McpServer {
             return tool_error("missing tool name in tools/call");
         };
         let empty = JsonValue::obj(vec![]);
-        let args = params.get("arguments").unwrap_or(&empty);
-        if !matches!(args, JsonValue::Object(_)) {
-            return tool_error("tool arguments must be an object");
-        }
+        let args = match params.get("arguments") {
+            None | Some(JsonValue::Null) => &empty,
+            Some(v @ JsonValue::Object(_)) => v,
+            Some(_) => return tool_error("tool arguments must be an object"),
+        };
 
         match name {
-            "list_devices" => self.tool_list_devices(),
-            "get_status" => self.tool_get_status(),
-            "get_config" => self.tool_get_config(),
-            "set_mode" => self.tool_set_mode(args),
-            "set_power" => self.tool_set_power(args),
-            "get_log" => self.tool_get_log(args),
-            "get_specs" => self.tool_get_specs(),
-            other => tool_error(&format!("unknown tool: {other}")),
+            "list_devices" => {
+                if let Err(e) = check_allowed_args(args, &[]) {
+                    return tool_error(&e);
+                }
+                self.tool_list_devices()
+            }
+            "get_status" => {
+                if let Err(e) = check_allowed_args(args, &[]) {
+                    return tool_error(&e);
+                }
+                self.tool_get_status()
+            }
+            "get_config" => {
+                if let Err(e) = check_allowed_args(args, &[]) {
+                    return tool_error(&e);
+                }
+                self.tool_get_config()
+            }
+            "set_mode" => {
+                if let Err(e) = check_allowed_args(args, &["mode"]) {
+                    return tool_error(&e);
+                }
+                self.tool_set_mode(args)
+            }
+            "set_power" => {
+                if let Err(e) = check_allowed_args(args, &["screen_on"]) {
+                    return tool_error(&e);
+                }
+                self.tool_set_power(args)
+            }
+            "get_log" => {
+                if let Err(e) = check_allowed_args(args, &["lines"]) {
+                    return tool_error(&e);
+                }
+                self.tool_get_log(args)
+            }
+            "get_specs" => {
+                if let Err(e) = check_allowed_args(args, &[]) {
+                    return tool_error(&e);
+                }
+                self.tool_get_specs()
+            }
+            other => tool_error(&format!("unknown tool: {}", sanitize_text(other, false))),
         }
     }
 
@@ -547,12 +734,10 @@ impl McpServer {
     fn tool_get_status(&mut self) -> JsonValue {
         let cfg = Config::load_or_default(&self.config_path);
         let devices = list_devices();
-        let proto = devices
-            .first()
-            .map(|d| d.protocol)
-            .unwrap_or(ProtocolFamily::ChDigital06);
+        let selected = crate::select_device(&devices, &cfg.device_serial, self.pid_filter);
+        let proto = crate::resolve_protocol(&devices, &cfg.device_serial, self.pid_filter);
 
-        let mut snap = self.collector.sample();
+        let mut snap = self.sample_for_status();
         snap.apply_psu_rating(cfg.psu_rated_w);
 
         let round1 = |v: f32| ((v as f64) * 10.0).round() / 10.0;
@@ -562,8 +747,8 @@ impl McpServer {
             .iter()
             .map(|f| {
                 JsonValue::obj(vec![
-                    ("id", JsonValue::str(&f.id)),
-                    ("label", JsonValue::str(&f.label)),
+                    ("id", JsonValue::str(sanitize_text(&f.id, false))),
+                    ("label", JsonValue::str(sanitize_text(&f.label, false))),
                     ("rpm", JsonValue::int(f.rpm as i64)),
                 ])
             })
@@ -574,7 +759,7 @@ impl McpServer {
             .iter()
             .map(|g| {
                 JsonValue::obj(vec![
-                    ("name", JsonValue::str(&g.name)),
+                    ("name", JsonValue::str(sanitize_text(&g.name, false))),
                     ("temp_c", JsonValue::Number(g.temp_c as f64)),
                     ("usage_pct", JsonValue::Number(g.usage_pct as f64)),
                     ("power_w", JsonValue::Number(g.power_w as f64)),
@@ -591,8 +776,8 @@ impl McpServer {
             .iter()
             .map(|d| {
                 JsonValue::obj(vec![
-                    ("label", JsonValue::str(&d.label)),
-                    ("mount", JsonValue::str(&d.mount)),
+                    ("label", JsonValue::str(sanitize_text(&d.label, false))),
+                    ("mount", JsonValue::str(sanitize_text(&d.mount, false))),
                     ("used_gb", JsonValue::Number(round1(d.used_gb))),
                     ("total_gb", JsonValue::Number(round1(d.total_gb))),
                     ("usage_pct", JsonValue::Number(round1(d.usage_pct))),
@@ -607,17 +792,23 @@ impl McpServer {
         };
 
         let payload = JsonValue::obj(vec![
-            ("source", JsonValue::str(snap.source_note)),
+            (
+                "source",
+                JsonValue::str(sanitize_text(snap.source_note, false)),
+            ),
             (
                 "psu_source",
                 JsonValue::str(if snap.psu_source.is_empty() {
-                    "estimated"
+                    "estimated".to_string()
                 } else {
-                    snap.psu_source
+                    sanitize_text(snap.psu_source, false)
                 }),
             ),
             ("needs_admin", JsonValue::Bool(snap.needs_admin)),
-            ("cpu_name", JsonValue::str(&snap.cpu_name)),
+            (
+                "cpu_name",
+                JsonValue::str(sanitize_text(&snap.cpu_name, false)),
+            ),
             (
                 "cpu",
                 JsonValue::obj(vec![
@@ -656,10 +847,19 @@ impl McpServer {
             ),
             ("ram_speed_mhz", JsonValue::int(snap.ram_speed_mhz as i64)),
             ("disks", JsonValue::Array(disks)),
-            ("disk_read_mb_s", JsonValue::Number(round1(snap.disk_read_mb_s))),
-            ("disk_write_mb_s", JsonValue::Number(round1(snap.disk_write_mb_s))),
+            (
+                "disk_read_mb_s",
+                JsonValue::Number(round1(snap.disk_read_mb_s)),
+            ),
+            (
+                "disk_write_mb_s",
+                JsonValue::Number(round1(snap.disk_write_mb_s)),
+            ),
             ("net_up_kb_s", JsonValue::Number(round1(snap.net_up_kb_s))),
-            ("net_down_kb_s", JsonValue::Number(round1(snap.net_down_kb_s))),
+            (
+                "net_down_kb_s",
+                JsonValue::Number(round1(snap.net_down_kb_s)),
+            ),
             ("fans", JsonValue::Array(fans)),
             (
                 "config",
@@ -669,13 +869,16 @@ impl McpServer {
                     ("base_mode", JsonValue::str(cfg.mode.as_str())),
                     ("auto_cycle", JsonValue::Bool(cfg.auto_cycle)),
                     ("unit", JsonValue::str(cfg.unit.as_str())),
-                    ("rotate_secs", JsonValue::int(cfg.rotate_interval.secs() as i64)),
+                    (
+                        "rotate_secs",
+                        JsonValue::int(cfg.rotate_interval.secs() as i64),
+                    ),
                     ("poll_ms", JsonValue::int(cfg.poll_ms as i64)),
                 ]),
             ),
             (
                 "device",
-                devices.first().map(device_to_json).unwrap_or(JsonValue::Null),
+                selected.map(device_to_json).unwrap_or(JsonValue::Null),
             ),
             ("protocol", JsonValue::str(proto.as_str())),
         ]);
@@ -689,36 +892,66 @@ impl McpServer {
 
     fn tool_set_mode(&self, args: &JsonValue) -> JsonValue {
         let Some(raw_mode) = args.get("mode").and_then(JsonValue::as_str) else {
-            return tool_error("missing or invalid string argument 'mode' (expected cpu, gpu, psu, or auto)");
+            return tool_error(
+                "missing or invalid string argument 'mode' (expected cpu, gpu, psu, or auto)",
+            );
         };
-        let mut cfg = Config::load_or_default(&self.config_path);
-        let ipc_cmd = if raw_mode.trim().eq_ignore_ascii_case("auto") {
-            cfg.auto_cycle = true;
-            "SET auto_cycle=1".to_string()
+        let (target_auto, target_mode, ipc_cmd) = if raw_mode.trim().eq_ignore_ascii_case("auto") {
+            (true, None, "SET auto_cycle=1".to_string())
         } else if let Some(m) = DisplayMode::parse(raw_mode) {
-            cfg.mode = m;
-            cfg.auto_cycle = false;
-            format!("SET auto_cycle=0 mode={}", m.as_str())
+            (
+                false,
+                Some(m),
+                format!("SET auto_cycle=0 mode={}", m.as_str()),
+            )
         } else {
             return tool_error(&format!(
-                "invalid mode '{raw_mode}' (expected cpu, gpu, psu, or auto)"
+                "invalid mode '{}' (expected cpu, gpu, psu, or auto)",
+                sanitize_text(raw_mode, false)
             ));
         };
 
+        let use_ipc = paths_refer_to_same_file(&self.config_path, &Config::default_path());
+        if use_ipc {
+            if let Some(reply) = ipc::send_command(&ipc_cmd) {
+                if reply.starts_with("OK ") {
+                    let cfg = Config::load_or_default(&self.config_path);
+                    logger::log_info(&format!(
+                        "MCP set_mode via IPC: mode={} auto_cycle={}",
+                        cfg.mode.as_str(),
+                        cfg.auto_cycle
+                    ));
+                    let payload = JsonValue::obj(vec![
+                        ("ok", JsonValue::Bool(true)),
+                        ("ipc_sent", JsonValue::Bool(true)),
+                        ("config", config_to_json(&cfg)),
+                    ]);
+                    return tool_text(&payload.to_json_string());
+                }
+                return tool_error(&format!(
+                    "daemon rejected {ipc_cmd}: {}",
+                    sanitize_text(reply.trim(), false)
+                ));
+            }
+        }
+
+        let mut cfg = Config::load_or_default(&self.config_path);
+        cfg.auto_cycle = target_auto;
+        if let Some(m) = target_mode {
+            cfg.mode = m;
+        }
         if let Err(e) = cfg.save(&self.config_path) {
             return tool_error(&format!("failed to save config: {e}"));
         }
-        let ipc_reply = ipc::send_command(&ipc_cmd);
         logger::log_info(&format!(
-            "MCP set_mode: mode={} auto_cycle={} ipc={}",
+            "MCP set_mode: mode={} auto_cycle={} ipc=false",
             cfg.mode.as_str(),
-            cfg.auto_cycle,
-            ipc_reply.is_some()
+            cfg.auto_cycle
         ));
 
         let payload = JsonValue::obj(vec![
             ("ok", JsonValue::Bool(true)),
-            ("ipc_sent", JsonValue::Bool(ipc_reply.is_some())),
+            ("ipc_sent", JsonValue::Bool(false)),
             ("config", config_to_json(&cfg)),
         ]);
         tool_text(&payload.to_json_string())
@@ -728,23 +961,43 @@ impl McpServer {
         let Some(screen_on) = args.get("screen_on").and_then(JsonValue::as_bool) else {
             return tool_error("missing or invalid boolean argument 'screen_on'");
         };
+        let ipc_cmd = format!("SET screen_on={}", u8::from(screen_on));
+        let use_ipc = paths_refer_to_same_file(&self.config_path, &Config::default_path());
+        if use_ipc {
+            if let Some(reply) = ipc::send_command(&ipc_cmd) {
+                if reply.starts_with("OK ") {
+                    let cfg = Config::load_or_default(&self.config_path);
+                    logger::log_info(&format!(
+                        "MCP set_power via IPC: screen_on={}",
+                        cfg.screen_on
+                    ));
+                    let payload = JsonValue::obj(vec![
+                        ("ok", JsonValue::Bool(true)),
+                        ("ipc_sent", JsonValue::Bool(true)),
+                        ("config", config_to_json(&cfg)),
+                    ]);
+                    return tool_text(&payload.to_json_string());
+                }
+                return tool_error(&format!(
+                    "daemon rejected {ipc_cmd}: {}",
+                    sanitize_text(reply.trim(), false)
+                ));
+            }
+        }
+
         let mut cfg = Config::load_or_default(&self.config_path);
         cfg.screen_on = screen_on;
-
         if let Err(e) = cfg.save(&self.config_path) {
             return tool_error(&format!("failed to save config: {e}"));
         }
-        let ipc_cmd = format!("SET screen_on={}", u8::from(screen_on));
-        let ipc_reply = ipc::send_command(&ipc_cmd);
         logger::log_info(&format!(
-            "MCP set_power: screen_on={} ipc={}",
-            cfg.screen_on,
-            ipc_reply.is_some()
+            "MCP set_power: screen_on={} ipc=false",
+            cfg.screen_on
         ));
 
         let payload = JsonValue::obj(vec![
             ("ok", JsonValue::Bool(true)),
-            ("ipc_sent", JsonValue::Bool(ipc_reply.is_some())),
+            ("ipc_sent", JsonValue::Bool(false)),
             ("config", config_to_json(&cfg)),
         ]);
         tool_text(&payload.to_json_string())
@@ -753,19 +1006,16 @@ impl McpServer {
     fn tool_get_log(&mut self, args: &JsonValue) -> JsonValue {
         let lines = match args.get("lines") {
             None | Some(JsonValue::Null) => 50usize,
-            Some(v) => match v.as_f64() {
-                Some(n) => n.round().clamp(1.0, 500.0) as usize,
-                None => return tool_error("argument 'lines' must be a number (1..=500)"),
+            Some(v) => match v.as_i64() {
+                Some(n) if n >= 1 => n.min(500) as usize,
+                _ => return tool_error("argument 'lines' must be an integer >= 1 (max 500)"),
             },
         };
 
         let cfg = Config::load_or_default(&self.config_path);
         let devices = list_devices();
-        let proto = devices
-            .first()
-            .map(|d| d.protocol)
-            .unwrap_or(ProtocolFamily::ChDigital06);
-        let mut snap = self.collector.sample();
+        let proto = crate::resolve_protocol(&devices, &cfg.device_serial, self.pid_filter);
+        let mut snap = self.sample_for_log();
         snap.apply_psu_rating(cfg.psu_rated_w);
         let fan_rpm = snap.fan_rpm(&cfg.fan_sensor);
         let pkt = if cfg.screen_on {
@@ -782,10 +1032,16 @@ impl McpServer {
             build_close_report(proto)
         };
         let pkt_hex = format_hex(&pkt[..active_frame_len(proto)]);
-        let tail = logger::read_tail(lines);
+        let tail = sanitize_text(&logger::read_tail(lines), true);
 
         let payload = JsonValue::obj(vec![
-            ("log_path", JsonValue::str(logger::log_path().display().to_string())),
+            (
+                "log_path",
+                JsonValue::str(sanitize_text(
+                    &logger::log_path().display().to_string(),
+                    false,
+                )),
+            ),
             ("lines", JsonValue::int(lines as i64)),
             ("protocol", JsonValue::str(proto.as_str())),
             ("tx_packet_hex", JsonValue::str(pkt_hex)),
@@ -797,53 +1053,225 @@ impl McpServer {
     fn tool_get_specs(&self) -> JsonValue {
         let specs = SystemSpecs::collect(self.demo);
         let payload = JsonValue::obj(vec![
-            ("device_name", JsonValue::str(&specs.device_name)),
-            ("os_name", JsonValue::str(&specs.os_name)),
-            ("cpu_name", JsonValue::str(&specs.cpu_name)),
+            (
+                "device_name",
+                JsonValue::str(sanitize_text(&specs.device_name, false)),
+            ),
+            (
+                "os_name",
+                JsonValue::str(sanitize_text(&specs.os_name, false)),
+            ),
+            (
+                "cpu_name",
+                JsonValue::str(sanitize_text(&specs.cpu_name, false)),
+            ),
             (
                 "gpus",
-                JsonValue::Array(specs.gpus.iter().map(JsonValue::str).collect()),
+                JsonValue::Array(
+                    specs
+                        .gpus
+                        .iter()
+                        .map(|s| JsonValue::str(sanitize_text(s, false)))
+                        .collect(),
+                ),
             ),
-            ("motherboard", JsonValue::str(&specs.motherboard)),
+            (
+                "motherboard",
+                JsonValue::str(sanitize_text(&specs.motherboard, false)),
+            ),
             (
                 "memory_modules",
-                JsonValue::Array(specs.memory_modules.iter().map(JsonValue::str).collect()),
+                JsonValue::Array(
+                    specs
+                        .memory_modules
+                        .iter()
+                        .map(|s| JsonValue::str(sanitize_text(s, false)))
+                        .collect(),
+                ),
             ),
             (
                 "storage_drives",
-                JsonValue::Array(specs.storage_drives.iter().map(JsonValue::str).collect()),
+                JsonValue::Array(
+                    specs
+                        .storage_drives
+                        .iter()
+                        .map(|s| JsonValue::str(sanitize_text(s, false)))
+                        .collect(),
+                ),
             ),
         ]);
         tool_text(&payload.to_json_string())
     }
 }
 
+fn check_allowed_args(args: &JsonValue, allowed: &[&str]) -> Result<(), String> {
+    if let JsonValue::Object(entries) = args {
+        for (k, _) in entries {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!("unexpected argument '{}'", sanitize_text(k, false)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => {
+            let canon_parent = |p: &Path| {
+                let parent = p
+                    .parent()
+                    .filter(|par| !par.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let file = p.file_name()?;
+                std::fs::canonicalize(parent).ok().map(|cp| cp.join(file))
+            };
+            matches!((canon_parent(a), canon_parent(b)), (Some(pa), Some(pb)) if pa == pb)
+        }
+    }
+}
+
+/// Strip ANSI escape sequences and ASCII control characters from MCP output text.
+fn sanitize_text(input: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Drop ESC alone (leave printable trailing bytes visible unless control).
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() {
+            if keep_newlines && matches!(ch, '\n' | '\t') {
+                out.push(ch);
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut overflowing = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if overflowing {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !overflowing {
+                if buf.len() + nl > max_bytes {
+                    overflowing = true;
+                } else {
+                    buf.extend_from_slice(&avail[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            if overflowing {
+                return Ok(BoundedLine::TooLong);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        let chunk_len = avail.len();
+        if !overflowing {
+            if buf.len() + chunk_len > max_bytes {
+                overflowing = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
+fn run_mcp_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    server: &mut McpServer,
+    max_line_bytes: usize,
+) {
+    loop {
+        let resp = match read_bounded_line(reader, max_line_bytes) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => Some(
+                jsonrpc_error(JsonValue::Null, -32700, "Parse error: line too long")
+                    .to_json_string(),
+            ),
+            Ok(BoundedLine::Line(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(line) => server.handle_line(line),
+                Err(_) => Some(
+                    jsonrpc_error(JsonValue::Null, -32700, "Parse error: invalid UTF-8")
+                        .to_json_string(),
+                ),
+            },
+            Err(_) => break,
+        };
+        if let Some(resp) = resp {
+            if writer.write_all(resp.as_bytes()).is_err()
+                || writer.write_all(b"\n").is_err()
+                || writer.flush().is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
 /// Run the blocking newline-delimited JSON-RPC 2.0 MCP loop on stdin/stdout.
-pub fn run_stdio_mcp(config_path: PathBuf, demo: bool) {
-    let mut server = McpServer::new(config_path, demo);
+pub fn run_stdio_mcp(config_path: PathBuf, demo: bool, pid_filter: Option<u16>) {
+    let mut server = McpServer::with_pid_filter(config_path, demo, pid_filter);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut in_lock = stdin.lock();
     let mut out_lock = stdout.lock();
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match in_lock.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if let Some(resp) = server.handle_line(&line) {
-                    if out_lock.write_all(resp.as_bytes()).is_err()
-                        || out_lock.write_all(b"\n").is_err()
-                        || out_lock.flush().is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            Err(_) => break,
-        }
-    }
+    run_mcp_io(&mut in_lock, &mut out_lock, &mut server, MAX_MCP_LINE_BYTES);
 }
 
 fn jsonrpc_result(id: JsonValue, result: JsonValue) -> JsonValue {
@@ -893,12 +1321,15 @@ fn tool_error(text: &str) -> JsonValue {
 
 fn device_to_json(d: &DeviceInfo) -> JsonValue {
     JsonValue::obj(vec![
-        ("name", JsonValue::str(d.display_name())),
+        (
+            "name",
+            JsonValue::str(sanitize_text(d.display_name(), false)),
+        ),
         ("vid", JsonValue::str(format!("{:04x}", d.vid))),
         ("pid", JsonValue::str(format!("{:04x}", d.pid))),
         ("protocol", JsonValue::str(d.protocol.as_str())),
-        ("serial", JsonValue::str(&d.serial)),
-        ("path", JsonValue::str(&d.path)),
+        ("serial", JsonValue::str(sanitize_text(&d.serial, false))),
+        ("path", JsonValue::str(sanitize_text(&d.path, false))),
     ])
 }
 
@@ -908,10 +1339,19 @@ fn config_to_json(cfg: &Config) -> JsonValue {
         ("mode", JsonValue::str(cfg.mode.as_str())),
         ("auto_cycle", JsonValue::Bool(cfg.auto_cycle)),
         ("unit", JsonValue::str(cfg.unit.as_str())),
-        ("rotate_secs", JsonValue::int(cfg.rotate_interval.secs() as i64)),
+        (
+            "rotate_secs",
+            JsonValue::int(cfg.rotate_interval.secs() as i64),
+        ),
         ("poll_ms", JsonValue::int(cfg.poll_ms as i64)),
-        ("fan_sensor", JsonValue::str(&cfg.fan_sensor)),
-        ("device_serial", JsonValue::str(&cfg.device_serial)),
+        (
+            "fan_sensor",
+            JsonValue::str(sanitize_text(&cfg.fan_sensor, false)),
+        ),
+        (
+            "device_serial",
+            JsonValue::str(sanitize_text(&cfg.device_serial, false)),
+        ),
         ("psu_rated_w", JsonValue::int(cfg.psu_rated_w as i64)),
         ("hide_to_tray", JsonValue::Bool(cfg.hide_to_tray)),
         ("high_priority", JsonValue::Bool(cfg.high_priority)),
@@ -1131,12 +1571,22 @@ mod tests {
 
         // Parse error -> -32700.
         let err = call_and_parse(&mut server, "{bad json");
-        assert_eq!(err.get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_f64), Some(-32700.0));
+        assert_eq!(
+            err.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_f64),
+            Some(-32700.0)
+        );
         assert_eq!(err.get("id"), Some(&JsonValue::Null));
 
         // Unknown method -> -32601.
         let unk = call_and_parse(&mut server, r#"{"jsonrpc":"2.0","id":9,"method":"nope"}"#);
-        assert_eq!(unk.get("error").and_then(|e| e.get("code")).and_then(JsonValue::as_f64), Some(-32601.0));
+        assert_eq!(
+            unk.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_f64),
+            Some(-32601.0)
+        );
 
         // initialize.
         let init = call_and_parse(
@@ -1144,24 +1594,40 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
         );
         let res = init.get("result").expect("initialize result");
-        assert_eq!(res.get("protocolVersion").and_then(JsonValue::as_str), Some("2024-11-05"));
-        assert!(res.get("capabilities").and_then(|c| c.get("tools")).is_some());
         assert_eq!(
-            res.get("serverInfo").and_then(|s| s.get("name")).and_then(JsonValue::as_str),
+            res.get("protocolVersion").and_then(JsonValue::as_str),
+            Some("2024-11-05")
+        );
+        assert!(res
+            .get("capabilities")
+            .and_then(|c| c.get("tools"))
+            .is_some());
+        assert_eq!(
+            res.get("serverInfo")
+                .and_then(|s| s.get("name"))
+                .and_then(JsonValue::as_str),
             Some("deeprustd")
         );
         assert_eq!(
-            res.get("serverInfo").and_then(|s| s.get("version")).and_then(JsonValue::as_str),
+            res.get("serverInfo")
+                .and_then(|s| s.get("version"))
+                .and_then(JsonValue::as_str),
             Some(env!("CARGO_PKG_VERSION"))
         );
 
         // ping.
-        let ping = call_and_parse(&mut server, r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#);
+        let ping = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#,
+        );
         assert_eq!(ping.get("id").and_then(JsonValue::as_str), Some("p1"));
         assert_eq!(ping.get("result"), Some(&JsonValue::obj(vec![])));
 
         // tools/list.
-        let list = call_and_parse(&mut server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let list = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        );
         let tools = match list.get("result").and_then(|r| r.get("tools")) {
             Some(JsonValue::Array(arr)) => arr,
             other => panic!("expected tools array, got {other:?}"),
@@ -1244,8 +1710,14 @@ mod tests {
         let (text, is_err) = extract_text(&r);
         assert!(!is_err);
         let cfg_json = parse_json(&text).unwrap();
-        assert_eq!(cfg_json.get("mode").and_then(JsonValue::as_str), Some("cpu"));
-        assert_eq!(cfg_json.get("auto_cycle").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            cfg_json.get("mode").and_then(JsonValue::as_str),
+            Some("cpu")
+        );
+        assert_eq!(
+            cfg_json.get("auto_cycle").and_then(JsonValue::as_bool),
+            Some(true)
+        );
 
         // set_mode -> gpu.
         let r = call_and_parse(
@@ -1285,7 +1757,10 @@ mod tests {
         let (text, is_err) = extract_text(&r);
         assert!(!is_err);
         let log_json = parse_json(&text).unwrap();
-        assert_eq!(log_json.get("lines").and_then(JsonValue::as_f64), Some(500.0));
+        assert_eq!(
+            log_json.get("lines").and_then(JsonValue::as_f64),
+            Some(500.0)
+        );
         assert!(log_json
             .get("tx_packet_hex")
             .and_then(JsonValue::as_str)
@@ -1359,10 +1834,22 @@ mod tests {
             status.get("ram_speed_mhz").and_then(JsonValue::as_f64),
             Some(6000.0)
         );
-        assert!(status.get("disk_read_mb_s").and_then(JsonValue::as_f64).is_some());
-        assert!(status.get("disk_write_mb_s").and_then(JsonValue::as_f64).is_some());
-        assert!(status.get("net_up_kb_s").and_then(JsonValue::as_f64).is_some());
-        assert!(status.get("net_down_kb_s").and_then(JsonValue::as_f64).is_some());
+        assert!(status
+            .get("disk_read_mb_s")
+            .and_then(JsonValue::as_f64)
+            .is_some());
+        assert!(status
+            .get("disk_write_mb_s")
+            .and_then(JsonValue::as_f64)
+            .is_some());
+        assert!(status
+            .get("net_up_kb_s")
+            .and_then(JsonValue::as_f64)
+            .is_some());
+        assert!(status
+            .get("net_down_kb_s")
+            .and_then(JsonValue::as_f64)
+            .is_some());
 
         let gpus = match status.get("gpus") {
             Some(JsonValue::Array(arr)) => arr,
@@ -1394,11 +1881,23 @@ mod tests {
             other => panic!("expected disks array, got {other:?}"),
         };
         assert_eq!(disks.len(), 2);
-        assert_eq!(disks[0].get("label").and_then(JsonValue::as_str), Some("Disk 1"));
+        assert_eq!(
+            disks[0].get("label").and_then(JsonValue::as_str),
+            Some("Disk 1")
+        );
         assert!(disks[0].get("mount").and_then(JsonValue::as_str).is_some());
-        assert!(disks[0].get("used_gb").and_then(JsonValue::as_f64).is_some());
-        assert!(disks[0].get("total_gb").and_then(JsonValue::as_f64).is_some());
-        assert!(disks[0].get("usage_pct").and_then(JsonValue::as_f64).is_some());
+        assert!(disks[0]
+            .get("used_gb")
+            .and_then(JsonValue::as_f64)
+            .is_some());
+        assert!(disks[0]
+            .get("total_gb")
+            .and_then(JsonValue::as_f64)
+            .is_some());
+        assert!(disks[0]
+            .get("usage_pct")
+            .and_then(JsonValue::as_f64)
+            .is_some());
 
         // get_specs (demo mode).
         let r = call_and_parse(
@@ -1408,7 +1907,10 @@ mod tests {
         let (text, is_err) = extract_text(&r);
         assert!(!is_err);
         let specs = parse_json(&text).expect("valid specs JSON");
-        assert_eq!(specs.get("device_name").and_then(JsonValue::as_str), Some("PC"));
+        assert_eq!(
+            specs.get("device_name").and_then(JsonValue::as_str),
+            Some("PC")
+        );
         assert!(specs
             .get("os_name")
             .and_then(JsonValue::as_str)
@@ -1427,6 +1929,290 @@ mod tests {
                 other => panic!("expected {key} array, got {other:?}"),
             }
         }
+
+        let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn json_parse_hex_escape_bounds_depth_dup_keys_and_non_ascii_errors() {
+        // Multi-byte UTF-8 inside \uXXXX must not panic on UTF-8 char boundary.
+        assert!(parse_json("\"\\u000é\"").is_err());
+        // Leading '+' in \uXXXX must be rejected.
+        assert!(parse_json("\"\\u+041\"").is_err());
+        assert!(parse_json("\"\\u004\"").is_err());
+        assert_eq!(parse_json("\"\\u0041\"").unwrap().as_str(), Some("A"));
+
+        // Non-ASCII unexpected byte formatted safely as 0xXX.
+        let err = parse_json("\u{00e9}").unwrap_err();
+        assert!(err.contains("0xC3"), "expected hex byte in error: {err}");
+
+        // Duplicate object keys: last wins, no duplicates stored.
+        let obj = parse_json(r#"{"a":1,"b":2,"a":3}"#).unwrap();
+        assert_eq!(obj.get("a").and_then(JsonValue::as_i64), Some(3));
+        match obj {
+            JsonValue::Object(entries) => assert_eq!(entries.len(), 2),
+            other => panic!("expected object, got {other:?}"),
+        }
+
+        // Depth limit enforced.
+        let too_deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 2),
+            "]".repeat(MAX_JSON_DEPTH + 2)
+        );
+        assert!(parse_json(&too_deep).is_err());
+        let ok_depth = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse_json(&ok_depth).is_ok());
+
+        // Int vs Number distinction for exact round-trip and float rejection.
+        let nums = parse_json(r#"{"i":5,"f":5.0,"e":1e2}"#).unwrap();
+        assert_eq!(nums.get("i").and_then(JsonValue::as_i64), Some(5));
+        assert_eq!(nums.get("f").and_then(JsonValue::as_i64), None);
+        assert_eq!(nums.get("e").and_then(JsonValue::as_i64), None);
+        assert_eq!(nums.get("f").and_then(JsonValue::as_f64), Some(5.0));
+        assert_eq!(parse_json(&nums.to_json_string()).unwrap(), nums);
+    }
+
+    #[test]
+    fn jsonrpc_strict_validation_and_batches() {
+        let cfg_path = temp_config_path("strict-rpc");
+        let mut server = McpServer::new(cfg_path.clone(), true);
+
+        // Missing jsonrpc or wrong version -> -32600 even without id.
+        let missing_ver = call_and_parse(&mut server, r#"{"method":"ping"}"#);
+        assert_eq!(
+            missing_ver
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32600)
+        );
+        assert_eq!(missing_ver.get("id"), Some(&JsonValue::Null));
+
+        let bad_ver = call_and_parse(&mut server, r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#);
+        assert_eq!(
+            bad_ver
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32600)
+        );
+
+        // Missing method without id -> -32600 with id: null.
+        let missing_method = call_and_parse(&mut server, r#"{"jsonrpc":"2.0"}"#);
+        assert_eq!(
+            missing_method
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32600)
+        );
+        assert_eq!(missing_method.get("id"), Some(&JsonValue::Null));
+
+        // Invalid ids: null, bool, object, array, fractional, float 1.0.
+        for bad_id in ["null", "true", "{}", "[]", "1.5", "1.0"] {
+            let req = format!(r#"{{"jsonrpc":"2.0","id":{bad_id},"method":"ping"}}"#);
+            let resp = call_and_parse(&mut server, &req);
+            assert_eq!(
+                resp.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_i64),
+                Some(-32600),
+                "bad id {bad_id} should fail"
+            );
+            assert_eq!(resp.get("id"), Some(&JsonValue::Null));
+        }
+
+        // Invalid params type.
+        let bad_params = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":"oops"}"#,
+        );
+        assert_eq!(
+            bad_params
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32600)
+        );
+
+        // notifications/initialized WITH an id returns -32601.
+        let notif_with_id = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":42,"method":"notifications/initialized"}"#,
+        );
+        assert_eq!(
+            notif_with_id
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32601)
+        );
+        assert_eq!(
+            notif_with_id.get("id").and_then(JsonValue::as_i64),
+            Some(42)
+        );
+
+        // Empty batch -> -32600.
+        let empty_batch = call_and_parse(&mut server, "[]");
+        assert_eq!(
+            empty_batch
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32600)
+        );
+
+        // Batch of only notifications -> None.
+        assert!(server
+            .handle_line(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#)
+            .is_none());
+
+        // Mixed batch -> returns array of responses for requests only.
+        let batch = call_and_parse(
+            &mut server,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"a","method":"nope"},[]]"#,
+        );
+        match batch {
+            JsonValue::Array(items) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0].get("id").and_then(JsonValue::as_i64), Some(1));
+                assert_eq!(
+                    items[1]
+                        .get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(JsonValue::as_i64),
+                    Some(-32601)
+                );
+                assert_eq!(
+                    items[2]
+                        .get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(JsonValue::as_i64),
+                    Some(-32600)
+                );
+            }
+            other => panic!("expected batch array response, got {other:?}"),
+        }
+
+        let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn tools_additional_properties_null_args_float_lines_and_sanitize() {
+        let cfg_path = temp_config_path("tool-validation");
+        let _ = fs::remove_file(&cfg_path);
+        let mut server = McpServer::new(cfg_path.clone(), true);
+
+        let is_err = |resp: &JsonValue| -> bool {
+            resp.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+        };
+
+        // arguments: null treated as empty object.
+        let null_args = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_config","arguments":null}}"#,
+        );
+        assert!(!is_err(&null_args));
+
+        // additionalProperties: false enforced on all tools.
+        for req in [
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_config","arguments":{"extra":1}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_mode","arguments":{"mode":"gpu","extra":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_power","arguments":{"screen_on":true,"foo":"bar"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_log","arguments":{"lines":10,"extra":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_devices","arguments":{"x":1}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_status","arguments":{"x":1}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_specs","arguments":{"x":1}}}"#,
+        ] {
+            let resp = call_and_parse(&mut server, req);
+            assert!(is_err(&resp), "expected isError for {req}");
+        }
+
+        // Float / zero / negative / bool lines rejected.
+        for bad_lines in ["1.5", "5.0", "1e2", "0", "-3", "true"] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"get_log","arguments":{{"lines":{bad_lines}}}}}}}"#
+            );
+            let resp = call_and_parse(&mut server, &req);
+            assert!(is_err(&resp), "expected isError for lines={bad_lines}");
+        }
+
+        // Control and ANSI ESC stripping.
+        assert_eq!(
+            sanitize_text("ok\x1b[31mred\x1b[0m\x07!\nline2\t", false),
+            "okred!line2"
+        );
+        assert_eq!(
+            sanitize_text("ok\x1b[31mred\x1b[0m\r\nline2\t\x00", true),
+            "okred\nline2\t"
+        );
+        assert_eq!(
+            sanitize_text("a\x1b]0;title\x07b\x1b]2;t2\x1b\\c", false),
+            "abc"
+        );
+
+        let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn run_mcp_io_handles_oversized_lines_and_invalid_utf8() {
+        let cfg_path = temp_config_path("stdio-bounds");
+        let mut server = McpServer::new(cfg_path.clone(), true);
+
+        let mut input = Vec::new();
+        // Oversized line (> 64 bytes) followed by newline.
+        input.extend(std::iter::repeat_n(b'x', 100));
+        input.push(b'\n');
+        // Invalid UTF-8 line followed by newline.
+        input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        // Valid ping without trailing newline (EOF termination).
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_mcp_io(&mut reader, &mut output, &mut server, 64);
+
+        let text = String::from_utf8(output).expect("MCP output must be valid UTF-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "got output: {text}");
+
+        let r0 = parse_json(lines[0]).unwrap();
+        assert_eq!(
+            r0.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32700)
+        );
+        assert!(r0
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("line too long")));
+
+        let r1 = parse_json(lines[1]).unwrap();
+        assert_eq!(
+            r1.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32700)
+        );
+        assert!(r1
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("invalid UTF-8")));
+
+        let r2 = parse_json(lines[2]).unwrap();
+        assert_eq!(r2.get("id").and_then(JsonValue::as_i64), Some(7));
+        assert_eq!(r2.get("result"), Some(&JsonValue::obj(vec![])));
 
         let _ = fs::remove_file(&cfg_path);
     }
