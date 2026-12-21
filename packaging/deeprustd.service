@@ -10,10 +10,12 @@ RestartSec=3
 MemoryMax=16M
 CPUQuota=5%
 NoNewPrivileges=true
-PrivateTmp=true
+# Disable PrivateTmp so the /tmp/deeprust-%U/deeprust.sock fallback stays reachable if XDG_RUNTIME_DIR is unset.
+PrivateTmp=false
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.config/deeprust %t
+ConfigurationDirectory=deeprust
+ReadWritePaths=-%h/.config/deeprust -%E/deeprust -%t -/tmp
 
 [Install]
 WantedBy=default.target
