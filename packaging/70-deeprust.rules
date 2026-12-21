@@ -7,3 +7,8 @@
 # CH270-DIGITAL (verified) and CH-series digital cases
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3633", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="3633", MODE="0660", TAG+="uaccess"
+
+# RAPL package energy counter is 0400 root-only by default on modern kernels.
+# Let the unprivileged daemon read it so CPU package watts (and the PSU
+# estimate) are populated instead of staying at 0W.
+SUBSYSTEM=="powercap", ACTION=="add|change", ATTR{name}=="package-0", RUN+="/bin/chmod 0644 /sys$devpath/energy_uj"
