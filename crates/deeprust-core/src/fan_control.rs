@@ -1888,8 +1888,8 @@ mod linux_backend {
                 FanControllerStatus {
                     backend_name: "hwmon",
                     available: false,
-                    needs_admin: true,
-                    note: "hwmon PWM interfaces found but not writable (run as root or add a udev rule)"
+                    needs_admin: false,
+                    note: "hwmon PWM found but not writable: install/update udev rules (packaging/70-deeprust.rules) and reload"
                         .to_string(),
                 }
             };
