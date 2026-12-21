@@ -21,6 +21,30 @@ Add `deeprustd` to your MCP client configuration (for example, `claude_desktop_c
 }
 ```
 
+### OpenCode (V2)
+
+Add the server under `mcp.servers` in `~/.config/opencode/opencode.json` (use the absolute path to `deeprustd` so it works regardless of `PATH`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "deeprust": {
+        "type": "local",
+        "command": ["/home/you/.local/bin/deeprustd", "--mcp"]
+      }
+    }
+  }
+}
+```
+
+Then verify the connection:
+
+```sh
+opencode mcp list
+```
+
 ### Demo Mode (No Sensors / No Hardware Required)
 
 To test integration without physical DeepCool hardware or sensor permissions:
@@ -51,6 +75,8 @@ You can also pass `--config /path/to/config.toml` if you use a non-default confi
 | `get_specs` | *(none)* | Collect static hardware and OS specifications (`device_name`, `os_name`, `cpu_name`, `gpus[]`, `motherboard`, `memory_modules[]`, `storage_drives[]`) without WMI or PowerShell. |
 
 All tool calls return standard MCP content blocks (`{"content":[{"type":"text","text":"..."}]}`), with `isError: true` on invalid arguments or unknown tool names.
+
+On Linux `get_specs`/`get_status` resolve GPU names from the local `pci.ids` database (`hwdata`/`pciutils`). If `/sys/firmware/dmi/tables/DMI` is root-only, the installer adds `/etc/tmpfiles.d/deeprust.conf` to make it world-readable; without that rule `memory_modules` falls back to total RAM from `/proc/meminfo`.
 
 ### `get_status` Fields
 
