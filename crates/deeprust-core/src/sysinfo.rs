@@ -348,7 +348,7 @@ pub fn smbios_ram_speed_mhz(table: &[u8]) -> u32 {
 // Linux PCI ID lookup (zero-dependency parser for pci.ids)
 // ---------------------------------------------------------------------------
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn parse_pci_hex_id(raw: &str) -> Option<u16> {
     let s = raw.trim();
     let s = s
@@ -394,7 +394,7 @@ pub(crate) fn parse_pci_ids_name(text: &str, vendor: u16, device: u16) -> Option
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn pci_vendor_short_name(vendor: u16) -> Option<&'static str> {
     match vendor {
         0x1002 => Some("AMD"),
