@@ -16,3 +16,8 @@ deeprust-core = { path = "../deeprust-core" }
 fontdue = "0.9"
 softbuffer = "0.4"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+
+# Native StatusNotifierItem tray on Linux (KDE/GNOME AppIndicator, Waybar,
+# Quickshell, etc.). The Windows tray is implemented directly via Win32.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }

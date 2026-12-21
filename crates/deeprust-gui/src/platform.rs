@@ -799,6 +799,10 @@ mod imp {
         }
     }
 
+    pub fn start_instance_listener(_proxy: EventLoopProxy<TrayEvent>) {}
+
+    pub fn refresh_autostart_entry() {}
+
     pub fn apply_priority(fast: bool) {
         unsafe {
             let cls = if fast {
@@ -1123,17 +1127,210 @@ mod imp {
     use std::process::{Command, Stdio};
     use winit::event_loop::EventLoopProxy;
 
+    #[cfg(target_os = "linux")]
+    use std::io::{BufRead, BufReader};
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(target_os = "linux")]
+    use std::sync::Mutex;
+
     pub struct TrayHandle;
 
     impl TrayHandle {
-        pub fn start(_proxy: EventLoopProxy<TrayEvent>, _hotkeys_enabled: bool) -> Option<Self> {
-            None
+        pub fn start(proxy: EventLoopProxy<TrayEvent>, _hotkeys_enabled: bool) -> Option<Self> {
+            #[cfg(target_os = "linux")]
+            {
+                if linux_tray::start(proxy) {
+                    Some(Self)
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = proxy;
+                None
+            }
         }
 
         pub fn set_hotkeys_enabled(&self, _enabled: bool) {}
     }
 
-    pub fn update_tray_labels(_labels: TrayLabels) {}
+    #[cfg(target_os = "linux")]
+    impl Drop for TrayHandle {
+        fn drop(&mut self) {
+            linux_tray::shutdown();
+        }
+    }
+
+    pub fn update_tray_labels(labels: TrayLabels) {
+        #[cfg(target_os = "linux")]
+        linux_tray::update_labels(labels);
+        #[cfg(not(target_os = "linux"))]
+        let _ = labels;
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_tray {
+        //! Native StatusNotifierItem tray (KDE/GNOME AppIndicator, Waybar, Quickshell…).
+        use super::{TrayEvent, TrayLabels};
+        use deeprust_core::config::DisplayMode;
+        use ksni::blocking::{Handle, TrayMethods};
+        use ksni::menu::{MenuItem, StandardItem};
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Duration;
+        use winit::event_loop::EventLoopProxy;
+
+        const ICON_RGBA: &[u8] = include_bytes!("../../../assets/deeprust_64.rgba");
+        const TRAY_TITLE: &str = "DeepRust — Digital Display Controller";
+
+        static TRAY_HANDLE: Mutex<Option<Handle<DeepRustTray>>> = Mutex::new(None);
+        static TRAY_LABELS: OnceLock<Mutex<TrayLabels>> = OnceLock::new();
+
+        struct DeepRustTray {
+            proxy: EventLoopProxy<TrayEvent>,
+            labels: TrayLabels,
+        }
+
+        impl DeepRustTray {
+            fn send(&self, event: TrayEvent) {
+                let _ = self.proxy.send_event(event);
+            }
+        }
+
+        fn tray_icon() -> ksni::Icon {
+            static ICON: OnceLock<ksni::Icon> = OnceLock::new();
+            ICON.get_or_init(|| {
+                let mut data = Vec::with_capacity(ICON_RGBA.len());
+                for px in ICON_RGBA.as_chunks::<4>().0 {
+                    // RGBA -> ARGB32, network byte order.
+                    data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+                }
+                ksni::Icon {
+                    width: 64,
+                    height: 64,
+                    data,
+                }
+            })
+            .clone()
+        }
+
+        fn labels() -> &'static Mutex<TrayLabels> {
+            TRAY_LABELS.get_or_init(|| Mutex::new(TrayLabels::default()))
+        }
+
+        impl ksni::Tray for DeepRustTray {
+            fn id(&self) -> String {
+                "deeprust".to_string()
+            }
+
+            fn title(&self) -> String {
+                "DeepRust".to_string()
+            }
+
+            fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+                vec![tray_icon()]
+            }
+
+            fn tool_tip(&self) -> ksni::ToolTip {
+                ksni::ToolTip {
+                    icon_name: "deeprust".to_string(),
+                    icon_pixmap: vec![tray_icon()],
+                    title: TRAY_TITLE.to_string(),
+                    description: "DeepCool Digital display controller".to_string(),
+                }
+            }
+
+            fn activate(&mut self, _x: i32, _y: i32) {
+                self.send(TrayEvent::Show);
+            }
+
+            fn menu(&self) -> Vec<MenuItem<Self>> {
+                let item = |label: &str, event: TrayEvent| {
+                    StandardItem {
+                        label: label.to_string(),
+                        activate: Box::new(move |tray: &mut Self| tray.send(event)),
+                        ..Default::default()
+                    }
+                    .into()
+                };
+                vec![
+                    item(self.labels.open, TrayEvent::Show),
+                    MenuItem::Separator,
+                    item(self.labels.mode_cpu, TrayEvent::SetMode(DisplayMode::Cpu)),
+                    item(self.labels.mode_gpu, TrayEvent::SetMode(DisplayMode::Gpu)),
+                    item(self.labels.mode_psu, TrayEvent::SetMode(DisplayMode::Psu)),
+                    MenuItem::Separator,
+                    item(self.labels.toggle_auto, TrayEvent::ToggleAuto),
+                    item(self.labels.toggle_power, TrayEvent::TogglePower),
+                    MenuItem::Separator,
+                    item(self.labels.quit, TrayEvent::Quit),
+                ]
+            }
+        }
+
+        pub fn start(proxy: EventLoopProxy<TrayEvent>) -> bool {
+            if std::env::var_os("DEEPRUST_DISABLE_TRAY").is_some() {
+                return false;
+            }
+            let tray = DeepRustTray {
+                proxy,
+                labels: *labels().lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            // The desktop session may still be bringing up its StatusNotifierWatcher
+            // when autostart runs, so retry briefly before giving up on the tray.
+            let mut last_err = None;
+            for attempt in 0..6 {
+                match tray_spawn(&tray) {
+                    Ok(handle) => {
+                        if let Ok(mut guard) = TRAY_HANDLE.lock() {
+                            *guard = Some(handle);
+                        }
+                        return true;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            if let Some(err) = last_err {
+                deeprust_core::logger::log_warn(&format!(
+                    "system tray unavailable ({err}); running without StatusNotifierItem"
+                ));
+            }
+            false
+        }
+
+        fn tray_spawn(tray: &DeepRustTray) -> Result<Handle<DeepRustTray>, ksni::Error> {
+            DeepRustTray {
+                proxy: tray.proxy.clone(),
+                labels: tray.labels,
+            }
+            .spawn()
+        }
+
+        pub fn update_labels(new_labels: TrayLabels) {
+            if let Ok(mut guard) = labels().lock() {
+                *guard = new_labels;
+            }
+            if let Ok(guard) = TRAY_HANDLE.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    handle.update(|tray| tray.labels = new_labels);
+                }
+            }
+        }
+
+        pub fn shutdown() {
+            if let Ok(mut guard) = TRAY_HANDLE.lock() {
+                if let Some(handle) = guard.take() {
+                    handle.shutdown().wait();
+                }
+            }
+        }
+    }
 
     fn try_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
         let Ok(mut child) = Command::new(program)
@@ -1184,11 +1381,97 @@ mod imp {
         AlreadyRunning,
     }
 
-    pub fn acquire_single_instance(_wait_ms: u32) -> SingleInstance {
-        SingleInstance::Acquired(SingleInstanceGuard)
+    /// Listener bound during single-instance acquisition and handed to
+    /// [`start_instance_listener`] once the winit event loop exists.
+    #[cfg(target_os = "linux")]
+    static INSTANCE_LISTENER: Mutex<Option<UnixListener>> = Mutex::new(None);
+
+    #[cfg(target_os = "linux")]
+    fn instance_addr() -> Option<std::os::unix::net::SocketAddr> {
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        let uid = unsafe { getuid() };
+        std::os::unix::net::SocketAddr::from_abstract_name(format!("deeprust-gui-{uid}").as_bytes())
+            .ok()
     }
 
-    pub fn notify_existing_instance() {}
+    pub fn acquire_single_instance(wait_ms: u32) -> SingleInstance {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(addr) = instance_addr() else {
+                return SingleInstance::Acquired(SingleInstanceGuard);
+            };
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(wait_ms));
+            loop {
+                match UnixListener::bind_addr(&addr) {
+                    Ok(listener) => {
+                        if let Ok(mut guard) = INSTANCE_LISTENER.lock() {
+                            *guard = Some(listener);
+                        }
+                        return SingleInstance::Acquired(SingleInstanceGuard);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                        if wait_ms > 0 && std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
+                        return SingleInstance::AlreadyRunning;
+                    }
+                    Err(err) => {
+                        deeprust_core::logger::log_warn(&format!(
+                            "single-instance socket bind failed ({err}); continuing without the guard"
+                        ));
+                        return SingleInstance::Acquired(SingleInstanceGuard);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = wait_ms;
+            SingleInstance::Acquired(SingleInstanceGuard)
+        }
+    }
+
+    pub fn notify_existing_instance() {
+        #[cfg(target_os = "linux")]
+        if let Some(addr) = instance_addr() {
+            if let Ok(mut stream) = UnixStream::connect_addr(&addr) {
+                let _ = stream.write_all(b"SHOW\n");
+            }
+        }
+    }
+
+    /// Accept `SHOW` requests from later launches so they bring the hidden
+    /// window back instead of starting a second copy.
+    pub fn start_instance_listener(proxy: EventLoopProxy<TrayEvent>) {
+        #[cfg(target_os = "linux")]
+        {
+            let listener = INSTANCE_LISTENER
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            let Some(listener) = listener else {
+                return;
+            };
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else {
+                        continue;
+                    };
+                    let mut line = String::new();
+                    if BufReader::new(stream).read_line(&mut line).is_ok() && line.trim() == "SHOW"
+                    {
+                        let _ = proxy.send_event(TrayEvent::Show);
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = proxy;
+    }
 
     pub fn apply_priority(fast: bool) {
         #[cfg(target_os = "linux")]
@@ -1243,6 +1526,35 @@ mod imp {
         desktop_path().is_some_and(|p| p.is_file())
     }
 
+    fn autostart_contents(exe: &str) -> Option<String> {
+        let exec_escaped = escape_desktop_exec_arg(exe)?;
+        Some(format!(
+            "[Desktop Entry]\n\
+             Name=DeepRust\n\
+             Comment=Universal controller for DeepCool Digital displays\n\
+             Exec=\"{exec_escaped}\" --minimized\n\
+             Icon=deeprust\n\
+             Terminal=false\n\
+             Type=Application\n\
+             X-GNOME-Autostart-enabled=true\n"
+        ))
+    }
+
+    fn write_autostart_entry(path: &Path) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(contents) = autostart_contents(&exe.to_string_lossy()) else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        fs::write(path, contents).is_ok()
+    }
+
     pub fn set_autostart(enabled: bool) -> bool {
         let Some(path) = desktop_path() else {
             return false;
@@ -1251,28 +1563,26 @@ mod imp {
             let _ = fs::remove_file(&path);
             return !path.is_file();
         }
-        let Ok(exe) = std::env::current_exe() else {
-            return false;
+        write_autostart_entry(&path)
+    }
+
+    /// Upgrade autostart entries written by older versions (visible window)
+    /// so login starts hidden in the tray like on Windows.
+    pub fn refresh_autostart_entry() {
+        let Some(path) = desktop_path() else {
+            return;
         };
-        let Some(exec_escaped) = escape_desktop_exec_arg(&exe.to_string_lossy()) else {
-            return false;
+        let Ok(existing) = fs::read_to_string(&path) else {
+            return;
         };
-        if let Some(parent) = path.parent() {
-            if fs::create_dir_all(parent).is_err() {
-                return false;
-            }
+        if existing.contains("--minimized") {
+            return;
         }
-        let contents = format!(
-            "[Desktop Entry]\n\
-             Name=DeepRust\n\
-             Comment=Universal controller for DeepCool Digital displays\n\
-             Exec=\"{exec_escaped}\"\n\
-             Icon=deeprust\n\
-             Terminal=false\n\
-             Type=Application\n\
-             X-GNOME-Autostart-enabled=true\n"
-        );
-        fs::write(&path, contents).is_ok()
+        if write_autostart_entry(&path) {
+            deeprust_core::logger::log_info(
+                "autostart entry updated to start hidden in the system tray",
+            );
+        }
     }
 
     pub fn system_prefers_dark() -> bool {
@@ -1311,13 +1621,21 @@ mod imp {
                 Some(r#"/opt/d\"r\`\$\`100%%\\bin"#.to_string())
             );
         }
+
+        #[test]
+        fn autostart_entry_starts_minimized_in_tray() {
+            let contents = autostart_contents("/opt/d\"r`$`100%\\bin").unwrap();
+            assert!(contents.contains("\nExec=\"/opt/d\\\"r\\`\\$\\`100%%\\\\bin\" --minimized\n"));
+            assert!(contents.contains("Type=Application\n"));
+        }
     }
 }
 
 pub use imp::{
     acquire_single_instance, apply_priority, copy_to_clipboard, is_autostart_enabled,
-    notify_existing_instance, open_path_in_os, set_autostart, system_prefers_dark,
-    update_tray_labels, SingleInstance, SingleInstanceGuard, TrayHandle,
+    notify_existing_instance, open_path_in_os, refresh_autostart_entry, set_autostart,
+    start_instance_listener, system_prefers_dark, update_tray_labels, SingleInstance,
+    SingleInstanceGuard, TrayHandle,
 };
 #[cfg(target_os = "windows")]
 pub use imp::{

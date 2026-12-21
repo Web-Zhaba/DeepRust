@@ -227,7 +227,7 @@ impl Default for Config {
             blank_on_exit: false,
             device_serial: String::new(),
             psu_rated_w: 0,
-            hide_to_tray: cfg!(target_os = "windows"),
+            hide_to_tray: cfg!(any(target_os = "windows", target_os = "linux")),
             high_priority: false,
             theme: Theme::System,
             warn_temp_c: 75,

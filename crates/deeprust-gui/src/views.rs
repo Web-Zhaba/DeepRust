@@ -3190,7 +3190,7 @@ pub fn render_settings(
             sf(12.5),
             p.text_dim,
         );
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         draw_chip_action(
             text,
             hits,

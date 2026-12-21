@@ -47,7 +47,7 @@ Windows 套件 (v0.5.0)    [█████████████████�
 
   脚本会安装 udev 规则（hidraw、RAPL、hwmon PWM）、DMI tmpfiles 规则、可执行文件、桌面快捷方式与 `deeprustd.service`。
 - **Linux 硬件信息与风扇控制修复** —— “电脑配置”现在从 SMBIOS 读取真实 DDR5 内存条（并以 `/proc/meminfo` 作为回退），GPU 名称通过 `pci.ids` 解析而不再显示 PCI 代码。智能风扇控制改进了 hwmon 诊断，为 Nuvoton/ITE/Fintek/Winbond Super I/O 的 PWM 通道添加 udev 权限，并在通道不可写时显示明确提示。
-- **Linux 启动设置** —— 全局快捷键与高优先级在 Linux 下禁用，设置页仅保留开机自启，自启时打开可见的 GUI 窗口（`--minimized` 仅用于 Windows）。Super I/O 风扇驱动（`nct6775`、`it87` 等）可通过 `/etc/modules-load.d/deeprust-sensors.conf` 设为开机加载。
+- **Linux 启动设置** —— 全局快捷键与高优先级在 Linux 下禁用；设置页提供**开机自启**与**托盘**。开机自启写入 `--minimized`，登录后隐藏到 StatusNotifierItem 托盘（与 Windows 一致；若没有托盘宿主则回退为可见窗口）。Super I/O 风扇驱动（`nct6775`、`it87` 等）可通过 `/etc/modules-load.d/deeprust-sensors.conf` 设为开机加载。
 - **MCP 服务器** —— `deeprustd --mcp` 的全部 7 个工具均已端到端验证，OpenCode V2 客户端配置记录在 [docs/MCP.md](docs/MCP.md)。
 
 ### 早期版本（`v0.3.0`）
@@ -201,7 +201,7 @@ deeprust-gui --demo # 使用合成遥测数据启动（不接触 HID）
 
 若 `deeprustd` 已在运行，`deeprust-gui` 会通过 `$XDG_RUNTIME_DIR/deeprust.sock` 与其通信，不会争用 `/dev/hidraw*`；若未检测到守护进程或设备，GUI 会平滑回退至直连 USB 或 Demo 演示模式。Linux 下可在桌面环境中将全局快捷键绑定至 `deeprustd --toggle-power` 与 `deeprustd --next-mode`（示例见 [docs/MCP.md](docs/MCP.md)）。
 
-Linux 下没有系统托盘，全局快捷键默认关闭（`hotkeys_enabled` 强制为 `false`）——请使用上面的桌面环境快捷键绑定。因此设置页的启动项在 Linux 下只保留**开机自启**：它写入 `~/.config/autostart/deeprust.desktop`，登录后显示 GUI 窗口。主板风扇控制需要加载 Super I/O 驱动（`nct6775`、`it87` 等）：运行 `sudo sensors-detect` 或 `sudo modprobe nct6775`，并用例如 `echo nct6775 | sudo tee /etc/modules-load.d/deeprust-sensors.conf` 使其开机自动加载；安装脚本的 udev 规则会让已暴露的 `pwm*` 通道对用户守护进程可写。
+Linux 下 `deeprust-gui` 通过 StatusNotifierItem 提供系统托盘（KDE/GNOME AppIndicator、Waybar、Quickshell 等）：点击图标打开窗口，右键菜单与 Windows 托盘一致。全局快捷键默认关闭（`hotkeys_enabled` 强制为 `false`）——请使用上面的桌面环境快捷键绑定。**开机自启**写入 `~/.config/autostart/deeprust.desktop` 并附带 `--minimized`，登录后隐藏到托盘而不会弹出窗口；再次运行 `deeprust-gui` 会通过单实例套接字显示已有窗口，关闭窗口则重新隐藏到托盘。若没有托盘宿主，`--minimized` 会回退为可见窗口。主板风扇控制需要加载 Super I/O 驱动（`nct6775`、`it87` 等）：运行 `sudo sensors-detect` 或 `sudo modprobe nct6775`，并用例如 `echo nct6775 | sudo tee /etc/modules-load.d/deeprust-sensors.conf` 使其开机自动加载；安装脚本的 udev 规则会让已暴露的 `pwm*` 通道对用户守护进程可写。
 
 ## CLI 用法
 
@@ -229,7 +229,7 @@ deeprust-gui                                   # 启动 6 屏 GUI 套件（自�
 deeprust-gui --demo --compact                  # 启动紧凑悬浮迷你小组件（合成数据）
 deeprust-gui --theme light --lang zh           # 当前会话临时覆盖为浅色主题 + 简体中文
 deeprust-gui --tab diag                        # 直接打开“设置与诊断”界面
-deeprust-gui --minimized                       # Windows：启动时最小化至系统托盘（Linux 下忽略，窗口保持可见）
+deeprust-gui --minimized                       # 启动时隐藏到系统托盘（Windows 与 Linux；无托盘时回退为可见窗口）
 ```
 
 ## 配置与日志

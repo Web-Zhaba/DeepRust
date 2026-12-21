@@ -3268,6 +3268,7 @@ fn main() {
             }
         }
     };
+    platform::refresh_autostart_entry();
     let cfg_path = Config::default_path();
     let mut cfg = Config::load_or_default(&cfg_path);
     // Session overrides only — never auto-saved unless the user interacts with a setting.
@@ -3297,6 +3298,7 @@ fn main() {
     let event_loop = EventLoop::<TrayEvent>::with_user_event()
         .build()
         .expect("event loop");
+    platform::start_instance_listener(event_loop.create_proxy());
     let tray = TrayHandle::start(event_loop.create_proxy(), cfg.hotkeys_enabled);
     let mut app = App::new(
         cfg,

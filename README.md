@@ -47,7 +47,7 @@ Windows Suite (v0.5.0)   [██████████████████
 
   It installs the udev rules (hidraw, RAPL power, hwmon PWM), the DMI tmpfiles rule, binaries, desktop entry, and `deeprustd.service`.
 - **Linux specs & fan control fixes** — System Configuration now reads real DDR5 modules from SMBIOS (with `/proc/meminfo` fallback) and resolves GPU names from `pci.ids` instead of showing PCI IDs. Smart Fan Control gets actionable hwmon diagnostics and udev permissions for Nuvoton/ITE/Fintek/Winbond Super I/O PWM channels, plus a clear notice when channels are not writable.
-- **Linux startup settings** — global hotkeys and elevated priority are disabled on Linux, Settings keeps only Autostart, and autostart launches the visible GUI window (`--minimized` is Windows-only). Super I/O fan drivers (`nct6775`, `it87`, etc.) can be persisted at boot via `/etc/modules-load.d/deeprust-sensors.conf`.
+- **Linux startup settings** — global hotkeys and elevated priority are disabled on Linux; Settings exposes **Autostart** and **Tray**. Autostart writes `--minimized` and starts hidden in the StatusNotifierItem tray, like on Windows (if no tray host is available it falls back to a visible window). Super I/O fan drivers (`nct6775`, `it87`, etc.) can be persisted at boot via `/etc/modules-load.d/deeprust-sensors.conf`.
 - **MCP server** — all 7 `deeprustd --mcp` tools verified end-to-end, with OpenCode V2 client configuration documented in [docs/MCP.md](docs/MCP.md).
 
 ### Earlier (`v0.4.2`)
@@ -211,7 +211,7 @@ deeprust-gui --demo # Launch with synthetic telemetry (does not touch HID)
 
 If `deeprustd` is already running, `deeprust-gui` communicates with it over `$XDG_RUNTIME_DIR/deeprust.sock` without contending on `/dev/hidraw*`. If no daemon or device is active, the GUI seamlessly falls back to direct USB mode or Demo telemetry mode. On Linux, bind your desktop environment's global shortcuts to `deeprustd --toggle-power` and `deeprustd --next-mode` (examples in [docs/MCP.md](docs/MCP.md)).
 
-On Linux there is no system tray, and global hotkeys are off by default (`hotkeys_enabled` is forced to `false`) — use desktop environment shortcuts as shown above. The Settings startup section therefore exposes only **Autostart**, which writes `~/.config/autostart/deeprust.desktop` and launches the visible GUI window on login. For motherboard fan control, load your board's Super I/O driver (`nct6775`, `it87`, etc.) via `sudo sensors-detect` / `sudo modprobe nct6775`, and persist it across reboots with e.g. `echo nct6775 | sudo tee /etc/modules-load.d/deeprust-sensors.conf`; the installer's udev rule makes the exposed `pwm*` channels writable by the user daemon.
+On Linux, `deeprust-gui` provides a native StatusNotifierItem system tray (KDE/GNOME AppIndicator, Waybar, Quickshell, etc.): clicking the icon opens the window and the context menu mirrors the Windows tray. Global hotkeys are off by default (`hotkeys_enabled` is forced to `false`) — use desktop environment shortcuts as shown above. **Autostart** writes `~/.config/autostart/deeprust.desktop` with `--minimized`, so login starts hidden in the tray instead of popping up the window; launching `deeprust-gui` again shows the existing window through the single-instance socket, and closing the window hides it back to the tray. If no tray host is running, `--minimized` falls back to a visible window. For motherboard fan control, load your board's Super I/O driver (`nct6775`, `it87`, etc.) via `sudo sensors-detect` / `sudo modprobe nct6775`, and persist it across reboots with e.g. `echo nct6775 | sudo tee /etc/modules-load.d/deeprust-sensors.conf`; the installer's udev rule makes the exposed `pwm*` channels writable by the user daemon.
 
 ## CLI Usage
 
@@ -239,7 +239,7 @@ deeprust-gui                                   # Launch 6-screen suite GUI (auto
 deeprust-gui --demo --compact                  # Compact floating preview with synthetic telemetry
 deeprust-gui --theme light --lang zh           # Session override: Light theme, Simplified Chinese
 deeprust-gui --tab diag                        # Open directly on Settings & Diagnostics
-deeprust-gui --minimized                       # Windows: start minimized to system tray (Linux: ignored, window stays visible)
+deeprust-gui --minimized                       # Start hidden in the system tray (Windows and Linux; falls back to visible without a tray)
 ```
 
 ## Configuration & Logs
