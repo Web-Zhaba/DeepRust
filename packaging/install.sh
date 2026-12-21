@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# DeepRust Linux installer
+#
+# Usage:
+#   ./packaging/install.sh            # from a git clone (builds with cargo)
+#   ./install.sh                      # from an extracted release tarball
+#   curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+#   ./packaging/install.sh --uninstall
+#
+# Env:
+#   DEEPRUST_VERSION=v0.4.2   # download a specific release instead of latest
+
+set -euo pipefail
+
+REPO="Web-Zhaba/DeepRust"
+UNIT_DIR="$HOME/.config/systemd/user"
+BIN_DIR="$HOME/.local/bin"
+APP_DIR="$HOME/.local/share/applications"
+ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
+UDEV_DEST="/etc/udev/rules.d/70-deeprust.rules"
+
+say()  { printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+DeepRust Linux installer
+
+  ./packaging/install.sh            # from a git clone (builds with cargo)
+  ./install.sh                      # from an extracted release tarball
+  curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+  ./packaging/install.sh --uninstall
+
+Env:
+  DEEPRUST_VERSION=v0.4.2           # download a specific release instead of latest
+EOF
+}
+
+SELF="${BASH_SOURCE[0]:-$0}"
+SCRIPT_DIR=""
+if [[ -n "$SELF" && -f "$SELF" ]]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"
+fi
+
+require_sudo() {
+    command -v sudo >/dev/null 2>&1 || die "sudo is required to install udev rules ($UDEV_DEST)"
+    say "Requesting sudo for udev rules"
+    sudo -v || die "sudo authentication failed"
+}
+
+reload_udev() {
+    sudo udevadm control --reload-rules
+    # Re-apply permissions/ACLs to existing devices (hidraw + RAPL powercap).
+    sudo udevadm trigger --action=change --subsystem-match=hidraw || true
+    sudo udevadm trigger --action=change --subsystem-match=powercap || true
+}
+
+do_uninstall() {
+    say "Stopping and disabling deeprustd.service"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now deeprustd.service >/dev/null 2>&1 || true
+    fi
+    rm -f "$BIN_DIR/deeprustd" "$BIN_DIR/deeprust-gui" \
+          "$UNIT_DIR/deeprustd.service" \
+          "$APP_DIR/deeprust.desktop" \
+          "$ICON_DIR/deeprust.png"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [[ -f "$UDEV_DEST" || -f /etc/udev/rules.d/99-deeprust.rules ]]; then
+        require_sudo
+        sudo rm -f "$UDEV_DEST" /etc/udev/rules.d/99-deeprust.rules
+        reload_udev
+    fi
+    say "DeepRust uninstalled. Config and logs in ~/.config/deeprust were kept."
+}
+
+MODE="install"
+case "${1:-}" in
+    --uninstall|uninstall) MODE="uninstall" ;;
+    -h|--help|help) usage; exit 0 ;;
+    "") ;;
+    *) die "unknown option: $1 (try --help)" ;;
+esac
+
+if [[ $EUID -eq 0 ]]; then
+    die "run as your normal user, not root (the script calls sudo only for udev)"
+fi
+
+if [[ "$MODE" == "uninstall" ]]; then
+    do_uninstall
+    exit 0
+fi
+
+[[ "$(uname -s)" == "Linux" ]] || die "this installer is for Linux only"
+command -v install >/dev/null 2>&1 || die "coreutils 'install' not found"
+command -v udevadm >/dev/null 2>&1 || die "udevadm not found (systemd/udev required)"
+
+# ---------------------------------------------------------------------------
+# Locate (or fetch) binaries and packaging files.
+# Layouts: repo (packaging/install.sh + Cargo.toml), release tarball (flat),
+# or download the latest release when piped through curl | bash.
+# ---------------------------------------------------------------------------
+SRC_KIND=""
+BIN_SRC=""
+PKG_SRC=""
+ICON_SRC=""
+TMP_DIR=""
+
+if [[ -n "$SCRIPT_DIR" && -x "$SCRIPT_DIR/deeprustd" && -x "$SCRIPT_DIR/deeprust-gui" ]]; then
+    SRC_KIND="release tarball"
+    BIN_SRC="$SCRIPT_DIR"
+    PKG_SRC="$SCRIPT_DIR"
+    ICON_SRC="$SCRIPT_DIR/deeprust.png"
+elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/../Cargo.toml" && -d "$SCRIPT_DIR/../crates" ]]; then
+    REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+    SRC_KIND="source"
+    if command -v cargo >/dev/null 2>&1; then
+        say "Building release binaries with cargo (incremental)"
+        (cd "$REPO_ROOT" && cargo build --workspace --release)
+    elif [[ -x "$REPO_ROOT/target/release/deeprustd" && -x "$REPO_ROOT/target/release/deeprust-gui" ]]; then
+        warn "cargo not found; using existing target/release binaries"
+    else
+        die "cargo not found and no prebuilt binaries in target/release"
+    fi
+    BIN_SRC="$REPO_ROOT/target/release"
+    PKG_SRC="$REPO_ROOT/packaging"
+    ICON_SRC="$REPO_ROOT/assets/deeprust.png"
+else
+    SRC_KIND="release download"
+    command -v curl >/dev/null 2>&1 || die "curl is required to download the release tarball"
+    command -v tar >/dev/null 2>&1 || die "tar is required to extract the release tarball"
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    if [[ -n "${DEEPRUST_VERSION:-}" ]]; then
+        BASE="https://github.com/$REPO/releases/download/$DEEPRUST_VERSION"
+    else
+        BASE="https://github.com/$REPO/releases/latest/download"
+    fi
+    TARBALL_NAME="deeprust-linux-x86_64.tar.gz"
+    TARBALL="$TMP_DIR/$TARBALL_NAME"
+    SHAFILE="$TARBALL.sha256"
+    say "Downloading $TARBALL_NAME"
+    curl -fsSL --retry 3 -o "$TARBALL" "$BASE/$TARBALL_NAME"
+    if curl -fsSL --retry 3 -o "$SHAFILE" "$BASE/$TARBALL_NAME.sha256"; then
+        say "Verifying SHA-256"
+        expected="$(awk 'NR==1 {print $1}' "$SHAFILE" | tr -d '\r')"
+        actual="$(sha256sum "$TARBALL" | awk '{print $1}')"
+        [[ -n "$expected" && "$expected" == "$actual" ]] \
+            || die "SHA-256 verification failed"
+    else
+        warn "checksum file not available; skipping verification"
+    fi
+    tar -xzf "$TARBALL" -C "$TMP_DIR"
+    BIN_SRC="$TMP_DIR/deeprust-linux-x86_64"
+    PKG_SRC="$BIN_SRC"
+    ICON_SRC="$BIN_SRC/deeprust.png"
+fi
+
+RULE_SRC="$PKG_SRC/70-deeprust.rules"
+# Compatibility with release tarballs cut before the 70- rename.
+[[ -f "$RULE_SRC" ]] || RULE_SRC="$PKG_SRC/99-deeprust.rules"
+UNIT_SRC="$PKG_SRC/deeprustd.service"
+DESKTOP_SRC="$PKG_SRC/deeprust.desktop"
+for f in "$BIN_SRC/deeprustd" "$BIN_SRC/deeprust-gui" "$RULE_SRC" "$UNIT_SRC" "$DESKTOP_SRC"; do
+    [[ -f "$f" ]] || die "missing required file: $f"
+done
+
+say "Installing DeepRust ($SRC_KIND)"
+
+# ---------------------------------------------------------------------------
+# udev rules (hidraw access + readable RAPL CPU power counter)
+# ---------------------------------------------------------------------------
+require_sudo
+say "Installing udev rules -> $UDEV_DEST"
+RULE_TMP="$(mktemp)"
+cat "$RULE_SRC" > "$RULE_TMP"
+# Older release tarballs predate the RAPL permission rule; make sure the
+# installed rule always unlocks the CPU package energy counter.
+if ! grep -q 'SUBSYSTEM=="powercap"' "$RULE_TMP"; then
+    cat >> "$RULE_TMP" <<'RULE'
+
+# RAPL package energy counter is 0400 root-only by default on modern kernels.
+SUBSYSTEM=="powercap", ACTION=="add|change", ATTR{name}=="package-0", RUN+="/bin/chmod 0644 /sys$devpath/energy_uj"
+RULE
+fi
+sudo install -Dm644 "$RULE_TMP" "$UDEV_DEST"
+rm -f "$RULE_TMP"
+# Clean up the old pre-0.4.2 rule name if present.
+if [[ -f /etc/udev/rules.d/99-deeprust.rules ]]; then
+    sudo rm -f /etc/udev/rules.d/99-deeprust.rules
+fi
+reload_udev
+
+# ---------------------------------------------------------------------------
+# User binaries, systemd user unit, desktop entry and icon
+# ---------------------------------------------------------------------------
+mkdir -p "$BIN_DIR" "$UNIT_DIR" "$APP_DIR" "$ICON_DIR"
+say "Installing binaries -> $BIN_DIR"
+install -Dm755 "$BIN_SRC/deeprustd" "$BIN_DIR/deeprustd"
+install -Dm755 "$BIN_SRC/deeprust-gui" "$BIN_DIR/deeprust-gui"
+install -Dm644 "$UNIT_SRC" "$UNIT_DIR/deeprustd.service"
+install -Dm644 "$DESKTOP_SRC" "$APP_DIR/deeprust.desktop"
+# Use the absolute GUI path so launchers work even if ~/.local/bin is not in
+# the desktop environment's PATH.
+sed -i "s|^Exec=deeprust-gui|Exec=$BIN_DIR/deeprust-gui|" "$APP_DIR/deeprust.desktop"
+if [[ -f "$ICON_SRC" ]]; then
+    install -Dm644 "$ICON_SRC" "$ICON_DIR/deeprust.png"
+fi
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    say "Enabling and restarting deeprustd.service"
+    systemctl --user daemon-reload
+    systemctl --user enable deeprustd.service >/dev/null
+    systemctl --user restart deeprustd.service
+    sleep 0.5
+    if systemctl --user is-active --quiet deeprustd.service; then
+        say "deeprustd.service is active"
+    else
+        warn "deeprustd.service is not active; check: journalctl --user -u deeprustd -n 30"
+    fi
+else
+    warn "systemd user session not available; start deeprustd manually when ready"
+fi
+
+if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+    warn "$BIN_DIR is not in your PATH; add it to run deeprustd/deeprust-gui directly"
+fi
+
+if [[ -n "$SCRIPT_DIR" ]]; then
+    UNINSTALL_HINT="$0 --uninstall"
+else
+    UNINSTALL_HINT="curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash -s -- --uninstall"
+fi
+
+cat <<EOF
+
+DeepRust installed.
+
+  deeprustd --status     # inspect telemetry and connected devices
+  deeprust-gui           # launch the GUI (auto: daemon -> USB -> demo)
+  deeprust-gui --demo    # synthetic telemetry, does not touch HID
+
+Uninstall with: $UNINSTALL_HINT
+EOF

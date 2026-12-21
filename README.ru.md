@@ -162,32 +162,22 @@
 
 Все датчики CPU, GPU, материнской платы и цифровых БП работают нативно из коробки через `hwmon` / `RAPL` / `drm` без дополнительной настройки.
 
-#### 1. Сборка из исходников (или распаковка релизного архива)
+#### 1. Установка одной командой
 
 ```bash
-cargo build --workspace --release
+# последний готовый релиз
+curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+
+# или из git-клона (сборка через cargo и установка)
+./packaging/install.sh
+
+# или из распакованного релизного архива
+./install.sh
 ```
 
-#### 2. Установка udev-правил (доступ к `/dev/hidraw*` без root)
+Скрипт делает всё сам: udev-правила (доступ к `/dev/hidraw*` без root и чтение RAPL для CPU Power), бинарники в `~/.local/bin`, ярлык и иконку, user-сервис `deeprustd.service` и запускает демон. Удаление: `./packaging/install.sh --uninstall`.
 
-```bash
-sudo cp packaging/70-deeprust.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-#### 3. Установка бинарников и user-сервиса systemd
-
-```bash
-install -Dm755 target/release/deeprustd ~/.local/bin/deeprustd
-install -Dm755 target/release/deeprust-gui ~/.local/bin/deeprust-gui
-install -Dm644 packaging/deeprustd.service ~/.config/systemd/user/deeprustd.service
-install -Dm644 packaging/deeprust.desktop ~/.local/share/applications/deeprust.desktop
-
-systemctl --user daemon-reload
-systemctl --user enable --now deeprustd.service
-```
-
-#### 4. Запуск GUI
+#### 2. Запуск GUI
 
 ```bash
 deeprust-gui        # Автоподключение к демону, USB-устройству или Demo-режиму

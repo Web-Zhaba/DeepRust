@@ -162,32 +162,22 @@ Windows 套件 (v0.3.0)    [█████████████████�
 
 所有 CPU、GPU、主板及数字电源传感器均通过 `hwmon` / `RAPL` / `drm` 原生开箱即用，无需额外配置。
 
-#### 1. 从源码构建（或解压发布包）
+#### 1. 一键安装
 
 ```bash
-cargo build --workspace --release
+# 最新预编译发布版
+curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+
+# 或从 git 仓库（使用 cargo 构建并安装）
+./packaging/install.sh
+
+# 或从解压后的发布包
+./install.sh
 ```
 
-#### 2. 安装 udev 规则（非 root 访问 `/dev/hidraw*`）
+安装脚本会自动完成全部步骤：udev 规则（非 root 访问 `/dev/hidraw*` 并开放 RAPL CPU 功耗读取）、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
 
-```bash
-sudo cp packaging/70-deeprust.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-#### 3. 安装可执行文件与 systemd 用户守护进程
-
-```bash
-install -Dm755 target/release/deeprustd ~/.local/bin/deeprustd
-install -Dm755 target/release/deeprust-gui ~/.local/bin/deeprust-gui
-install -Dm644 packaging/deeprustd.service ~/.config/systemd/user/deeprustd.service
-install -Dm644 packaging/deeprust.desktop ~/.local/share/applications/deeprust.desktop
-
-systemctl --user daemon-reload
-systemctl --user enable --now deeprustd.service
-```
-
-#### 4. 启动 GUI
+#### 2. 启动 GUI
 
 ```bash
 deeprust-gui        # 自动连接守护进程、USB 设备或进入 Demo 模式

@@ -172,32 +172,22 @@ Download ready-to-run **Windows (`x86_64`)** and **Linux (`x86_64`)** archives p
 
 All CPU, GPU, motherboard, and digital PSU sensors work natively out of the box through `hwmon` / `RAPL` / `drm` with no extra setup.
 
-#### 1. Build from source (or extract the release tarball)
+#### 1. One-command install
 
 ```bash
-cargo build --workspace --release
+# latest prebuilt release
+curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash
+
+# or from a git clone (builds with cargo, then installs)
+./packaging/install.sh
+
+# or from an extracted release tarball
+./install.sh
 ```
 
-#### 2. Install udev rules (non-root access to `/dev/hidraw*`)
+The installer handles everything: udev rules (non-root `/dev/hidraw*` access and readable RAPL CPU power), binaries into `~/.local/bin`, the desktop entry and icon, the `deeprustd.service` user unit, and starts the daemon. Uninstall with `./packaging/install.sh --uninstall`.
 
-```bash
-sudo cp packaging/70-deeprust.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-#### 3. Install binaries and systemd user daemon
-
-```bash
-install -Dm755 target/release/deeprustd ~/.local/bin/deeprustd
-install -Dm755 target/release/deeprust-gui ~/.local/bin/deeprust-gui
-install -Dm644 packaging/deeprustd.service ~/.config/systemd/user/deeprustd.service
-install -Dm644 packaging/deeprust.desktop ~/.local/share/applications/deeprust.desktop
-
-systemctl --user daemon-reload
-systemctl --user enable --now deeprustd.service
-```
-
-#### 4. Launch GUI
+#### 2. Launch GUI
 
 ```bash
 deeprust-gui        # Auto-connect to daemon, USB device, or Demo mode
