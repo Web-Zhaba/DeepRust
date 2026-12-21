@@ -26,6 +26,82 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Fallible console output used by the print macros below.
+///
+/// Rust's standard `print!`/`println!` panic when stdout disappears, and this
+/// binary is built with `panic = "abort"`, so something as ordinary as
+/// `deeprustd --list-supported | head` turns into SIGABRT and a core dump.
+/// Treat a closed stdout pipe as a normal early exit instead.
+mod out {
+    use std::fmt;
+    use std::io::{self, Write};
+
+    pub fn stdout(args: fmt::Arguments<'_>, newline: bool) {
+        let mut out = io::stdout().lock();
+        let res = out
+            .write_fmt(args)
+            .and_then(|()| {
+                if newline {
+                    out.write_all(b"\n")
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| out.flush());
+        if let Err(err) = res {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            let _ = writeln!(io::stderr(), "error: failed printing to stdout: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    pub fn stderr(args: fmt::Arguments<'_>, newline: bool) {
+        let mut err = io::stderr().lock();
+        let _ = err
+            .write_fmt(args)
+            .and_then(|()| {
+                if newline {
+                    err.write_all(b"\n")
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| err.flush());
+    }
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::out::stdout(format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! println {
+    () => {
+        $crate::out::stdout(format_args!(""), true)
+    };
+    ($($arg:tt)*) => {
+        $crate::out::stdout(format_args!($($arg)*), true)
+    };
+}
+
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        $crate::out::stderr(format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! eprintln {
+    () => {
+        $crate::out::stderr(format_args!(""), true)
+    };
+    ($($arg:tt)*) => {
+        $crate::out::stderr(format_args!($($arg)*), true)
+    };
+}
+
 static RUNNING: AtomicBool = AtomicBool::new(true);
 #[cfg(windows)]
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
