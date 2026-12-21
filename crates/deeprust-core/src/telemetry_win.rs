@@ -23,11 +23,16 @@
 //!   HWiNFO is running with Shared Memory enabled.
 
 use super::{DiskReading, FanReading, GpuReading, TelemetrySnapshot};
+use crate::win_util::{
+    enum_gpu_names, find_pawnio_module, load_pawnio_lib, load_sym, load_system_lib, read_cpu_name,
+    read_ram_speed_mhz, wide_z, CloseHandle, CreateMutexW, FreeLibrary, PawnCloseFn, PawnExecFn,
+    PawnLoadFn, PawnOpenFn, ScopedMutex, SharedLpcIo,
+};
 use std::ffi::{c_char, c_void};
 use std::fs;
 use std::mem::{self, MaybeUninit};
-use std::path::PathBuf;
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -76,7 +81,7 @@ struct MemoryBasicInformation {
     base_address: *mut c_void,
     allocation_base: *mut c_void,
     allocation_protect: u32,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_pointer_width = "64")]
     partition_id: u16,
     region_size: usize,
     state: u32,
@@ -86,20 +91,11 @@ struct MemoryBasicInformation {
 
 const FILE_MAP_READ: u32 = 0x0004;
 const SYNCHRONIZE: u32 = 0x0010_0000;
-const WAIT_OBJECT_0: u32 = 0;
-const WAIT_ABANDONED: u32 = 0x80;
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetSystemTimes(
-        idle: *mut FileTime,
-        kernel: *mut FileTime,
-        user: *mut FileTime,
-    ) -> i32;
+    fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
-    fn FreeLibrary(module: *mut c_void) -> i32;
-    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
     fn OpenFileMappingW(desired_access: u32, inherit: i32, name: *const u16) -> *mut c_void;
     fn MapViewOfFile(
         mapping: *mut c_void,
@@ -109,16 +105,8 @@ extern "system" {
         bytes: usize,
     ) -> *const c_void;
     fn UnmapViewOfFile(addr: *const c_void) -> i32;
-    fn VirtualQuery(
-        addr: *const c_void,
-        buf: *mut MemoryBasicInformation,
-        len: usize,
-    ) -> usize;
-    fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    fn VirtualQuery(addr: *const c_void, buf: *mut MemoryBasicInformation, len: usize) -> usize;
     fn OpenMutexW(desired_access: u32, inherit: i32, name: *const u16) -> *mut c_void;
-    fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
-    fn ReleaseMutex(handle: *mut c_void) -> i32;
-    fn CloseHandle(handle: isize) -> i32;
     fn GetLogicalDrives() -> u32;
     fn GetDriveTypeW(root_path: *const u16) -> u32;
     fn GetDiskFreeSpaceExW(
@@ -126,52 +114,6 @@ extern "system" {
         free_bytes_available: *mut u64,
         total_number_of_bytes: *mut u64,
         total_number_of_free_bytes: *mut u64,
-    ) -> i32;
-    fn GetSystemFirmwareTable(
-        provider: u32,
-        id: u32,
-        buf: *mut c_void,
-        buf_size: u32,
-    ) -> u32;
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    fn RegOpenKeyExW(
-        hkey: isize,
-        sub_key: *const u16,
-        options: u32,
-        sam_desired: u32,
-        result: *mut isize,
-    ) -> i32;
-    fn RegQueryValueExW(
-        hkey: isize,
-        value_name: *const u16,
-        reserved: *mut u32,
-        val_type: *mut u32,
-        data: *mut u8,
-        data_len: *mut u32,
-    ) -> i32;
-    fn RegCloseKey(hkey: isize) -> i32;
-}
-
-#[repr(C)]
-struct DisplayDeviceW {
-    cb: u32,
-    device_name: [u16; 32],
-    device_string: [u16; 128],
-    state_flags: u32,
-    device_id: [u16; 128],
-    device_key: [u16; 128],
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn EnumDisplayDevicesW(
-        device: *const u16,
-        dev_num: u32,
-        display_device: *mut DisplayDeviceW,
-        flags: u32,
     ) -> i32;
 }
 
@@ -184,47 +126,6 @@ extern "system" {
         output_buffer: *mut c_void,
         output_buffer_length: u32,
     ) -> i32;
-}
-
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe fn load_lib(name: &str) -> *mut c_void {
-    let w = wide_z(name);
-    LoadLibraryW(w.as_ptr())
-}
-
-unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
-    debug_assert_eq!(name.last().copied(), Some(0));
-    let ptr = GetProcAddress(lib, name.as_ptr() as *const c_char);
-    if ptr.is_null() {
-        return None;
-    }
-    Some(mem::transmute_copy::<*mut c_void, T>(&ptr))
-}
-
-struct ScopedMutex(*mut c_void, bool);
-
-impl ScopedMutex {
-    fn lock(handle: *mut c_void, timeout_ms: u32) -> Self {
-        if handle.is_null() {
-            return Self(ptr::null_mut(), false);
-        }
-        let rc = unsafe { WaitForSingleObject(handle, timeout_ms) };
-        let acquired = rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED;
-        Self(handle, acquired)
-    }
-}
-
-impl Drop for ScopedMutex {
-    fn drop(&mut self) {
-        if self.1 && !self.0.is_null() {
-            unsafe {
-                ReleaseMutex(self.0);
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -246,8 +147,7 @@ struct PdhFmtCounterValueItemW {
     fmt_value: PdhFmtCounterValue,
 }
 
-type PdhOpenQueryWFn =
-    unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> u32;
+type PdhOpenQueryWFn = unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> u32;
 type PdhAddEnglishCounterWFn =
     unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> u32;
 type PdhCollectQueryDataFn = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -269,7 +169,7 @@ struct PdhReader {
     get_val: PdhGetFormattedCounterValueFn,
     get_arr: Option<PdhGetFormattedCounterArrayWFn>,
     close: PdhCloseQueryFn,
-    arr_buf: Vec<u8>,
+    arr_buf: Vec<u64>,
 }
 
 struct PdhSample {
@@ -282,7 +182,7 @@ struct PdhSample {
 impl PdhReader {
     fn new(want_gpu_usage: bool) -> Option<Self> {
         unsafe {
-            let lib = load_lib("pdh.dll");
+            let lib = load_system_lib("pdh.dll");
             if lib.is_null() {
                 return None;
             }
@@ -442,13 +342,14 @@ impl PdhReader {
             &mut count,
             ptr::null_mut(),
         );
-        if rc != PDH_MORE_DATA || buf_sz == 0 || count == 0 {
+        if rc != PDH_MORE_DATA || buf_sz == 0 || count == 0 || buf_sz > 16 * 1024 * 1024 {
             return None;
         }
-        let need = buf_sz as usize;
-        if self.arr_buf.len() < need {
-            self.arr_buf.resize(need, 0);
+        let need_u64 = (buf_sz as usize).div_ceil(mem::size_of::<u64>());
+        if self.arr_buf.len() < need_u64 {
+            self.arr_buf.resize(need_u64, 0);
         }
+        buf_sz = (self.arr_buf.len() * mem::size_of::<u64>()).min(u32::MAX as usize) as u32;
         let rc = get_arr(
             self.gpu_counter,
             PDH_FMT_DOUBLE,
@@ -459,6 +360,13 @@ impl PdhReader {
         if rc != 0 {
             return None;
         }
+        let usable_bytes = (buf_sz as usize).min(self.arr_buf.len() * mem::size_of::<u64>());
+        let items_bytes = (count as usize).checked_mul(mem::size_of::<PdhFmtCounterValueItemW>())?;
+        if items_bytes > usable_bytes {
+            return None;
+        }
+        let base_addr = self.arr_buf.as_ptr() as usize;
+        let end_addr = base_addr + usable_bytes;
         let items = self.arr_buf.as_ptr() as *const PdhFmtCounterValueItemW;
         // Sum 3D utilization across PIDs per GPU LUID using a tiny linear table (typically 1-4 GPUs).
         let mut luids: [(u64, f64); 8] = [(0, 0.0); 8];
@@ -471,7 +379,12 @@ impl PdhReader {
             if !item.fmt_value.double_value.is_finite() || item.fmt_value.double_value <= 0.0 {
                 continue;
             }
-            if let Some(luid) = parse_engtype_3d_luid(item.sz_name) {
+            let name_addr = item.sz_name as usize;
+            if name_addr < base_addr || name_addr + 2 > end_addr || !name_addr.is_multiple_of(2) {
+                continue;
+            }
+            let max_len = ((end_addr - name_addr) / 2).min(512);
+            if let Some(luid) = parse_engtype_3d_luid_bounded(item.sz_name, max_len) {
                 if let Some(slot) = luids[..n_luids].iter_mut().find(|(k, _)| *k == luid) {
                     slot.1 += item.fmt_value.double_value;
                 } else if n_luids < luids.len() {
@@ -504,9 +417,17 @@ impl Drop for PdhReader {
     }
 }
 
+#[cfg(test)]
 unsafe fn parse_engtype_3d_luid(wide_name: *const u16) -> Option<u64> {
+    parse_engtype_3d_luid_bounded(wide_name, 512)
+}
+
+unsafe fn parse_engtype_3d_luid_bounded(wide_name: *const u16, max_len: usize) -> Option<u64> {
+    if wide_name.is_null() {
+        return None;
+    }
     let mut len = 0usize;
-    while *wide_name.add(len) != 0 && len < 512 {
+    while len < max_len && *wide_name.add(len) != 0 {
         len += 1;
     }
     let slice = std::slice::from_raw_parts(wide_name, len);
@@ -546,11 +467,6 @@ type AdlxGetCurGpuMetricsFn =
 type AdlxMetricF64Fn = unsafe extern "system" fn(*mut IAdlxBase, *mut f64) -> i32;
 type AdlxMetricI32Fn = unsafe extern "system" fn(*mut IAdlxBase, *mut i32) -> i32;
 
-unsafe fn adlx_slot<T: Copy>(obj: *mut IAdlxBase, idx: usize) -> T {
-    let fptr = *(*obj).vtbl.add(idx);
-    mem::transmute_copy::<*const c_void, T>(&fptr)
-}
-
 unsafe fn adlx_slot_checked<T: Copy>(obj: *mut IAdlxBase, idx: usize) -> Option<T> {
     if obj.is_null() || (*obj).vtbl.is_null() {
         return None;
@@ -575,8 +491,7 @@ unsafe fn adlx_cstr_to_string(ptr: *const c_char) -> String {
 }
 
 unsafe fn adlx_release(obj: *mut IAdlxBase) {
-    if !obj.is_null() {
-        let f: AdlxReleaseFn = adlx_slot(obj, 1);
+    if let Some(f) = adlx_slot_checked::<AdlxReleaseFn>(obj, 1) {
         let _ = f(obj);
     }
 }
@@ -588,19 +503,51 @@ struct AdlxGpuEntry {
     discrete: bool,
 }
 
-struct AdlxReader {
-    lib: *mut c_void,
-    terminate: AdlxTerminateFn,
+struct AdlxSession {
+    _lib: *mut c_void,
+    _terminate: AdlxTerminateFn,
     perf: *mut IAdlxBase,
     gpus: Vec<AdlxGpuEntry>,
     primary_idx: usize,
     is_discrete: bool,
 }
 
+// SAFETY: `AdlxSession` lives inside a process-wide `OnceLock<Option<Mutex<AdlxSession>>>`
+// and is never torn down until process exit, avoiding amdadlx64.dll crashes on re-init.
+unsafe impl Send for AdlxSession {}
+
+static ADLX_SESSION: OnceLock<Option<Mutex<AdlxSession>>> = OnceLock::new();
+
+struct AdlxReader {
+    session: &'static Mutex<AdlxSession>,
+    is_discrete: bool,
+}
+
 impl AdlxReader {
     fn new() -> Option<Self> {
+        let session = ADLX_SESSION
+            .get_or_init(|| AdlxSession::init().map(Mutex::new))
+            .as_ref()?;
+        let is_discrete = session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_discrete;
+        Some(Self {
+            session,
+            is_discrete,
+        })
+    }
+
+    fn sample_all(&self) -> (Vec<GpuReading>, usize) {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sample_all()
+    }
+}
+
+impl AdlxSession {
+    fn init() -> Option<Self> {
         unsafe {
-            let lib = load_lib("amdadlx64.dll");
+            let lib = load_system_lib("amdadlx64.dll");
             if lib.is_null() {
                 return None;
             }
@@ -628,8 +575,8 @@ impl AdlxReader {
                 return None;
             }
 
-            if let Some(reader) = Self::try_init(lib, init_fn, terminate, ver) {
-                return Some(reader);
+            if let Some(session) = Self::try_init(lib, init_fn, terminate, ver) {
+                return Some(session);
             }
             FreeLibrary(lib);
             None
@@ -648,16 +595,27 @@ impl AdlxReader {
         }
 
         // IADLXSystemVtbl: slot 1 = GetGPUs, slot 9 = GetPerformanceMonitoringServices
-        let get_gpus: AdlxGetPtrFn = adlx_slot(sys, 1);
-        let get_perf: AdlxGetPtrFn = adlx_slot(sys, 9);
+        let (Some(get_gpus), Some(get_perf)) = (
+            adlx_slot_checked::<AdlxGetPtrFn>(sys, 1),
+            adlx_slot_checked::<AdlxGetPtrFn>(sys, 9),
+        ) else {
+            let _ = terminate();
+            return None;
+        };
 
         let mut gpu_list: *mut IAdlxBase = ptr::null_mut();
         if get_gpus(sys, &mut gpu_list) != 0 || gpu_list.is_null() {
             let _ = terminate();
             return None;
         }
-        let size_fn: AdlxListSizeFn = adlx_slot(gpu_list, 3);
-        let at_fn: AdlxListAtGpuFn = adlx_slot(gpu_list, 11);
+        let (Some(size_fn), Some(at_fn)) = (
+            adlx_slot_checked::<AdlxListSizeFn>(gpu_list, 3),
+            adlx_slot_checked::<AdlxListAtGpuFn>(gpu_list, 11),
+        ) else {
+            adlx_release(gpu_list);
+            let _ = terminate();
+            return None;
+        };
         let count = size_fn(gpu_list).min(16);
         if count == 0 {
             adlx_release(gpu_list);
@@ -736,8 +694,8 @@ impl AdlxReader {
         }
 
         Some(Self {
-            lib,
-            terminate,
+            _lib: lib,
+            _terminate: terminate,
             perf,
             gpus,
             primary_idx,
@@ -749,8 +707,7 @@ impl AdlxReader {
         let mut out = Vec::with_capacity(self.gpus.len());
         unsafe {
             // IADLXPerformanceMonitoringServicesVtbl: slot 18 = GetCurrentGPUMetrics
-            let Some(get_metrics) =
-                adlx_slot_checked::<AdlxGetCurGpuMetricsFn>(self.perf, 18)
+            let Some(get_metrics) = adlx_slot_checked::<AdlxGetCurGpuMetricsFn>(self.perf, 18)
             else {
                 return (out, 0);
             };
@@ -829,21 +786,6 @@ impl AdlxReader {
     }
 }
 
-impl Drop for AdlxReader {
-    fn drop(&mut self) {
-        unsafe {
-            for entry in &self.gpus {
-                adlx_release(entry.gpu);
-            }
-            adlx_release(self.perf);
-            let _ = (self.terminate)();
-            if !self.lib.is_null() {
-                FreeLibrary(self.lib);
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // NVIDIA NVML (`nvml.dll`, optional fallback for NVIDIA GPUs on Windows)
 // ---------------------------------------------------------------------------
@@ -891,7 +833,7 @@ struct NvmlReader {
 impl NvmlReader {
     fn new() -> Option<Self> {
         unsafe {
-            let lib = load_lib("nvml.dll");
+            let lib = load_system_lib("nvml.dll");
             if lib.is_null() {
                 return None;
             }
@@ -916,7 +858,11 @@ impl NvmlReader {
             let count = match get_count {
                 Some(f) => {
                     let mut n = 0u32;
-                    if f(&mut n) == 0 { n.min(16) } else { 1 }
+                    if f(&mut n) == 0 {
+                        n.min(16)
+                    } else {
+                        1
+                    }
                 }
                 None => 1,
             };
@@ -971,9 +917,7 @@ impl NvmlReader {
                 };
                 let mut util = NvmlUtilization { gpu: 0, memory: 0 };
                 let usage_pct = match self.get_util {
-                    Some(f) if f(dev.handle, &mut util) == 0 => {
-                        (util.gpu as f32).clamp(0.0, 100.0)
-                    }
+                    Some(f) if f(dev.handle, &mut util) == 0 => (util.gpu as f32).clamp(0.0, 100.0),
                     _ => 0.0,
                 };
                 let mut mw = 0u32;
@@ -1027,21 +971,8 @@ impl Drop for NvmlReader {
 }
 
 // ---------------------------------------------------------------------------
-// PawnIO optional dynamic loader (uses user-installed PawnIOLib.dll + module)
+// PawnIO optional dynamic loader (strictly %ProgramFiles%\PawnIO)
 // ---------------------------------------------------------------------------
-
-type PawnOpenFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-type PawnLoadFn = unsafe extern "system" fn(*mut c_void, *const u8, usize) -> i32;
-type PawnExecFn = unsafe extern "system" fn(
-    *mut c_void,
-    *const c_char,
-    *const u64,
-    usize,
-    *mut u64,
-    usize,
-    *mut usize,
-) -> i32;
-type PawnCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum CpuVendor {
@@ -1072,27 +1003,6 @@ fn detect_cpu_vendor() -> CpuVendor {
     }
 }
 
-fn find_pawnio_module(name: &str) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(p) = exe.parent() {
-            dirs.push(p.join("pawnio"));
-        }
-    }
-    if let Ok(pd) = std::env::var("ProgramData") {
-        dirs.push(PathBuf::from(pd).join("deeprust").join("pawnio"));
-    }
-    if let Ok(ad) = std::env::var("APPDATA") {
-        dirs.push(PathBuf::from(ad).join("DeepRust").join("pawnio"));
-    }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        let base = PathBuf::from(pf).join("PawnIO");
-        dirs.push(base.join("modules"));
-        dirs.push(base);
-    }
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
-}
-
 struct PawnIoReader {
     lib: *mut c_void,
     handle: *mut c_void,
@@ -1105,8 +1015,6 @@ struct PawnIoReader {
     prev_energy: u32,
     prev_time: Option<Instant>,
 }
-
-const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 
 impl PawnIoReader {
     fn new() -> (Option<Self>, bool) {
@@ -1126,22 +1034,8 @@ impl PawnIoReader {
             return (None, false);
         }
 
-        let dll_candidates = [
-            std::env::var("ProgramFiles")
-                .ok()
-                .map(|pf| format!(r"{pf}\PawnIO\PawnIOLib.dll")),
-            Some("PawnIOLib.dll".to_string()),
-        ];
-
         unsafe {
-            let mut lib: *mut c_void = ptr::null_mut();
-            for cand in dll_candidates.into_iter().flatten() {
-                let h = load_lib(&cand);
-                if !h.is_null() {
-                    lib = h;
-                    break;
-                }
-            }
+            let lib = load_pawnio_lib();
             if lib.is_null() {
                 return (None, false);
             }
@@ -1159,7 +1053,7 @@ impl PawnIoReader {
             let hr = open(&mut handle);
             if hr != 0 || handle.is_null() {
                 FreeLibrary(lib);
-                return (None, hr == E_ACCESSDENIED);
+                return (None, hr == crate::win_util::E_ACCESSDENIED);
             }
             if load(handle, blob.as_ptr(), blob.len()) != 0 {
                 let _ = close(handle);
@@ -1244,7 +1138,10 @@ impl PawnIoReader {
         unsafe {
             match self.vendor {
                 CpuVendor::Amd => {
-                    let _guard = ScopedMutex::lock(self.pci_mutex, 50);
+                    let guard = ScopedMutex::lock(self.pci_mutex, 50);
+                    if !guard.is_acquired() {
+                        return 0.0;
+                    }
                     let Some(val) = self.exec1(b"ioctl_read_smn\0", 0x0005_9800) else {
                         return 0.0;
                     };
@@ -1288,6 +1185,7 @@ impl PawnIoReader {
         };
         let cur = (raw & 0xFFFF_FFFF) as u32;
         let now = Instant::now();
+        let mut update_baseline = true;
         let watts = if let Some(prev_t) = self.prev_time {
             let dt = now.duration_since(prev_t).as_secs_f64();
             if dt > 0.05 {
@@ -1299,13 +1197,16 @@ impl PawnIoReader {
                     0.0
                 }
             } else {
+                update_baseline = false;
                 0.0
             }
         } else {
             0.0
         };
-        self.prev_energy = cur;
-        self.prev_time = Some(now);
+        if update_baseline {
+            self.prev_energy = cur;
+            self.prev_time = Some(now);
+        }
         watts
     }
 }
@@ -1327,253 +1228,44 @@ impl Drop for PawnIoReader {
 }
 
 // ---------------------------------------------------------------------------
-// PawnIO LpcIO reader (read-only Nuvoton NCT677x/679x motherboard fan RPMs)
+// PawnIO LpcIO reader (shares handle + Global\Access_ISABUS.HTP.Method mutex)
 // ---------------------------------------------------------------------------
 
 struct LpcIoReader {
-    lib: *mut c_void,
-    handle: *mut c_void,
-    isa_mutex: *mut c_void,
-    exec: PawnExecFn,
-    close: PawnCloseFn,
-    hwm_base: u16,
-    fan_count: usize,
-    last_good: [u32; 7],
-    miss_count: [u8; 7],
+    lpc: Arc<SharedLpcIo>,
+    last_good: [u32; crate::win_util::MAX_NUVOTON_FANS],
+    miss_count: [u8; crate::win_util::MAX_NUVOTON_FANS],
 }
 
 impl LpcIoReader {
     fn new() -> Option<Self> {
-        let mod_path = find_pawnio_module("LpcIO.bin")?;
-        let blob = fs::read(&mod_path).ok()?;
-        if blob.is_empty() {
-            return None;
-        }
-        let dll_candidates = [
-            std::env::var("ProgramFiles")
-                .ok()
-                .map(|pf| format!(r"{pf}\PawnIO\PawnIOLib.dll")),
-            Some("PawnIOLib.dll".to_string()),
-        ];
-
-        unsafe {
-            let mut lib: *mut c_void = ptr::null_mut();
-            for cand in dll_candidates.into_iter().flatten() {
-                let h = load_lib(&cand);
-                if !h.is_null() {
-                    lib = h;
-                    break;
-                }
-            }
-            if lib.is_null() {
-                return None;
-            }
-            let (Some(open), Some(load), Some(exec), Some(close)) = (
-                load_sym::<PawnOpenFn>(lib, b"pawnio_open\0"),
-                load_sym::<PawnLoadFn>(lib, b"pawnio_load\0"),
-                load_sym::<PawnExecFn>(lib, b"pawnio_execute\0"),
-                load_sym::<PawnCloseFn>(lib, b"pawnio_close\0"),
-            ) else {
-                FreeLibrary(lib);
-                return None;
-            };
-
-            let mut handle: *mut c_void = ptr::null_mut();
-            if open(&mut handle) != 0 || handle.is_null() {
-                FreeLibrary(lib);
-                return None;
-            }
-            if load(handle, blob.as_ptr(), blob.len()) != 0 {
-                let _ = close(handle);
-                FreeLibrary(lib);
-                return None;
-            }
-
-            let mtx_name = wide_z(r"Global\Access_ISABUS.HTP.Method");
-            let isa_mutex = CreateMutexW(ptr::null_mut(), 0, mtx_name.as_ptr());
-
-            let mut reader = Self {
-                lib,
-                handle,
-                isa_mutex,
-                exec,
-                close,
-                hwm_base: 0,
-                fan_count: 0,
-                last_good: [0; 7],
-                miss_count: [0; 7],
-            };
-
-            let found = {
-                let _guard = ScopedMutex::lock(reader.isa_mutex, 150);
-                reader.probe_nuvoton()
-            };
-            if found {
-                Some(reader)
-            } else {
-                None
-            }
-        }
-    }
-
-    unsafe fn exec_n(&self, fn_name: &[u8], args: &[u64], want_out: bool) -> Option<u64> {
-        let mut out = 0u64;
-        let mut ret = 0usize;
-        let in_ptr = if args.is_empty() {
-            ptr::null()
-        } else {
-            args.as_ptr()
-        };
-        let out_ptr = if want_out { &mut out } else { ptr::null_mut() };
-        let rc = (self.exec)(
-            self.handle,
-            fn_name.as_ptr() as *const c_char,
-            in_ptr,
-            args.len(),
-            out_ptr,
-            usize::from(want_out),
-            &mut ret,
-        );
-        if rc == 0 {
-            Some(out)
-        } else {
-            None
-        }
-    }
-
-    unsafe fn pio_inb(&self, port: u16) -> Option<u8> {
-        self.exec_n(b"ioctl_pio_inb\0", &[port as u64], true)
-            .map(|v| (v & 0xFF) as u8)
-    }
-
-    unsafe fn pio_outb(&self, port: u16, val: u8) {
-        let _ = self.exec_n(b"ioctl_pio_outb\0", &[port as u64, val as u64], false);
-    }
-
-    unsafe fn sio_inb(&self, reg: u8) -> Option<u8> {
-        self.exec_n(b"ioctl_superio_inb\0", &[reg as u64], true)
-            .map(|v| (v & 0xFF) as u8)
-    }
-
-    unsafe fn sio_outb(&self, reg: u8, val: u8) {
-        let _ = self.exec_n(b"ioctl_superio_outb\0", &[reg as u64, val as u64], false);
-    }
-
-    unsafe fn probe_nuvoton(&mut self) -> bool {
-        for (slot, port) in [(0u64, 0x2Eu16), (1u64, 0x4Eu16)] {
-            if self.exec_n(b"ioctl_select_slot\0", &[slot], false).is_none() {
-                continue;
-            }
-            // Nuvoton/Winbond extended function entry sequence.
-            self.pio_outb(port, 0x87);
-            self.pio_outb(port, 0x87);
-            let hi = self.sio_inb(0x20).unwrap_or(0);
-            let lo = self.sio_inb(0x21).unwrap_or(0);
-            let supported = matches!(
-                hi,
-                0xC3 | 0xC5 | 0xC8 | 0xC9 | 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8
-            );
-            if supported
-                && lo != 0xFF
-                && self.exec_n(b"ioctl_find_bars\0", &[], false).is_some()
-            {
-                self.sio_outb(0x07, 0x0B); // LDN 0x0B = Hardware Monitor
-                let b_hi = self.sio_inb(0x60).unwrap_or(0) as u16;
-                let b_lo = self.sio_inb(0x61).unwrap_or(0) as u16;
-                let bar = ((b_hi << 8) | b_lo) & 0xFFF8;
-                self.pio_outb(port, 0xAA);
-                if bar >= 0x100 {
-                    self.hwm_base = bar;
-                    self.fan_count = if matches!(hi, 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8) {
-                        7
-                    } else {
-                        5
-                    };
-                    return true;
-                }
-                continue;
-            }
-            self.pio_outb(port, 0xAA);
-        }
-        false
+        let lpc = SharedLpcIo::open_shared().ok()?;
+        Some(Self {
+            lpc,
+            last_good: [0; crate::win_util::MAX_NUVOTON_FANS],
+            miss_count: [0; crate::win_util::MAX_NUVOTON_FANS],
+        })
     }
 
     fn read_fans(&mut self) -> Vec<FanReading> {
         let mut out = Vec::new();
-        if self.hwm_base < 0x100 || self.fan_count == 0 {
+        let Some(rpms) = self
+            .lpc
+            .read_rpms(80, &mut self.last_good, &mut self.miss_count)
+        else {
             return out;
-        }
-        unsafe {
-            let _guard = ScopedMutex::lock(self.isa_mutex, 80);
-            let addr = self.hwm_base + 5;
-            let data = self.hwm_base + 6;
-            self.pio_outb(addr, 0x4E);
-            let old_bank = self.pio_inb(data);
-            self.pio_outb(addr, 0x4E);
-            self.pio_outb(data, 4);
-
-            for i in 0..self.fan_count {
-                let reg_hi = 0xC0 + (i as u8) * 2;
-                let reg_lo = reg_hi + 1;
-                self.pio_outb(addr, reg_hi);
-                let hi = self.pio_inb(data);
-                self.pio_outb(addr, reg_lo);
-                let lo = self.pio_inb(data);
-
-                let rpm = match (hi, lo) {
-                    (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
-                        self.miss_count[i] = self.miss_count[i].saturating_add(1);
-                        if self.miss_count[i] <= 2 {
-                            self.last_good[i]
-                        } else {
-                            0
-                        }
-                    }
-                    (Some(h), Some(l)) => {
-                        let raw = ((h as u32) << 8) | (l as u32);
-                        if (1..=15_000).contains(&raw) {
-                            self.last_good[i] = raw;
-                            self.miss_count[i] = 0;
-                            raw
-                        } else {
-                            self.last_good[i] = 0;
-                            self.miss_count[i] = 0;
-                            0
-                        }
-                    }
-                };
-                if rpm > 0 {
-                    let ch = i + 1;
-                    out.push(FanReading {
-                        id: format!("lpcio/fan{ch}"),
-                        label: format!("Fan #{ch}"),
-                        rpm,
-                    });
-                }
-            }
-
-            if let Some(b) = old_bank {
-                self.pio_outb(addr, 0x4E);
-                self.pio_outb(data, b);
+        };
+        for (i, &rpm) in rpms.iter().enumerate().take(self.lpc.fan_count) {
+            if rpm > 0 {
+                let ch = i + 1;
+                out.push(FanReading {
+                    id: format!("lpcio/fan{ch}"),
+                    label: format!("Fan #{ch}"),
+                    rpm,
+                });
             }
         }
         out
-    }
-}
-
-impl Drop for LpcIoReader {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.isa_mutex.is_null() {
-                CloseHandle(self.isa_mutex as isize);
-            }
-            if !self.handle.is_null() {
-                let _ = (self.close)(self.handle);
-            }
-            if !self.lib.is_null() {
-                FreeLibrary(self.lib);
-            }
-        }
     }
 }
 
@@ -1622,9 +1314,74 @@ struct HwInfoEntry {
     value_avg: f64,
 }
 
-fn cstr_trim(bytes: &[u8]) -> &str {
+fn cstr_trim(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end]).unwrap_or("").trim()
+    let slice = &bytes[..end];
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => slice
+            .iter()
+            .map(|&b| char::from(b))
+            .collect::<String>()
+            .trim()
+            .to_string(),
+    }
+}
+
+fn classify_hwinfo_sensor(parent_lc: &str) -> (bool, bool, bool) {
+    let has_arc_word = parent_lc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "arc");
+    let is_gpu = parent_lc.contains("gpu")
+        || parent_lc.contains("radeon")
+        || parent_lc.contains("geforce")
+        || parent_lc.contains("nvidia")
+        || parent_lc.contains("rtx")
+        || parent_lc.contains("gtx")
+        || parent_lc.contains("quadro")
+        || parent_lc.contains("intel arc")
+        || parent_lc.contains("uhd")
+        || parent_lc.contains("iris")
+        || has_arc_word;
+    let is_cpu = !is_gpu
+        && (parent_lc.contains("cpu")
+            || parent_lc.contains("ryzen")
+            || parent_lc.contains("intel"));
+    let is_psu = !is_gpu
+        && !is_cpu
+        && (parent_lc.contains("psu")
+            || (parent_lc.contains("corsair")
+                && (parent_lc.contains("ax")
+                    || parent_lc.contains("hx")
+                    || parent_lc.contains("rm"))));
+    (is_cpu, is_gpu, is_psu)
+}
+
+fn merge_hwinfo_fans(fans: &mut Vec<FanReading>, hw_fans: Vec<FanReading>) {
+    for f in hw_fans {
+        let label_lc = f.label.trim().to_ascii_lowercase();
+        let is_gpu_fan = label_lc.contains("gpu");
+        if f.rpm == 0
+            && is_gpu_fan
+            && fans.iter().any(|existing| {
+                existing.id == "adlx/gpu_fan" || existing.label.to_ascii_lowercase().contains("gpu")
+            })
+        {
+            continue;
+        }
+        if let Some(existing) = fans.iter_mut().find(|e| {
+            e.id == f.id || (!label_lc.is_empty() && e.label.to_ascii_lowercase() == label_lc)
+        }) {
+            if existing.rpm == 0 && f.rpm > 0 {
+                existing.rpm = f.rpm;
+            }
+            continue;
+        }
+        if f.rpm == 0 && fans.iter().any(|e| e.id == "adlx/gpu_fan" && is_gpu_fan) {
+            continue;
+        }
+        fans.push(f);
+    }
 }
 
 #[derive(Default)]
@@ -1656,10 +1413,26 @@ fn read_hwinfo_sm2() -> Option<HwInfoSample> {
 
         let mtx_name = wide_z(r"Global\HWiNFO_SM2_MUTEX");
         let mtx = OpenMutexW(SYNCHRONIZE, 0, mtx_name.as_ptr());
-        let _guard = ScopedMutex::lock(mtx, 50);
+        if mtx.is_null() {
+            UnmapViewOfFile(view);
+            CloseHandle(mapping as isize);
+            return None;
+        }
+        let guard = ScopedMutex::lock(mtx, 50);
+        if !guard.is_acquired() {
+            CloseHandle(mtx as isize);
+            UnmapViewOfFile(view);
+            CloseHandle(mapping as isize);
+            return None;
+        }
 
         let mut mbi = MaybeUninit::<MemoryBasicInformation>::zeroed();
-        let region_len = if VirtualQuery(view, mbi.as_mut_ptr(), mem::size_of::<MemoryBasicInformation>()) != 0 {
+        let region_len = if VirtualQuery(
+            view,
+            mbi.as_mut_ptr(),
+            mem::size_of::<MemoryBasicInformation>(),
+        ) != 0
+        {
             mbi.assume_init().region_size
         } else {
             0
@@ -1667,10 +1440,8 @@ fn read_hwinfo_sm2() -> Option<HwInfoSample> {
 
         let result = parse_hwinfo_view(view as *const u8, region_len);
 
-        drop(_guard);
-        if !mtx.is_null() {
-            CloseHandle(mtx as isize);
-        }
+        drop(guard);
+        CloseHandle(mtx as isize);
         UnmapViewOfFile(view);
         CloseHandle(mapping as isize);
         result
@@ -1727,11 +1498,7 @@ unsafe fn parse_hwinfo_view(base: *const u8, region_len: usize) -> Option<HwInfo
             .get(e.sensor_index as usize)
             .map(String::as_str)
             .unwrap_or("");
-        let is_cpu = parent.contains("cpu") || parent.contains("ryzen") || parent.contains("intel");
-        let is_gpu = parent.contains("gpu") || parent.contains("radeon") || parent.contains("geforce") || parent.contains("rtx");
-        let is_psu = parent.contains("psu")
-            || (parent.contains("corsair")
-                && (parent.contains("ax") || parent.contains("hx") || parent.contains("rm")));
+        let (is_cpu, is_gpu, is_psu) = classify_hwinfo_sensor(parent);
 
         match e.sensor_type {
             1 => {
@@ -1751,7 +1518,13 @@ unsafe fn parse_hwinfo_view(base: *const u8, region_len: usize) -> Option<HwInfo
                         cpu_temp_prio = prio;
                     }
                 } else if is_gpu && !parent.contains("radeon(tm) graphics") {
-                    let prio = if orig_lc == "gpu temperature" { 2 } else if orig_lc.contains("gpu hot spot") { 1 } else { 0 };
+                    let prio = if orig_lc == "gpu temperature" {
+                        2
+                    } else if orig_lc.contains("gpu hot spot") {
+                        1
+                    } else {
+                        0
+                    };
                     if prio > gpu_temp_prio && val > 0.0 && val < 150.0 {
                         out.gpu_temp_c = val;
                         gpu_temp_prio = prio;
@@ -1837,12 +1610,15 @@ unsafe fn parse_hwinfo_view(base: *const u8, region_len: usize) -> Option<HwInfo
 }
 
 // ---------------------------------------------------------------------------
-// Network I/O via dynamically loaded `iphlpapi.dll` `GetIfTable`
+// Network I/O via dynamically loaded `iphlpapi.dll` (`GetIfTable2` / `GetIfTable`)
 // ---------------------------------------------------------------------------
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_TYPE_TUNNEL: u32 = 131;
+const IF_OPER_STATUS_UP_MIB2: i32 = 1;
 const IF_OPER_STATUS_CONNECTED: u32 = 4;
 const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+const IF_FLAG_FILTER_INTERFACE: u8 = 0x02;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 #[repr(C)]
@@ -1874,29 +1650,96 @@ struct MibIfRow {
     b_descr: [u8; 256],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MibIfRow2 {
+    interface_luid: u64,
+    interface_index: u32,
+    interface_guid: [u8; 16],
+    alias: [u16; 257],
+    description: [u16; 257],
+    physical_address_length: u32,
+    physical_address: [u8; 32],
+    permanent_physical_address: [u8; 32],
+    mtu: u32,
+    if_type: u32,
+    tunnel_type: i32,
+    media_type: i32,
+    physical_medium_type: i32,
+    access_type: i32,
+    direction_type: i32,
+    interface_and_oper_status_flags: u8,
+    oper_status: i32,
+    admin_status: i32,
+    media_connect_state: i32,
+    network_guid: [u8; 16],
+    connection_type: i32,
+    transmit_link_speed: u64,
+    receive_link_speed: u64,
+    in_octets: u64,
+    in_ucast_pkts: u64,
+    in_nucast_pkts: u64,
+    in_discards: u64,
+    in_errors: u64,
+    in_unknown_protos: u64,
+    in_ucast_octets: u64,
+    in_multicast_octets: u64,
+    in_broadcast_octets: u64,
+    out_octets: u64,
+    out_ucast_pkts: u64,
+    out_nucast_pkts: u64,
+    out_discards: u64,
+    out_errors: u64,
+    out_ucast_octets: u64,
+    out_multicast_octets: u64,
+    out_broadcast_octets: u64,
+    out_qlen: u64,
+}
+
+#[repr(C)]
+struct MibIfTable2 {
+    num_entries: u32,
+    table: [MibIfRow2; 1],
+}
+
 type GetIfTableFn = unsafe extern "system" fn(*mut c_void, *mut u32, i32) -> u32;
+type GetIfTable2Fn = unsafe extern "system" fn(*mut *mut MibIfTable2) -> u32;
+type FreeMibTableFn = unsafe extern "system" fn(*mut c_void);
+type NetIfCounters = (u64, u64, u64);
+type NetSampleResult = (Vec<NetIfCounters>, u64, u64);
 
 struct NetIoReader {
     lib: *mut c_void,
-    get_if_table: GetIfTableFn,
+    get_if_table2: Option<GetIfTable2Fn>,
+    free_mib_table: Option<FreeMibTableFn>,
+    get_if_table: Option<GetIfTableFn>,
     buf: Vec<u8>,
-    prev_ifaces: Vec<(u32, u32, u32)>,
+    prev_ifaces: Vec<NetIfCounters>,
     prev_time: Option<Instant>,
 }
 
 impl NetIoReader {
     fn new() -> Option<Self> {
         unsafe {
-            let lib = load_lib("iphlpapi.dll");
+            let lib = load_system_lib("iphlpapi.dll");
             if lib.is_null() {
                 return None;
             }
-            let Some(get_if_table) = load_sym::<GetIfTableFn>(lib, b"GetIfTable\0") else {
+            let get_if_table2 = load_sym::<GetIfTable2Fn>(lib, b"GetIfTable2\0");
+            let free_mib_table = load_sym::<FreeMibTableFn>(lib, b"FreeMibTable\0");
+            let (get_if_table2, free_mib_table) = match (get_if_table2, free_mib_table) {
+                (Some(g), Some(f)) => (Some(g), Some(f)),
+                _ => (None, None),
+            };
+            let get_if_table = load_sym::<GetIfTableFn>(lib, b"GetIfTable\0");
+            if get_if_table2.is_none() && get_if_table.is_none() {
                 FreeLibrary(lib);
                 return None;
-            };
+            }
             let mut reader = Self {
                 lib,
+                get_if_table2,
+                free_mib_table,
                 get_if_table,
                 buf: vec![0u8; 4096],
                 prev_ifaces: Vec::new(),
@@ -1909,21 +1752,97 @@ impl NetIoReader {
     }
 
     fn sample(&mut self) -> (f32, f32) {
+        let sampled =
+            if let (Some(get2), Some(free_tbl)) = (self.get_if_table2, self.free_mib_table) {
+                self.sample_v2(get2, free_tbl)
+            } else if let Some(get1) = self.get_if_table {
+                self.sample_v1(get1)
+            } else {
+                None
+            };
+        let Some((cur_ifaces, rx_delta, tx_delta)) = sampled else {
+            return (0.0, 0.0);
+        };
+
+        let now = Instant::now();
+        let mut update_baseline = true;
+        let rates = if let Some(prev_t) = self.prev_time {
+            let dt = now.duration_since(prev_t).as_secs_f32();
+            if dt > 0.05 {
+                let up_kb_s = (tx_delta as f32) / 1024.0 / dt;
+                let down_kb_s = (rx_delta as f32) / 1024.0 / dt;
+                (up_kb_s, down_kb_s)
+            } else {
+                update_baseline = false;
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        if update_baseline {
+            self.prev_ifaces = cur_ifaces;
+            self.prev_time = Some(now);
+        }
+        rates
+    }
+
+    fn sample_v2(
+        &self,
+        get_if_table2: GetIfTable2Fn,
+        free_mib_table: FreeMibTableFn,
+    ) -> Option<NetSampleResult> {
+        unsafe {
+            let mut table_ptr: *mut MibIfTable2 = ptr::null_mut();
+            if get_if_table2(&mut table_ptr) != 0 || table_ptr.is_null() {
+                return None;
+            }
+            let count = ((*table_ptr).num_entries as usize).min(4096);
+            let rows_ptr = (*table_ptr).table.as_ptr();
+            let mut cur_ifaces = Vec::with_capacity(count);
+            let mut rx_delta = 0u64;
+            let mut tx_delta = 0u64;
+
+            for i in 0..count {
+                let row = ptr::read_unaligned(rows_ptr.add(i));
+                if row.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+                    || row.if_type == IF_TYPE_TUNNEL
+                    || (row.interface_and_oper_status_flags & IF_FLAG_FILTER_INTERFACE) != 0
+                    || row.oper_status != IF_OPER_STATUS_UP_MIB2
+                {
+                    continue;
+                }
+                if let Some(&(_, prev_in, prev_out)) = self
+                    .prev_ifaces
+                    .iter()
+                    .find(|(luid, _, _)| *luid == row.interface_luid)
+                {
+                    rx_delta = rx_delta.saturating_add(row.in_octets.wrapping_sub(prev_in));
+                    tx_delta = tx_delta.saturating_add(row.out_octets.wrapping_sub(prev_out));
+                }
+                cur_ifaces.push((row.interface_luid, row.in_octets, row.out_octets));
+            }
+            free_mib_table(table_ptr.cast::<c_void>());
+            Some((cur_ifaces, rx_delta, tx_delta))
+        }
+    }
+
+    fn sample_v1(&mut self, get_if_table: GetIfTableFn) -> Option<NetSampleResult> {
         let mut size = self.buf.len() as u32;
-        let rc = unsafe { (self.get_if_table)(self.buf.as_mut_ptr().cast(), &mut size, 0) };
+        let rc = unsafe { get_if_table(self.buf.as_mut_ptr().cast(), &mut size, 0) };
         let rc = if rc == ERROR_INSUFFICIENT_BUFFER && size > 4 && size <= 16 * 1024 * 1024 {
             self.buf.resize(size as usize, 0);
-            unsafe { (self.get_if_table)(self.buf.as_mut_ptr().cast(), &mut size, 0) }
+            unsafe { get_if_table(self.buf.as_mut_ptr().cast(), &mut size, 0) }
         } else {
             rc
         };
         if rc != 0 || self.buf.len() < 4 {
-            return (0.0, 0.0);
+            return None;
         }
-        let count = u32::from_ne_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let count =
+            u32::from_ne_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
         let row_size = mem::size_of::<MibIfRow>();
         if count > 4096 || 4usize.saturating_add(count.saturating_mul(row_size)) > self.buf.len() {
-            return (0.0, 0.0);
+            return None;
         }
 
         let mut cur_ifaces = Vec::with_capacity(count);
@@ -1934,7 +1853,7 @@ impl NetIoReader {
             let row = unsafe {
                 ptr::read_unaligned(self.buf.as_ptr().add(4 + i * row_size).cast::<MibIfRow>())
             };
-            if row.dw_type == IF_TYPE_SOFTWARE_LOOPBACK {
+            if row.dw_type == IF_TYPE_SOFTWARE_LOOPBACK || row.dw_type == IF_TYPE_TUNNEL {
                 continue;
             }
             if row.dw_oper_status != IF_OPER_STATUS_OPERATIONAL
@@ -1942,31 +1861,22 @@ impl NetIoReader {
             {
                 continue;
             }
+            let key = u64::from(row.dw_index);
             if let Some(&(_, prev_in, prev_out)) =
-                self.prev_ifaces.iter().find(|(idx, _, _)| *idx == row.dw_index)
+                self.prev_ifaces.iter().find(|(idx, _, _)| *idx == key)
             {
-                rx_delta = rx_delta.saturating_add(u64::from(row.dw_in_octets.wrapping_sub(prev_in)));
-                tx_delta = tx_delta.saturating_add(u64::from(row.dw_out_octets.wrapping_sub(prev_out)));
+                rx_delta = rx_delta
+                    .saturating_add(u64::from(row.dw_in_octets.wrapping_sub(prev_in as u32)));
+                tx_delta = tx_delta
+                    .saturating_add(u64::from(row.dw_out_octets.wrapping_sub(prev_out as u32)));
             }
-            cur_ifaces.push((row.dw_index, row.dw_in_octets, row.dw_out_octets));
+            cur_ifaces.push((
+                key,
+                u64::from(row.dw_in_octets),
+                u64::from(row.dw_out_octets),
+            ));
         }
-
-        let now = Instant::now();
-        let rates = if let Some(prev_t) = self.prev_time {
-            let dt = now.duration_since(prev_t).as_secs_f32();
-            if dt > 0.05 {
-                let up_kb_s = (tx_delta as f32) / 1024.0 / dt;
-                let down_kb_s = (rx_delta as f32) / 1024.0 / dt;
-                (up_kb_s, down_kb_s)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
-        self.prev_ifaces = cur_ifaces;
-        self.prev_time = Some(now);
-        rates
+        Some((cur_ifaces, rx_delta, tx_delta))
     }
 }
 
@@ -2011,7 +1921,7 @@ impl WindowsCollector {
             .unwrap_or(1);
         let cpu_name = read_cpu_name();
         let ram_speed_mhz = read_ram_speed_mhz();
-        let fallback_gpu_names = enum_fallback_gpu_names();
+        let fallback_gpu_names = enum_gpu_names();
         let adlx = AdlxReader::new();
         let has_discrete_amd = adlx.as_ref().is_some_and(|a| a.is_discrete);
         let nvml = if has_discrete_amd {
@@ -2109,35 +2019,33 @@ impl WindowsCollector {
 
         if let Some(ref adlx) = self.adlx {
             let (adlx_gpus, primary_idx) = adlx.sample_all();
-            if !adlx_gpus.is_empty() {
-                if let Some(primary) = adlx_gpus.get(primary_idx).or_else(|| adlx_gpus.first()) {
-                    gpu_temp_c = primary.temp_c;
-                    gpu_usage_pct = primary.usage_pct;
-                    gpu_power_w = primary.power_w;
-                    gpu_clock_mhz = primary.clock_mhz;
-                    gpu_vram_used_mb = primary.vram_used_mb;
-                    gpu_vram_total_mb = primary.vram_total_mb;
-                    if primary.fan_rpm > 0 {
-                        fans.push(FanReading {
-                            id: "adlx/gpu_fan".to_string(),
-                            label: "GPU Fan".to_string(),
-                            rpm: primary.fan_rpm,
-                        });
-                    }
+            if let Some(primary) = adlx_gpus.get(primary_idx).or_else(|| adlx_gpus.first()) {
+                if primary.fan_rpm > 0 {
+                    fans.push(FanReading {
+                        id: "adlx/gpu_fan".to_string(),
+                        label: "GPU Fan".to_string(),
+                        rpm: primary.fan_rpm,
+                    });
                 }
-                gpus = adlx_gpus;
             }
-        } else if let Some(ref nvml) = self.nvml {
-            let nv_gpus = nvml.sample_all();
-            if let Some(primary) = nv_gpus.first() {
-                gpu_temp_c = primary.temp_c;
-                gpu_usage_pct = primary.usage_pct;
-                gpu_power_w = primary.power_w;
-                gpu_clock_mhz = primary.clock_mhz;
-                gpu_vram_used_mb = primary.vram_used_mb;
-                gpu_vram_total_mb = primary.vram_total_mb;
-            }
-            gpus = nv_gpus;
+            gpus.extend(adlx_gpus);
+        }
+        if let Some(ref nvml) = self.nvml {
+            gpus.extend(nvml.sample_all());
+        }
+
+        if let Some(primary) = gpus
+            .iter()
+            .find(|g| g.discrete && (g.temp_c > 0.0 || g.vram_total_mb > 0))
+            .or_else(|| gpus.iter().find(|g| g.discrete))
+            .or_else(|| gpus.first())
+        {
+            gpu_temp_c = primary.temp_c;
+            gpu_usage_pct = primary.usage_pct;
+            gpu_power_w = primary.power_w;
+            gpu_clock_mhz = primary.clock_mhz;
+            gpu_vram_used_mb = primary.vram_used_mb;
+            gpu_vram_total_mb = primary.vram_total_mb;
         }
 
         if gpus.is_empty() && !self.fallback_gpu_names.is_empty() {
@@ -2197,7 +2105,7 @@ impl WindowsCollector {
                 if hw.psu_fan_rpm > 0 {
                     psu_fan_rpm = hw.psu_fan_rpm;
                 }
-                fans.extend(hw.fans);
+                merge_hwinfo_fans(&mut fans, hw.fans);
             } else {
                 self.last_hwinfo_probe = Some(Instant::now());
             }
@@ -2267,8 +2175,11 @@ impl WindowsCollector {
     }
 
     fn read_cpu_usage(&mut self) -> f32 {
-        let (mut idle, mut kernel, mut user) =
-            (FileTime::default(), FileTime::default(), FileTime::default());
+        let (mut idle, mut kernel, mut user) = (
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        );
         let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
         if ok == 0 {
             return 0.0;
@@ -2287,8 +2198,7 @@ impl WindowsCollector {
 
     fn read_cpu_base_mhz(&mut self) -> f32 {
         const PROCESSOR_INFORMATION: u32 = 11;
-        let bytes =
-            (self.ppi_buf.len() * mem::size_of::<ProcessorPowerInformation>()) as u32;
+        let bytes = (self.ppi_buf.len() * mem::size_of::<ProcessorPowerInformation>()) as u32;
         let status = unsafe {
             CallNtPowerInformation(
                 PROCESSOR_INFORMATION,
@@ -2309,13 +2219,7 @@ impl WindowsCollector {
     }
 }
 
-fn source_label(
-    adlx: bool,
-    nvml: bool,
-    pawnio: bool,
-    hwinfo: bool,
-    pdh: bool,
-) -> &'static str {
+fn source_label(adlx: bool, nvml: bool, pawnio: bool, hwinfo: bool, pdh: bool) -> &'static str {
     match (adlx, nvml, pawnio, hwinfo) {
         (true, _, true, true) => "win32+adlx+pawnio+hwinfo",
         (true, _, true, false) => "win32+adlx+pawnio",
@@ -2352,109 +2256,6 @@ fn read_memory() -> (f32, u64, u64) {
     let used = st.ull_total_phys.saturating_sub(st.ull_avail_phys);
     let pct = ((used as f32) / (st.ull_total_phys as f32) * 100.0).clamp(0.0, 100.0);
     (pct, used / (1024 * 1024), st.ull_total_phys / (1024 * 1024))
-}
-
-fn read_cpu_name() -> String {
-    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
-    const KEY_READ: u32 = 0x0002_0019;
-    const REG_SZ: u32 = 1;
-    const REG_EXPAND_SZ: u32 = 2;
-    unsafe {
-        let mut key: isize = 0;
-        let sub = wide_z(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut key) != 0 {
-            return String::new();
-        }
-        let val_name = wide_z("ProcessorNameString");
-        let mut vtype = 0u32;
-        let mut len = 0u32;
-        let rc = RegQueryValueExW(
-            key,
-            val_name.as_ptr(),
-            ptr::null_mut(),
-            &mut vtype,
-            ptr::null_mut(),
-            &mut len,
-        );
-        if rc != 0 || len == 0 || (vtype != REG_SZ && vtype != REG_EXPAND_SZ) {
-            RegCloseKey(key);
-            return String::new();
-        }
-        let mut raw = vec![0u8; len as usize];
-        let rc2 = RegQueryValueExW(
-            key,
-            val_name.as_ptr(),
-            ptr::null_mut(),
-            &mut vtype,
-            raw.as_mut_ptr(),
-            &mut len,
-        );
-        RegCloseKey(key);
-        if rc2 != 0 {
-            return String::new();
-        }
-        let u16_len = (len as usize) / 2;
-        let w: Vec<u16> = raw[..u16_len * 2]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
-            .collect();
-        let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-        String::from_utf16_lossy(&w[..end]).trim().to_string()
-    }
-}
-
-fn read_ram_speed_mhz() -> u32 {
-    const RSMB_PROVIDER: u32 = 0x5253_4D42; // 'RSMB'
-    unsafe {
-        let needed = GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr::null_mut(), 0);
-        if !(8..=16 * 1024 * 1024).contains(&needed) {
-            return 0;
-        }
-        let mut buf = vec![0u8; needed as usize];
-        let got = GetSystemFirmwareTable(RSMB_PROVIDER, 0, buf.as_mut_ptr().cast(), needed);
-        if got < 8 || got as usize > buf.len() {
-            return 0;
-        }
-        buf.truncate(got as usize);
-        let table = crate::sysinfo::strip_windows_smbios_header(&buf);
-        crate::sysinfo::smbios_ram_speed_mhz(table)
-    }
-}
-
-fn enum_fallback_gpu_names() -> Vec<String> {
-    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
-    let mut names: Vec<String> = Vec::new();
-    unsafe {
-        let mut idx = 0u32;
-        loop {
-            let mut dd: DisplayDeviceW = mem::zeroed();
-            dd.cb = mem::size_of::<DisplayDeviceW>() as u32;
-            if EnumDisplayDevicesW(ptr::null(), idx, &mut dd, 0) == 0 {
-                break;
-            }
-            idx += 1;
-            if (dd.state_flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
-                continue;
-            }
-            let end = dd
-                .device_string
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.device_string.len());
-            let name = String::from_utf16_lossy(&dd.device_string[..end])
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            if !names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
-                names.push(name);
-            }
-        }
-    }
-    names
 }
 
 fn read_logical_disks() -> Vec<DiskReading> {
@@ -2511,10 +2312,112 @@ mod tests {
     }
 
     #[test]
+    fn mib_if_row2_layout_matches_windows_sdk() {
+        assert_eq!(mem::size_of::<MibIfRow2>(), 1352);
+        assert_eq!(mem::align_of::<MibIfRow2>(), 8);
+        assert_eq!(mem::offset_of!(MibIfRow2, oper_status), 1156);
+        assert_eq!(mem::offset_of!(MibIfRow2, in_octets), 1208);
+        assert_eq!(mem::offset_of!(MibIfRow2, out_octets), 1280);
+    }
+
+    #[test]
+    fn hwinfo_classifies_intel_arc_and_nvidia_as_gpu_not_cpu() {
+        assert_eq!(
+            classify_hwinfo_sensor("intel(r) arc(tm) a770 graphics"),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("intel uhd graphics 770"),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("intel iris xe graphics"),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("nvidia geforce gtx 1080 ti"),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("nvidia quadro rtx 4000"),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("intel core i7-14700k"),
+            (true, false, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("amd ryzen 5 7600x3d"),
+            (true, false, false)
+        );
+        assert_eq!(
+            classify_hwinfo_sensor("corsair hx1000i psu"),
+            (false, false, true)
+        );
+    }
+
+    #[test]
+    fn hwinfo_cstr_trim_falls_back_to_latin1() {
+        assert_eq!(cstr_trim(b"CPU Temp (\xB0C)\0ignored"), "CPU Temp (°C)");
+        assert_eq!(cstr_trim(b"  Fan #1 \0"), "Fan #1");
+    }
+
+    #[test]
+    fn hwinfo_fan_merge_deduplicates_gpu_and_zero_rpm() {
+        let mut fans = vec![FanReading {
+            id: "adlx/gpu_fan".to_string(),
+            label: "GPU Fan".to_string(),
+            rpm: 1200,
+        }];
+        merge_hwinfo_fans(
+            &mut fans,
+            vec![
+                FanReading {
+                    id: "hwinfo/GPU Fan".to_string(),
+                    label: "GPU Fan".to_string(),
+                    rpm: 0,
+                },
+                FanReading {
+                    id: "hwinfo/GPU #1 Fan".to_string(),
+                    label: "GPU #1 Fan".to_string(),
+                    rpm: 0,
+                },
+                FanReading {
+                    id: "hwinfo/CPU".to_string(),
+                    label: "CPU".to_string(),
+                    rpm: 950,
+                },
+            ],
+        );
+        assert_eq!(fans.len(), 2);
+        assert_eq!(fans[0].rpm, 1200);
+        assert_eq!(fans[1].id, "hwinfo/CPU");
+    }
+
+    #[test]
+    fn parse_engtype_3d_luid_respects_bounds_and_parses_valid() {
+        // Non-NUL-terminated 512-element buffer must not read index 512.
+        let filled = [b'a' as u16; 512];
+        assert_eq!(unsafe { parse_engtype_3d_luid(filled.as_ptr()) }, None);
+
+        let valid = wide_z("pid_1234_luid_0x00000000_0x00012ABC_phys_0_eng_0_engtype_3D");
+        assert_eq!(
+            unsafe { parse_engtype_3d_luid(valid.as_ptr()) },
+            Some(0x0000_0000_0001_2ABC)
+        );
+        let copy_eng = wide_z("pid_1234_luid_0x00000000_0x00012ABC_phys_0_eng_0_engtype_Copy");
+        assert_eq!(unsafe { parse_engtype_3d_luid(copy_eng.as_ptr()) }, None);
+        assert_eq!(unsafe { parse_engtype_3d_luid(ptr::null()) }, None);
+    }
+
+    #[test]
     fn live_windows_helpers_do_not_panic() {
         let _ = read_cpu_name();
         let _ = read_ram_speed_mhz();
         let _ = read_logical_disks();
-        let _ = enum_fallback_gpu_names();
+        let _ = enum_gpu_names();
+        if let Some(mut net) = NetIoReader::new() {
+            let _ = net.sample();
+        }
     }
 }

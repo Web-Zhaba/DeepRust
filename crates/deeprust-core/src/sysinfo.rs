@@ -122,6 +122,46 @@ fn is_placeholder_string(s: &str) -> bool {
     )
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+fn format_motherboard_name(mfr: &str, product: &str) -> Option<String> {
+    let mfr = if is_placeholder_string(mfr) {
+        ""
+    } else {
+        mfr.trim()
+    };
+    let product = if is_placeholder_string(product) {
+        ""
+    } else {
+        product.trim()
+    };
+    if mfr.is_empty() && product.is_empty() {
+        return None;
+    }
+    if mfr.is_empty() {
+        return Some(product.to_string());
+    }
+    if product.is_empty() {
+        return Some(mfr.to_string());
+    }
+    let mfr_lc = mfr.to_ascii_lowercase();
+    let prod_lc = product.to_ascii_lowercase();
+    if prod_lc.starts_with(&mfr_lc) || prod_lc.contains(&mfr_lc) {
+        return Some(product.to_string());
+    }
+    let short_mfr = if mfr_lc.starts_with("asustek") {
+        "ASUS"
+    } else if mfr_lc.starts_with("micro-star") {
+        "MSI"
+    } else if mfr_lc.starts_with("gigabyte") {
+        "Gigabyte"
+    } else if mfr_lc.starts_with("asrock") {
+        "ASRock"
+    } else {
+        mfr
+    };
+    Some(format!("{short_mfr} {product}"))
+}
+
 fn smbios_string(strings: &[u8], index: u8) -> Option<String> {
     if index == 0 {
         return None;
@@ -161,22 +201,16 @@ fn iter_smbios_structures(table: &[u8]) -> Vec<(u8, &[u8], &[u8])> {
         let str_start = pos + slen;
         let mut cursor = str_start;
         // String table terminates with two consecutive NUL bytes.
-        let str_end = if cursor + 1 < table.len() && table[cursor] == 0 && table[cursor + 1] == 0 {
-            cursor += 2;
-            cursor
-        } else {
-            let mut found = None;
-            while cursor + 1 < table.len() {
-                if table[cursor] == 0 && table[cursor + 1] == 0 {
-                    found = Some(cursor + 2);
-                    break;
-                }
-                cursor += 1;
+        let mut found = None;
+        while cursor + 1 < table.len() {
+            if table[cursor] == 0 && table[cursor + 1] == 0 {
+                found = Some(cursor + 2);
+                break;
             }
-            match found {
-                Some(end) => end,
-                None => break,
-            }
+            cursor += 1;
+        }
+        let Some(str_end) = found else {
+            break;
         };
         let strings = &table[str_start..str_end];
         out.push((stype, formatted, strings));
@@ -196,32 +230,9 @@ pub fn parse_smbios_type2(table: &[u8]) -> Option<String> {
         }
         let mfr = smbios_string(strings, fmt[4]).unwrap_or_default();
         let product = smbios_string(strings, fmt[5]).unwrap_or_default();
-        if mfr.is_empty() && product.is_empty() {
-            continue;
+        if let Some(name) = format_motherboard_name(&mfr, &product) {
+            return Some(name);
         }
-        if mfr.is_empty() {
-            return Some(product);
-        }
-        if product.is_empty() {
-            return Some(mfr);
-        }
-        let mfr_lc = mfr.to_ascii_lowercase();
-        let prod_lc = product.to_ascii_lowercase();
-        if prod_lc.starts_with(&mfr_lc) || prod_lc.contains(&mfr_lc) {
-            return Some(product);
-        }
-        let short_mfr = if mfr_lc.starts_with("asustek") {
-            "ASUS"
-        } else if mfr_lc.starts_with("micro-star") {
-            "MSI"
-        } else if mfr_lc.starts_with("gigabyte") {
-            "Gigabyte"
-        } else if mfr_lc.starts_with("asrock") {
-            "ASRock"
-        } else {
-            mfr.as_str()
-        };
-        return Some(format!("{short_mfr} {product}"));
     }
     None
 }
@@ -276,6 +287,10 @@ pub fn parse_smbios_type17(table: &[u8]) -> Vec<MemoryModuleInfo> {
             let v = u16::from_le_bytes([fmt[0x15], fmt[0x16]]);
             if v == 0 || v == 0xFFFF {
                 0
+            } else if v == 0xFFFE && fmt.len() >= 0x58 {
+                u32::from_le_bytes([fmt[0x54], fmt[0x55], fmt[0x56], fmt[0x57]])
+            } else if v == 0xFFFE {
+                0
             } else {
                 u32::from(v)
             }
@@ -285,6 +300,10 @@ pub fn parse_smbios_type17(table: &[u8]) -> Vec<MemoryModuleInfo> {
         let configured_speed = if fmt.len() >= 0x22 {
             let v = u16::from_le_bytes([fmt[0x20], fmt[0x21]]);
             if v == 0 || v == 0xFFFF {
+                0
+            } else if v == 0xFFFE && fmt.len() >= 0x5C {
+                u32::from_le_bytes([fmt[0x58], fmt[0x59], fmt[0x5A], fmt[0x5B]])
+            } else if v == 0xFFFE {
                 0
             } else {
                 u32::from(v)
@@ -369,6 +388,39 @@ fn collapse_spaces(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_os_release_pretty_name(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("PRETTY_NAME=") else {
+            continue;
+        };
+        let val = rest.trim();
+        let unquoted = if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            inner.to_string()
+        } else {
+            val.to_string()
+        };
+        if !unquoted.is_empty() {
+            return Some(unquoted);
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Windows implementation
 // ---------------------------------------------------------------------------
@@ -376,31 +428,16 @@ fn collapse_spaces(s: &str) -> String {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::{
-        clean_disk_enum_name, parse_smbios_type17, parse_smbios_type2,
+        clean_disk_enum_name, format_motherboard_name, parse_smbios_type17, parse_smbios_type2,
         strip_windows_smbios_header, SystemSpecs,
     };
-    use std::ffi::c_void;
+    use crate::win_util::{
+        enum_gpu_names, read_cpu_name, read_smbios_raw, reg_read_dword, reg_read_string,
+        utf16_trimmed,
+    };
     use std::mem;
-    use std::ptr;
 
-    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
-    const KEY_READ: u32 = 0x0002_0019;
-    const REG_SZ: u32 = 1;
-    const REG_EXPAND_SZ: u32 = 2;
-    const REG_DWORD: u32 = 4;
-    const RSMB_PROVIDER: u32 = 0x5253_4D42; // 'RSMB'
-    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
     const COMPUTER_NAME_DNS_HOSTNAME: u32 = 1;
-
-    #[repr(C)]
-    struct DisplayDeviceW {
-        cb: u32,
-        device_name: [u16; 32],
-        device_string: [u16; 128],
-        state_flags: u32,
-        device_id: [u16; 128],
-        device_key: [u16; 128],
-    }
 
     #[repr(C)]
     struct MemoryStatusEx {
@@ -415,183 +452,10 @@ mod windows {
         ull_avail_extended_virtual: u64,
     }
 
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(
-            hkey: isize,
-            sub_key: *const u16,
-            options: u32,
-            sam_desired: u32,
-            result: *mut isize,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hkey: isize,
-            value_name: *const u16,
-            reserved: *mut u32,
-            val_type: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(hkey: isize) -> i32;
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
         fn GetComputerNameExW(name_type: u32, buf: *mut u16, size: *mut u32) -> i32;
-        fn GetSystemFirmwareTable(
-            provider: u32,
-            id: u32,
-            buf: *mut c_void,
-            buf_size: u32,
-        ) -> u32;
         fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn EnumDisplayDevicesW(
-            device: *const u16,
-            dev_num: u32,
-            display_device: *mut DisplayDeviceW,
-            flags: u32,
-        ) -> i32;
-    }
-
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn utf16_trimmed(buf: &[u16]) -> String {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end]).trim().to_string()
-    }
-
-    pub(crate) fn reg_read_string(sub_key: &str, value_name: &str) -> Option<String> {
-        unsafe {
-            let mut key: isize = 0;
-            let sk = wide_z(sub_key);
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sk.as_ptr(), 0, KEY_READ, &mut key) != 0 {
-                return None;
-            }
-            let vn = wide_z(value_name);
-            let mut vtype = 0u32;
-            let mut len = 0u32;
-            let rc = RegQueryValueExW(
-                key,
-                vn.as_ptr(),
-                ptr::null_mut(),
-                &mut vtype,
-                ptr::null_mut(),
-                &mut len,
-            );
-            if rc != 0 || len == 0 || (vtype != REG_SZ && vtype != REG_EXPAND_SZ) {
-                RegCloseKey(key);
-                return None;
-            }
-            let mut raw = vec![0u8; len as usize];
-            let rc2 = RegQueryValueExW(
-                key,
-                vn.as_ptr(),
-                ptr::null_mut(),
-                &mut vtype,
-                raw.as_mut_ptr(),
-                &mut len,
-            );
-            RegCloseKey(key);
-            if rc2 != 0 {
-                return None;
-            }
-            let u16_len = (len as usize) / 2;
-            let mut w = Vec::with_capacity(u16_len);
-            for &[lo, hi] in raw[..u16_len * 2].as_chunks::<2>().0 {
-                w.push(u16::from_le_bytes([lo, hi]));
-            }
-            let s = utf16_trimmed(&w);
-            (!s.is_empty()).then_some(s)
-        }
-    }
-
-    pub(crate) fn reg_read_dword(sub_key: &str, value_name: &str) -> Option<u32> {
-        unsafe {
-            let mut key: isize = 0;
-            let sk = wide_z(sub_key);
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sk.as_ptr(), 0, KEY_READ, &mut key) != 0 {
-                return None;
-            }
-            let vn = wide_z(value_name);
-            let mut vtype = 0u32;
-            let mut val = 0u32;
-            let mut len = mem::size_of::<u32>() as u32;
-            let rc = RegQueryValueExW(
-                key,
-                vn.as_ptr(),
-                ptr::null_mut(),
-                &mut vtype,
-                (&mut val as *mut u32).cast::<u8>(),
-                &mut len,
-            );
-            RegCloseKey(key);
-            if rc == 0 && vtype == REG_DWORD && len == 4 {
-                Some(val)
-            } else {
-                None
-            }
-        }
-    }
-
-    pub(crate) fn read_smbios_raw() -> Vec<u8> {
-        unsafe {
-            let needed = GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr::null_mut(), 0);
-            if !(8..=16 * 1024 * 1024).contains(&needed) {
-                return Vec::new();
-            }
-            let mut buf = vec![0u8; needed as usize];
-            let got = GetSystemFirmwareTable(
-                RSMB_PROVIDER,
-                0,
-                buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-            );
-            if got < 8 || got as usize > buf.len() {
-                return Vec::new();
-            }
-            buf.truncate(got as usize);
-            buf
-        }
-    }
-
-    pub(crate) fn read_cpu_name() -> String {
-        reg_read_string(
-            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            "ProcessorNameString",
-        )
-        .unwrap_or_default()
-    }
-
-    pub(crate) fn enum_gpu_names() -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        unsafe {
-            let mut idx = 0u32;
-            loop {
-                let mut dd: DisplayDeviceW = mem::zeroed();
-                dd.cb = mem::size_of::<DisplayDeviceW>() as u32;
-                if EnumDisplayDevicesW(ptr::null(), idx, &mut dd, 0) == 0 {
-                    break;
-                }
-                idx += 1;
-                if (dd.state_flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
-                    continue;
-                }
-                let name = utf16_trimmed(&dd.device_string);
-                if name.is_empty() {
-                    continue;
-                }
-                if !names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
-                    names.push(name);
-                }
-            }
-        }
-        names
     }
 
     fn read_device_name() -> String {
@@ -613,8 +477,8 @@ mod windows {
 
     fn read_os_name() -> String {
         const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-        let mut product = reg_read_string(KEY, "ProductName")
-            .unwrap_or_else(|| "Microsoft Windows".to_string());
+        let mut product =
+            reg_read_string(KEY, "ProductName").unwrap_or_else(|| "Microsoft Windows".to_string());
         let build_str = reg_read_string(KEY, "CurrentBuildNumber")
             .or_else(|| reg_read_string(KEY, "CurrentBuild"))
             .unwrap_or_default();
@@ -656,12 +520,7 @@ mod windows {
         const BIOS_KEY: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
         let mfr = reg_read_string(BIOS_KEY, "BaseBoardManufacturer").unwrap_or_default();
         let prod = reg_read_string(BIOS_KEY, "BaseBoardProduct").unwrap_or_default();
-        match (mfr.is_empty(), prod.is_empty()) {
-            (false, false) => format!("{mfr} {prod}"),
-            (true, false) => prod,
-            (false, true) => mfr,
-            (true, true) => String::new(),
-        }
+        format_motherboard_name(&mfr, &prod).unwrap_or_default()
     }
 
     fn read_memory_modules(smbios_table: &[u8]) -> Vec<String> {
@@ -737,7 +596,9 @@ mod windows {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{parse_smbios_type17, SystemSpecs};
+    use super::{
+        format_motherboard_name, parse_os_release_pretty_name, parse_smbios_type17, SystemSpecs,
+    };
     use std::fs;
     use std::path::Path;
 
@@ -749,15 +610,10 @@ mod linux {
     }
 
     fn read_os_release() -> String {
-        let Ok(text) = fs::read_to_string("/etc/os-release") else {
-            return "Linux".to_string();
-        };
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
-                return rest.trim().trim_matches('"').to_string();
-            }
-        }
-        "Linux".to_string()
+        fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| parse_os_release_pretty_name(&text))
+            .unwrap_or_else(|| "Linux".to_string())
     }
 
     pub(crate) fn read_cpu_name() -> String {
@@ -780,12 +636,7 @@ mod linux {
     fn read_motherboard() -> String {
         let vendor = read_trimmed(Path::new("/sys/class/dmi/id/board_vendor")).unwrap_or_default();
         let name = read_trimmed(Path::new("/sys/class/dmi/id/board_name")).unwrap_or_default();
-        match (vendor.is_empty(), name.is_empty()) {
-            (false, false) => format!("{vendor} {name}"),
-            (true, false) => name,
-            (false, true) => vendor,
-            (true, true) => String::new(),
-        }
+        format_motherboard_name(&vendor, &name).unwrap_or_default()
     }
 
     fn read_gpus() -> Vec<String> {
@@ -999,5 +850,52 @@ mod tests {
         assert!(!specs.motherboard.is_empty());
         assert_eq!(specs.memory_modules.len(), 2);
         assert_eq!(specs.storage_drives.len(), 2);
+    }
+
+    #[test]
+    fn motherboard_fallback_filters_placeholders_and_dedups() {
+        assert_eq!(
+            format_motherboard_name("To be filled by O.E.M.", "Default string"),
+            None
+        );
+        assert_eq!(
+            format_motherboard_name("System manufacturer", "MAG B650 TOMAHAWK"),
+            Some("MAG B650 TOMAHAWK".to_string())
+        );
+        assert_eq!(
+            format_motherboard_name("Micro-Star International", "B650 TOMAHAWK"),
+            Some("MSI B650 TOMAHAWK".to_string())
+        );
+    }
+
+    #[test]
+    fn os_release_handles_single_and_double_quotes() {
+        assert_eq!(
+            parse_os_release_pretty_name("NAME=Arch\nPRETTY_NAME='Arch Linux'\n").as_deref(),
+            Some("Arch Linux")
+        );
+        assert_eq!(
+            parse_os_release_pretty_name("PRETTY_NAME=\"Ubuntu \\\"LTS\\\" 24.04\"\n").as_deref(),
+            Some("Ubuntu \"LTS\" 24.04")
+        );
+    }
+
+    #[test]
+    fn smbios_type17_handles_fffe_extended_speed() {
+        let mut ext = vec![0u8; 0x5C];
+        ext[0x0C - 2..0x0E - 2].copy_from_slice(&0x7FFFu16.to_le_bytes()); // use extended size
+        ext[0x12 - 2] = 0x22; // DDR5
+        ext[0x15 - 2..0x17 - 2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        ext[0x17 - 2] = 1;
+        ext[0x1C - 2..0x20 - 2].copy_from_slice(&32_768u32.to_le_bytes()); // 32 GB
+        ext[0x20 - 2..0x22 - 2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        ext[0x54 - 2..0x58 - 2].copy_from_slice(&8000u32.to_le_bytes());
+        ext[0x58 - 2..0x5C - 2].copy_from_slice(&7200u32.to_le_bytes());
+
+        let table = build_smbios_struct(17, &ext, &["SK Hynix"]);
+        let mods = parse_smbios_type17(&table);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].size_gb, 32);
+        assert_eq!(mods[0].speed_mhz, 7200);
     }
 }
