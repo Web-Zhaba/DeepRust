@@ -1,9 +1,14 @@
-//! Zero-dependency fan / chassis RGB LED controller (`rgb.toml`).
+//! Zero-dependency multi-vendor motherboard RGB LED controller (`rgb.toml`).
 //!
-//! Directly speaks the ASUS Aura USB HID protocol (`VID 0x0B05`, 65-byte reports,
-//! report ID `0xEC`) with pure `std` + built-in OS APIs:
+//! Directly speaks native USB HID protocols with pure `std` + built-in OS APIs:
+//! - **ASUS Aura USB** (`VID 0x0B05`, 65-byte reports, report ID `0xEC`)
+//! - **MSI Mystic Light USB** (`VID 0x1462`, 185-byte Feature Report `0x52`)
+//! - **Gigabyte RGB Fusion 2.0 USB** (`VID 0x048D`, 64-byte Feature Report `0xCC`, BGR)
+//! - **ASRock Polychrome USB** (`VID 0x26CE`, 64-byte payload / 65-byte report)
+//!
+//! Transport:
 //! - **Windows**: `setupapi.dll`, `hid.dll`, and `kernel32.dll` (no Admin required).
-//! - **Linux**: `/sys/class/hidraw/hidraw*` + `/dev/hidrawX`.
+//! - **Linux**: `/sys/class/hidraw/hidraw*` + `/dev/hidrawX` (`HIDIOCGFEATURE`/`HIDIOCSFEATURE`).
 //!
 //! Performance design:
 //! - `Off`, `Static`, and all native MCU modes (`HwBreathing`, `HwFlashing`,
@@ -11,10 +16,12 @@
 //!   (0.00% idle CPU, keep running after app exit).
 //! - `TempReactive` updates only when temperature changes the mapped RGB by >= 1 LSB
 //!   and piggybacks on existing telemetry polling (zero extra timers or sensors).
-//! - Animated Direct modes (`Breathing`, `RainbowWave`, `ColorCycle`, `Comet`,
-//!   `DualGradient`, `Pulse`) stream into a single stack-allocated `[u8; 65]` packet
-//!   with zero heap allocation (~20 Hz LEDs, 10 Hz throttled UI preview).
+//! - On ASUS Aura USB, animated Direct modes stream into a single stack-allocated
+//!   `[u8; 65]` packet with zero heap allocation (~20 Hz LEDs).
+//! - On vendors without per-LED Direct streaming (MSI, Gigabyte, ASRock), animated
+//!   modes map gracefully to the closest native hardware effect (only sent on change).
 
+pub use crate::rgb_vendors::*;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -27,12 +34,16 @@ pub const ASUS_VID: u16 = 0x0B05;
 
 /// Known ASUS Aura USB motherboard LED controller PIDs (`UP=0xFF72`, `U=0x00A1`, 65B reports).
 pub const KNOWN_AURA_PIDS: &[u16] = &[
-    0x19AF, // TUF / ROG / Prime 600/700/AM5 series (verified on TUF GAMING A620M-PLUS WIFI)
+    0x1867, // Aura Addressable USB (X470 / Z370 series)
+    0x1872, // Aura Addressable USB controller
+    0x18A3, // Early Aura USB controller
+    0x18A5, // ROG / Aura motherboard USB controller
     0x18F3, // X570 / B550 / Z490 / Z590 series
     0x1939, // Z590 / B560 variants
-    0x18A3, // Early Aura USB controller
+    0x19AF, // TUF / ROG / Prime 600/700/AM5 series (verified on TUF GAMING A620M-PLUS WIFI)
     0x1A52, // Newer Aura USB variants
-    0x1B08, 0x1B2D, 0x1B62,
+    0x1AA6, // Newer Aura USB motherboard controller
+    0x1B08, 0x1B11, 0x1B2D, 0x1B4C, 0x1B62,
 ];
 
 pub const AURA_REPORT_SIZE: usize = 65;
@@ -972,6 +983,7 @@ pub fn current_local_hour() -> u8 {
 /// Discovered RGB controller metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbDeviceInfo {
+    pub vendor: RgbVendor,
     pub path: String,
     pub vid: u16,
     pub pid: u16,
@@ -980,11 +992,17 @@ pub struct RgbDeviceInfo {
     pub argb_headers: u8,
 }
 
+/// Enumerate all attached supported USB HID motherboard RGB controllers across vendors.
+pub fn list_rgb_devices() -> Vec<RgbDeviceInfo> {
+    platform::list_devices()
+}
+
 /// Live status reported to the GUI / CLI / MCP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbStatus {
     pub connected: bool,
     pub demo: bool,
+    pub vendor: RgbVendor,
     pub device_name: String,
     pub firmware: String,
     pub argb_headers: u8,
@@ -998,6 +1016,7 @@ impl Default for RgbStatus {
         Self {
             connected: false,
             demo: false,
+            vendor: RgbVendor::Demo,
             device_name: String::new(),
             firmware: String::new(),
             argb_headers: 3,
@@ -1021,7 +1040,7 @@ impl fmt::Display for RgbError {
         match self {
             Self::NotFound => write!(
                 f,
-                "no compatible RGB controller found (ASUS Aura USB 0x0B05)"
+                "no compatible RGB controller found (ASUS Aura 0x0B05, MSI Mystic Light 0x1462, Gigabyte RGB Fusion 2.0 0x048D, ASRock Polychrome 0x26CE)"
             ),
             Self::Io(e) => write!(f, "RGB HID I/O error: {e}"),
             Self::UnsupportedOs => write!(f, "RGB HID backend is not supported on this OS"),
@@ -1378,17 +1397,115 @@ pub fn is_aura_device(vid: u16, pid: u16) -> bool {
 // High-Level Stateful RGB Controller
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonAuraAction {
+    Noop,
+    SendMode {
+        mode: RgbMode,
+        primary: [u8; 3],
+        secondary: [u8; 3],
+        brightness: u8,
+        speed: u8,
+        is_temp_reactive: bool,
+        crit_flash_on: Option<bool>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_non_aura_action(
+    crit_active: bool,
+    phase: f32,
+    mode: RgbMode,
+    mode_changed: bool,
+    primary: [u8; 3],
+    secondary: [u8; 3],
+    eff_bright: u8,
+    speed: u8,
+    temp_c: f32,
+    temp_stops: &[(u8, [u8; 3]); 4],
+    last_crit_flash_on: Option<bool>,
+    last_temp_rgb: Option<[u8; 3]>,
+    last_applied_primary: Option<[u8; 3]>,
+    last_applied_secondary: Option<[u8; 3]>,
+    last_applied_bright: Option<u8>,
+    last_applied_speed: Option<u8>,
+) -> NonAuraAction {
+    if crit_active {
+        let flash_on = phase.rem_euclid(1.0) < 0.5;
+        if last_crit_flash_on == Some(flash_on) {
+            return NonAuraAction::Noop;
+        }
+        let alert_rgb = if flash_on {
+            scale_brightness([255, 24, 16], eff_bright.max(60))
+        } else {
+            scale_brightness([50, 4, 4], eff_bright.max(30))
+        };
+        return NonAuraAction::SendMode {
+            mode: RgbMode::Static,
+            primary: alert_rgb,
+            secondary: [0, 0, 0],
+            brightness: 100,
+            speed,
+            is_temp_reactive: false,
+            crit_flash_on: Some(flash_on),
+        };
+    }
+
+    if mode == RgbMode::TempReactive {
+        let rgb = scale_brightness(temp_to_rgb_stops(temp_c, temp_stops), eff_bright);
+        if !mode_changed && last_temp_rgb == Some(rgb) {
+            return NonAuraAction::Noop;
+        }
+        return NonAuraAction::SendMode {
+            mode: RgbMode::TempReactive,
+            primary: rgb,
+            secondary: [0, 0, 0],
+            // `primary` is already scaled by `eff_bright`; pass 100 (or 0 when dark) so vendor
+            // encoders do not apply brightness scaling a second time.
+            brightness: if eff_bright == 0 { 0 } else { 100 },
+            speed,
+            is_temp_reactive: true,
+            crit_flash_on: None,
+        };
+    }
+
+    let params_changed = mode_changed
+        || last_applied_bright != Some(eff_bright)
+        || last_applied_speed != Some(speed)
+        || last_applied_primary != Some(primary)
+        || last_applied_secondary != Some(secondary);
+    if !params_changed {
+        return NonAuraAction::Noop;
+    }
+    NonAuraAction::SendMode {
+        mode,
+        primary,
+        secondary,
+        brightness: eff_bright,
+        speed,
+        is_temp_reactive: false,
+        crit_flash_on: None,
+    }
+}
+
 pub struct RgbController {
     demo_mode: bool,
+    vendor: RgbVendor,
     status: RgbStatus,
-    handle: Option<platform::AuraHandle>,
+    handle: Option<platform::RgbHandle>,
+    msi_state: Option<[u8; MSI_MYSTIC_185_REPORT_SIZE]>,
     direct_mode_active: bool,
     last_applied_mode: Option<RgbMode>,
     last_applied_channel: Option<u8>,
     last_applied_led_count: u8,
+    last_applied_speed: Option<u8>,
+    last_applied_bright: Option<u8>,
+    last_applied_primary: Option<[u8; 3]>,
+    last_applied_secondary: Option<[u8; 3]>,
     last_static_rgb: Option<[u8; 3]>,
     last_temp_rgb: Option<[u8; 3]>,
     last_mcu_rgb: Option<[u8; 3]>,
+    last_crit_flash_on: Option<bool>,
     last_reconnect_try: Option<Instant>,
     last_anim_tick: Instant,
     phase: f32,
@@ -1399,10 +1516,12 @@ impl RgbController {
     pub fn new(demo_mode: bool) -> Self {
         let mut ctrl = Self {
             demo_mode,
+            vendor: RgbVendor::Demo,
             status: RgbStatus {
                 demo: demo_mode,
+                vendor: RgbVendor::Demo,
                 device_name: if demo_mode {
-                    "Demo ARGB Controller".to_string()
+                    RgbVendor::Demo.default_device_name().to_string()
                 } else {
                     String::new()
                 },
@@ -1418,13 +1537,19 @@ impl RgbController {
                 crit_alert_active: false,
             },
             handle: None,
+            msi_state: None,
             direct_mode_active: false,
             last_applied_mode: None,
             last_applied_channel: None,
             last_applied_led_count: 0,
+            last_applied_speed: None,
+            last_applied_bright: None,
+            last_applied_primary: None,
+            last_applied_secondary: None,
             last_static_rgb: None,
             last_temp_rgb: None,
             last_mcu_rgb: None,
+            last_crit_flash_on: None,
             last_reconnect_try: None,
             last_anim_tick: Instant::now(),
             phase: 0.0,
@@ -1449,9 +1574,14 @@ impl RgbController {
         self.last_applied_mode = None;
         self.last_applied_channel = None;
         self.last_applied_led_count = 0;
+        self.last_applied_speed = None;
+        self.last_applied_bright = None;
+        self.last_applied_primary = None;
+        self.last_applied_secondary = None;
         self.last_static_rgb = None;
         self.last_temp_rgb = None;
         self.last_mcu_rgb = None;
+        self.last_crit_flash_on = None;
         self.direct_mode_active = false;
     }
 
@@ -1460,6 +1590,9 @@ impl RgbController {
             return true;
         }
         self.handle = None;
+        self.msi_state = None;
+        self.vendor = RgbVendor::Demo;
+        self.status.vendor = RgbVendor::Demo;
         self.invalidate_cache();
         self.last_reconnect_try = None;
         self.try_connect()
@@ -1476,11 +1609,14 @@ impl RgbController {
             }
         }
         self.last_reconnect_try = Some(now);
-        match platform::open_first_aura() {
-            Ok((info, h)) => {
+        match platform::open_first_rgb() {
+            Ok((info, h, msi_snapshot)) => {
+                self.vendor = info.vendor;
+                self.msi_state = msi_snapshot;
                 self.status = RgbStatus {
                     connected: true,
                     demo: false,
+                    vendor: info.vendor,
                     device_name: info.name,
                     firmware: info.firmware,
                     argb_headers: info.argb_headers,
@@ -1493,6 +1629,9 @@ impl RgbController {
                 true
             }
             Err(e) => {
+                self.vendor = RgbVendor::Demo;
+                self.msi_state = None;
+                self.status.vendor = RgbVendor::Demo;
                 self.status.connected = false;
                 self.status.last_error = e.to_string();
                 false
@@ -1505,9 +1644,11 @@ impl RgbController {
         self.update(cfg, temp_c, crit_temp_c, false);
     }
 
-    /// Explicitly persist the current color/effect into the ASUS Aura MCU (`0xEC 0x3F 0x55`).
+    /// Explicitly persist the current color/effect into the motherboard RGB MCU when supported.
     ///
-    /// Note: only MCU-native modes and Static are committed directly to controller RAM/firmware.
+    /// - **ASUS Aura**: commits via `0xEC 0x3F 0x55`.
+    /// - **MSI Mystic Light**: writes 185-byte report `0x52` with `save_data = 1`.
+    /// - **Gigabyte RGB Fusion 2.0 / ASRock Polychrome**: re-applies the active hardware effect.
     pub fn save_to_mcu(&mut self, cfg: &RgbConfig) -> Result<(), RgbError> {
         if self.demo_mode {
             return Ok(());
@@ -1516,38 +1657,86 @@ impl RgbController {
             return Err(RgbError::NotFound);
         }
         let eff = cfg.effective_mode();
-        let (mode_byte, color) = match eff {
-            RgbMode::Off => (0x00, None),
-            RgbMode::Static => (
-                0x01,
-                Some(scale_brightness(cfg.primary_color, cfg.brightness)),
-            ),
-            RgbMode::HwBreathing => (
-                0x02,
-                Some(scale_brightness(cfg.primary_color, cfg.brightness)),
-            ),
-            RgbMode::HwFlashing => (
-                0x03,
-                Some(scale_brightness(cfg.primary_color, cfg.brightness)),
-            ),
-            RgbMode::HwColorCycle => (0x04, None),
-            RgbMode::HwRainbow => (0x05, None),
-            RgbMode::HwChaseFade => (
-                0x06,
-                Some(scale_brightness(cfg.primary_color, cfg.brightness)),
-            ),
-            _ => (
-                0x01,
-                Some(scale_brightness(cfg.primary_color, cfg.brightness)),
-            ),
+        let save_mode = match eff {
+            RgbMode::Off
+            | RgbMode::Static
+            | RgbMode::HwBreathing
+            | RgbMode::HwFlashing
+            | RgbMode::HwColorCycle
+            | RgbMode::HwRainbow
+            | RgbMode::HwChaseFade => eff,
+            _ => RgbMode::Static,
         };
-        self.send_hw_mode(
-            cfg.target_channel,
-            self.status.argb_headers,
-            mode_byte,
-            color,
-        )?;
+        let color = if matches!(
+            save_mode,
+            RgbMode::Off | RgbMode::HwColorCycle | RgbMode::HwRainbow
+        ) {
+            None
+        } else {
+            Some(scale_brightness(cfg.primary_color, cfg.brightness))
+        };
+
+        match self.vendor {
+            RgbVendor::AsusAura => {
+                let mode_byte = match save_mode {
+                    RgbMode::Off => 0x00,
+                    RgbMode::Static => 0x01,
+                    RgbMode::HwBreathing => 0x02,
+                    RgbMode::HwFlashing => 0x03,
+                    RgbMode::HwColorCycle => 0x04,
+                    RgbMode::HwRainbow => 0x05,
+                    RgbMode::HwChaseFade => 0x06,
+                    _ => 0x01,
+                };
+                self.send_hw_mode(
+                    cfg.target_channel,
+                    self.status.argb_headers,
+                    mode_byte,
+                    color,
+                )?;
+            }
+            RgbVendor::MsiMysticLight => {
+                self.send_msi_update(
+                    cfg.target_channel,
+                    save_mode,
+                    cfg.primary_color,
+                    cfg.secondary_color,
+                    cfg.brightness,
+                    cfg.speed,
+                    cfg.led_count,
+                    true,
+                )?;
+            }
+            RgbVendor::GigabyteRgbFusion2 => {
+                self.send_fusion2_update(
+                    cfg.target_channel,
+                    save_mode,
+                    cfg.primary_color,
+                    cfg.brightness,
+                    cfg.speed,
+                )?;
+            }
+            RgbVendor::AsrockPolychrome => {
+                self.send_polychrome_update(
+                    cfg.target_channel,
+                    save_mode,
+                    cfg.primary_color,
+                    cfg.brightness,
+                    cfg.speed,
+                )?;
+            }
+            RgbVendor::Demo => return Ok(()),
+        }
+
         self.update_cache_after_save_to_mcu(eff, cfg.target_channel, color);
+        if self.vendor != RgbVendor::AsusAura
+            && (eff == RgbMode::Off || eff == RgbMode::Static || eff.is_mcu_mode())
+        {
+            self.last_applied_bright = Some(cfg.brightness.min(100));
+            self.last_applied_speed = Some(cfg.speed);
+            self.last_applied_primary = Some(cfg.primary_color);
+            self.last_applied_secondary = Some(cfg.secondary_color);
+        }
         Ok(())
     }
 
@@ -1574,13 +1763,36 @@ impl RgbController {
         if self.demo_mode {
             return;
         }
-        if let Some(ref h) = self.handle {
-            for ch in 0..=self.status.argb_headers.min(3) {
-                let _ = h.write_report(&build_aura_mode_packet(ch, 0x00));
+        match self.vendor {
+            RgbVendor::AsusAura => {
+                if let Some(ref h) = self.handle {
+                    for ch in 0..=self.status.argb_headers.min(3) {
+                        let _ = h.write_report(&build_aura_mode_packet(ch, 0x00));
+                    }
+                    let _ = h.write_report(&build_aura_commit_packet());
+                }
             }
-            let _ = h.write_report(&build_aura_commit_packet());
+            RgbVendor::MsiMysticLight => {
+                let _ = self.send_msi_update(
+                    CHANNEL_ALL,
+                    RgbMode::Off,
+                    [0, 0, 0],
+                    [0, 0, 0],
+                    0,
+                    1,
+                    MAX_CONFIG_LEDS,
+                    false,
+                );
+            }
+            RgbVendor::GigabyteRgbFusion2 => {
+                let _ = self.send_fusion2_update(CHANNEL_ALL, RgbMode::Off, [0, 0, 0], 0, 1);
+            }
+            RgbVendor::AsrockPolychrome => {
+                let _ = self.send_polychrome_update(CHANNEL_ALL, RgbMode::Off, [0, 0, 0], 0, 1);
+            }
+            RgbVendor::Demo => {}
         }
-        self.direct_mode_active = false;
+        self.invalidate_cache();
         self.last_applied_mode = Some(RgbMode::Off);
     }
 
@@ -1624,6 +1836,7 @@ impl RgbController {
             self.last_static_rgb = None;
             self.last_temp_rgb = None;
             self.last_mcu_rgb = None;
+            self.last_crit_flash_on = None;
         }
 
         let needs_timer = mode.is_animated() || crit_active;
@@ -1654,83 +1867,164 @@ impl RgbController {
         let mode_changed = self.last_applied_mode != Some(mode) || channel_changed;
         let led_count = cfg.led_count.clamp(1, MAX_CONFIG_LEDS) as usize;
 
-        let write_result = if crit_active {
-            render_led_frame(
-                cfg,
-                self.phase,
-                temp_c,
-                Some(eff_bright),
-                true,
-                &mut self.frame_buf[..led_count],
-            );
-            self.send_direct_frame(cfg.target_channel, headers, led_count)
+        let write_result = if self.vendor == RgbVendor::AsusAura {
+            if crit_active {
+                render_led_frame(
+                    cfg,
+                    self.phase,
+                    temp_c,
+                    Some(eff_bright),
+                    true,
+                    &mut self.frame_buf[..led_count],
+                );
+                self.send_direct_frame(cfg.target_channel, headers, led_count)
+            } else {
+                match mode {
+                    RgbMode::Off => {
+                        if mode_changed {
+                            self.send_hw_mode(cfg.target_channel, headers, 0x00, None)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    RgbMode::HwRainbow | RgbMode::HwColorCycle => {
+                        if mode_changed {
+                            let op = mode.mcu_opcode().unwrap_or(0x05);
+                            self.send_hw_mode(cfg.target_channel, headers, op, None)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    RgbMode::HwBreathing | RgbMode::HwFlashing | RgbMode::HwChaseFade => {
+                        let rgb = scale_brightness(cfg.primary_color, eff_bright);
+                        if mode_changed || self.last_mcu_rgb != Some(rgb) {
+                            self.last_mcu_rgb = Some(rgb);
+                            let op = mode.mcu_opcode().unwrap_or(0x02);
+                            self.send_hw_mode(cfg.target_channel, headers, op, Some(rgb))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    RgbMode::Static => {
+                        let rgb = scale_brightness(cfg.primary_color, eff_bright);
+                        if mode_changed || self.last_static_rgb != Some(rgb) {
+                            self.last_static_rgb = Some(rgb);
+                            self.frame_buf[..led_count].fill(rgb);
+                            self.send_direct_frame(cfg.target_channel, headers, led_count)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    RgbMode::TempReactive => {
+                        let rgb = scale_brightness(
+                            temp_to_rgb_stops(temp_c, &cfg.temp_stops),
+                            eff_bright,
+                        );
+                        if mode_changed || self.last_temp_rgb != Some(rgb) {
+                            self.last_temp_rgb = Some(rgb);
+                            self.frame_buf[..led_count].fill(rgb);
+                            self.send_direct_frame(cfg.target_channel, headers, led_count)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    anim if anim.is_animated() => {
+                        render_led_frame(
+                            cfg,
+                            self.phase,
+                            temp_c,
+                            Some(eff_bright),
+                            false,
+                            &mut self.frame_buf[..led_count],
+                        );
+                        self.send_direct_frame(cfg.target_channel, headers, led_count)
+                    }
+                    _ => Ok(()),
+                }
+            }
         } else {
-            match mode {
-                RgbMode::Off => {
-                    if mode_changed {
-                        self.send_hw_mode(cfg.target_channel, headers, 0x00, None)
-                    } else {
-                        Ok(())
+            let action = plan_non_aura_action(
+                crit_active,
+                self.phase,
+                mode,
+                mode_changed,
+                cfg.primary_color,
+                cfg.secondary_color,
+                eff_bright,
+                cfg.speed,
+                temp_c,
+                &cfg.temp_stops,
+                self.last_crit_flash_on,
+                self.last_temp_rgb,
+                self.last_applied_primary,
+                self.last_applied_secondary,
+                self.last_applied_bright,
+                self.last_applied_speed,
+            );
+            match action {
+                NonAuraAction::Noop => Ok(()),
+                NonAuraAction::SendMode {
+                    mode: send_mode,
+                    primary,
+                    secondary,
+                    brightness,
+                    speed,
+                    is_temp_reactive,
+                    crit_flash_on,
+                } => {
+                    let res = match self.vendor {
+                        RgbVendor::MsiMysticLight => self.send_msi_update(
+                            cfg.target_channel,
+                            send_mode,
+                            primary,
+                            secondary,
+                            brightness,
+                            speed,
+                            cfg.led_count,
+                            false,
+                        ),
+                        RgbVendor::GigabyteRgbFusion2 => self.send_fusion2_update(
+                            cfg.target_channel,
+                            send_mode,
+                            primary,
+                            brightness,
+                            speed,
+                        ),
+                        RgbVendor::AsrockPolychrome => self.send_polychrome_update(
+                            cfg.target_channel,
+                            send_mode,
+                            primary,
+                            brightness,
+                            speed,
+                        ),
+                        RgbVendor::AsusAura | RgbVendor::Demo => Ok(()),
+                    };
+                    if res.is_ok() {
+                        if let Some(flash) = crit_flash_on {
+                            self.last_crit_flash_on = Some(flash);
+                        } else if is_temp_reactive {
+                            self.last_temp_rgb = Some(primary);
+                            self.last_applied_bright = Some(eff_bright);
+                            self.last_applied_speed = Some(speed);
+                        } else {
+                            self.last_applied_primary = Some(primary);
+                            self.last_applied_secondary = Some(secondary);
+                            self.last_applied_bright = Some(eff_bright);
+                            self.last_applied_speed = Some(speed);
+                        }
                     }
+                    res
                 }
-                RgbMode::HwRainbow | RgbMode::HwColorCycle => {
-                    if mode_changed {
-                        let op = mode.mcu_opcode().unwrap_or(0x05);
-                        self.send_hw_mode(cfg.target_channel, headers, op, None)
-                    } else {
-                        Ok(())
-                    }
-                }
-                RgbMode::HwBreathing | RgbMode::HwFlashing | RgbMode::HwChaseFade => {
-                    let rgb = scale_brightness(cfg.primary_color, eff_bright);
-                    if mode_changed || self.last_mcu_rgb != Some(rgb) {
-                        self.last_mcu_rgb = Some(rgb);
-                        let op = mode.mcu_opcode().unwrap_or(0x02);
-                        self.send_hw_mode(cfg.target_channel, headers, op, Some(rgb))
-                    } else {
-                        Ok(())
-                    }
-                }
-                RgbMode::Static => {
-                    let rgb = scale_brightness(cfg.primary_color, eff_bright);
-                    if mode_changed || self.last_static_rgb != Some(rgb) {
-                        self.last_static_rgb = Some(rgb);
-                        self.frame_buf[..led_count].fill(rgb);
-                        self.send_direct_frame(cfg.target_channel, headers, led_count)
-                    } else {
-                        Ok(())
-                    }
-                }
-                RgbMode::TempReactive => {
-                    let rgb =
-                        scale_brightness(temp_to_rgb_stops(temp_c, &cfg.temp_stops), eff_bright);
-                    if mode_changed || self.last_temp_rgb != Some(rgb) {
-                        self.last_temp_rgb = Some(rgb);
-                        self.frame_buf[..led_count].fill(rgb);
-                        self.send_direct_frame(cfg.target_channel, headers, led_count)
-                    } else {
-                        Ok(())
-                    }
-                }
-                anim if anim.is_animated() => {
-                    render_led_frame(
-                        cfg,
-                        self.phase,
-                        temp_c,
-                        Some(eff_bright),
-                        false,
-                        &mut self.frame_buf[..led_count],
-                    );
-                    self.send_direct_frame(cfg.target_channel, headers, led_count)
-                }
-                _ => Ok(()),
             }
         };
 
         if let Err(e) = write_result {
             self.status.connected = false;
+            self.status.vendor = RgbVendor::Demo;
             self.status.last_error = e.to_string();
+            self.vendor = RgbVendor::Demo;
             self.handle = None;
+            self.msi_state = None;
             self.invalidate_cache();
             return None;
         }
@@ -1750,6 +2044,107 @@ impl RgbController {
         } else {
             None
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_msi_update(
+        &mut self,
+        target_channel: u8,
+        mode: RgbMode,
+        primary: [u8; 3],
+        secondary: [u8; 3],
+        brightness_pct: u8,
+        speed: u8,
+        led_count: u8,
+        save_to_flash: bool,
+    ) -> Result<(), RgbError> {
+        let Some(ref h) = self.handle else {
+            return Err(RgbError::NotFound);
+        };
+        let Some(mut state) = self.msi_state else {
+            return Err(RgbError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing MSI Mystic Light feature report snapshot",
+            )));
+        };
+        // Mystic Light expects unscaled RGB for hardware-dimmed effects; scale only Static/TempReactive
+        // with full brightness if firmware ignores the brightness nibble, keeping bit 7 enable set.
+        let (eff_color, eff_secondary, eff_bright) =
+            if matches!(mode, RgbMode::Static | RgbMode::TempReactive) {
+                (
+                    scale_brightness(primary, brightness_pct),
+                    [0, 0, 0],
+                    if brightness_pct == 0 { 0 } else { 100 },
+                )
+            } else {
+                (primary, secondary, brightness_pct)
+            };
+        apply_msi_zone_update(
+            &mut state,
+            target_channel,
+            mode,
+            eff_color,
+            eff_secondary,
+            eff_bright,
+            speed,
+            led_count,
+            save_to_flash,
+        );
+        h.set_feature(&state)?;
+        // Never keep save_data=1 latched for subsequent runtime updates (prevents EEPROM wear).
+        state[MSI_OFF_SAVE_DATA] = 0;
+        self.msi_state = Some(state);
+        self.direct_mode_active = false;
+        Ok(())
+    }
+
+    fn send_fusion2_update(
+        &mut self,
+        target_channel: u8,
+        mode: RgbMode,
+        primary: [u8; 3],
+        brightness_pct: u8,
+        speed: u8,
+    ) -> Result<(), RgbError> {
+        let Some(ref h) = self.handle else {
+            return Err(RgbError::NotFound);
+        };
+        let (effect, color, max_bright, period_ms) =
+            fusion2_mode_params(mode, primary, brightness_pct, speed);
+        if target_channel == CHANNEL_ALL {
+            for z in 0..FUSION2_ZONE_COUNT {
+                h.set_feature(&build_fusion2_zone_packet(
+                    z, effect, color, max_bright, period_ms,
+                ))?;
+            }
+        } else {
+            let z = target_channel.min(FUSION2_ZONE_COUNT - 1);
+            h.set_feature(&build_fusion2_zone_packet(
+                z, effect, color, max_bright, period_ms,
+            ))?;
+        }
+        h.set_feature(&build_fusion2_commit_packet())?;
+        self.direct_mode_active = false;
+        Ok(())
+    }
+
+    fn send_polychrome_update(
+        &mut self,
+        target_channel: u8,
+        mode: RgbMode,
+        primary: [u8; 3],
+        brightness_pct: u8,
+        speed: u8,
+    ) -> Result<(), RgbError> {
+        let Some(ref h) = self.handle else {
+            return Err(RgbError::NotFound);
+        };
+        let mode_byte = polychrome_mode_byte(mode);
+        let pkt =
+            build_polychrome_zone_packet(target_channel, mode_byte, primary, speed, brightness_pct);
+        h.write_report(&pkt)?;
+        self.direct_mode_active = false;
+        Ok(())
     }
 
     fn send_hw_mode(
@@ -1845,8 +2240,10 @@ impl RgbController {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{
-        is_aura_device, parse_aura_argb_headers, parse_aura_firmware, RgbDeviceInfo, RgbError,
-        AURA_REPORT_ID, AURA_REPORT_SIZE,
+        classify_rgb_vendor, is_asrock_polychrome_device, is_aura_device,
+        is_gigabyte_fusion2_device, parse_aura_argb_headers, parse_aura_firmware, RgbDeviceInfo,
+        RgbError, RgbVendor, AURA_REPORT_ID, AURA_REPORT_SIZE, FUSION2_REPORT_SIZE,
+        MSI_MYSTIC_185_REPORT_ID, MSI_MYSTIC_185_REPORT_SIZE, MSI_VID, POLYCHROME_REPORT_SIZE,
     };
     use std::ffi::c_void;
     use std::io;
@@ -1929,6 +2326,8 @@ mod platform {
         fn HidD_GetPreparsedData(handle: isize, preparsed_data: *mut *mut c_void) -> u8;
         fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> u8;
         fn HidP_GetCaps(preparsed_data: *mut c_void, caps: *mut HidpCaps) -> i32;
+        fn HidD_GetFeature(handle: isize, report_buf: *mut u8, report_buf_len: u32) -> u8;
+        fn HidD_SetFeature(handle: isize, report_buf: *const u8, report_buf_len: u32) -> u8;
     }
 
     #[link(name = "setupapi")]
@@ -2040,7 +2439,7 @@ mod platform {
             return if wait_rc == WAIT_TIMEOUT {
                 Err(RgbError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("Aura HID {op_name} timed out after {timeout_ms}ms"),
+                    format!("RGB HID {op_name} timed out after {timeout_ms}ms"),
                 )))
             } else {
                 Err(RgbError::Io(wait_err))
@@ -2054,9 +2453,9 @@ mod platform {
         Ok(transferred as usize)
     }
 
-    pub struct AuraHandle(isize);
+    pub struct RgbHandle(isize);
 
-    impl Drop for AuraHandle {
+    impl Drop for RgbHandle {
         fn drop(&mut self) {
             if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
                 unsafe {
@@ -2066,8 +2465,8 @@ mod platform {
         }
     }
 
-    impl AuraHandle {
-        pub fn write_report(&self, report: &[u8; AURA_REPORT_SIZE]) -> Result<(), RgbError> {
+    impl RgbHandle {
+        pub fn write_report(&self, report: &[u8]) -> Result<(), RgbError> {
             let event = OwnedEvent::new_manual_reset()?;
             let mut ov = Overlapped {
                 internal: 0,
@@ -2107,13 +2506,13 @@ mod platform {
             if transferred != report.len() {
                 return Err(RgbError::Io(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "short Aura HID write",
+                    "short RGB HID write",
                 )));
             }
             Ok(())
         }
 
-        fn read_report(&self, buf: &mut [u8; AURA_REPORT_SIZE]) -> Result<usize, RgbError> {
+        fn read_report(&self, buf: &mut [u8]) -> Result<usize, RgbError> {
             let event = OwnedEvent::new_manual_reset()?;
             let mut ov = Overlapped {
                 internal: 0,
@@ -2151,6 +2550,22 @@ mod platform {
                 wait_overlapped(self.0, &mut ov, READ_TIMEOUT_MS, "read")
             }
         }
+
+        pub fn set_feature(&self, report: &[u8]) -> Result<(), RgbError> {
+            let ok = unsafe { HidD_SetFeature(self.0, report.as_ptr(), report.len() as u32) };
+            if ok == 0 {
+                return Err(RgbError::Io(io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        pub fn get_feature(&self, buf: &mut [u8]) -> Result<usize, RgbError> {
+            let ok = unsafe { HidD_GetFeature(self.0, buf.as_mut_ptr(), buf.len() as u32) };
+            if ok == 0 {
+                return Err(RgbError::Io(io::Error::last_os_error()));
+            }
+            Ok(buf.len())
+        }
     }
 
     struct OwnedDevInfo(isize);
@@ -2175,7 +2590,49 @@ mod platform {
         }
     }
 
-    pub fn open_first_aura() -> Result<(RgbDeviceInfo, AuraHandle), RgbError> {
+    struct Candidate {
+        vendor: RgbVendor,
+        score: u8,
+        path: String,
+        path_u16: Vec<u16>,
+        vid: u16,
+        pid: u16,
+        name: String,
+    }
+
+    fn match_windows_candidate(vid: u16, pid: u16, caps: &HidpCaps) -> Option<(RgbVendor, u8)> {
+        if is_aura_device(vid, pid)
+            && caps.usage_page == 0xFF72
+            && caps.output_report_byte_length >= AURA_REPORT_SIZE as u16
+        {
+            return Some((RgbVendor::AsusAura, 3));
+        }
+        // Match MSI Mystic Light strictly by exact 185-byte feature report length to avoid
+        // touching peripherals or incompatible 112B/162B/761B MSI controllers.
+        if vid == MSI_VID && caps.feature_report_byte_length == MSI_MYSTIC_185_REPORT_SIZE as u16 {
+            let score = if classify_rgb_vendor(vid, pid) == Some(RgbVendor::MsiMysticLight) {
+                3
+            } else {
+                2
+            };
+            return Some((RgbVendor::MsiMysticLight, score));
+        }
+        if is_gigabyte_fusion2_device(vid, pid)
+            && caps.feature_report_byte_length >= FUSION2_REPORT_SIZE as u16
+        {
+            let score = if caps.usage_page == 0xFF89 { 3 } else { 2 };
+            return Some((RgbVendor::GigabyteRgbFusion2, score));
+        }
+        if is_asrock_polychrome_device(vid, pid)
+            && caps.output_report_byte_length >= POLYCHROME_REPORT_SIZE as u16
+        {
+            let score = if caps.usage_page >= 0xFF00 { 3 } else { 2 };
+            return Some((RgbVendor::AsrockPolychrome, score));
+        }
+        None
+    }
+
+    fn enumerate_candidates() -> Vec<Candidate> {
         let mut guid = Guid {
             data1: 0,
             data2: 0,
@@ -2188,7 +2645,7 @@ mod platform {
             SetupDiGetClassDevsW(&guid, ptr::null(), 0, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
         };
         if set == INVALID_HANDLE_VALUE || set == 0 {
-            return Err(RgbError::NotFound);
+            return Vec::new();
         }
         let dev_info = OwnedDevInfo(set);
         let cb_size: u32 = if cfg!(target_pointer_width = "64") {
@@ -2197,6 +2654,7 @@ mod platform {
             6
         };
 
+        let mut candidates = Vec::new();
         let mut idx = 0u32;
         loop {
             let mut iface = SpDeviceInterfaceData {
@@ -2248,16 +2706,20 @@ mod platform {
                 continue;
             }
 
-            let path_u16: &[u16] = unsafe {
+            let path_u16_slice: &[u16] = unsafe {
                 std::slice::from_raw_parts(
                     buf.as_ptr().add(1) as *const u16,
                     (required as usize - 4) / 2,
                 )
             };
-            let Some(end) = path_u16.iter().position(|&c| c == 0) else {
+            let Some(end) = path_u16_slice.iter().position(|&c| c == 0) else {
                 continue;
             };
-            let path = String::from_utf16_lossy(&path_u16[..end]);
+            let path = String::from_utf16_lossy(&path_u16_slice[..end]);
+            let mut path_u16 = path_u16_slice[..=end].to_vec();
+            if path_u16.last() != Some(&0) {
+                path_u16.push(0);
+            }
 
             let q = unsafe {
                 CreateFileW(
@@ -2273,7 +2735,7 @@ mod platform {
             if q == INVALID_HANDLE_VALUE || q == 0 {
                 continue;
             }
-            let q_owned = AuraHandle(q);
+            let q_owned = RgbHandle(q);
             let mut attrs = HiddAttributes {
                 size: std::mem::size_of::<HiddAttributes>() as u32,
                 vendor_id: 0,
@@ -2283,22 +2745,78 @@ mod platform {
             if unsafe { HidD_GetAttributes(q_owned.0, &mut attrs) } == 0 {
                 continue;
             }
-            if !is_aura_device(attrs.vendor_id, attrs.product_id) {
-                continue;
-            }
             let Some(caps) = read_hid_caps(q_owned.0) else {
                 continue;
             };
-            if caps.usage_page != 0xFF72 || caps.output_report_byte_length < AURA_REPORT_SIZE as u16
-            {
+            let Some((vendor, score)) =
+                match_windows_candidate(attrs.vendor_id, attrs.product_id, &caps)
+            else {
                 continue;
-            }
-            let name = read_product_string(q_owned.0);
-            drop(q_owned);
+            };
+            let raw_name = read_product_string(q_owned.0);
+            let name = if raw_name.is_empty() {
+                vendor.default_device_name().to_string()
+            } else {
+                raw_name
+            };
+            candidates.push(Candidate {
+                vendor,
+                score,
+                path,
+                path_u16,
+                vid: attrs.vendor_id,
+                pid: attrs.product_id,
+                name,
+            });
+        }
 
+        candidates.sort_by(|a, b| {
+            a.vendor
+                .priority()
+                .cmp(&b.vendor.priority())
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        candidates
+    }
+
+    pub fn list_devices() -> Vec<RgbDeviceInfo> {
+        enumerate_candidates()
+            .into_iter()
+            .map(|c| RgbDeviceInfo {
+                vendor: c.vendor,
+                path: c.path,
+                vid: c.vid,
+                pid: c.pid,
+                name: c.name,
+                firmware: String::new(),
+                argb_headers: match c.vendor {
+                    RgbVendor::AsusAura => 3,
+                    RgbVendor::MsiMysticLight
+                    | RgbVendor::GigabyteRgbFusion2
+                    | RgbVendor::AsrockPolychrome => 4,
+                    RgbVendor::Demo => 3,
+                },
+            })
+            .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn open_first_rgb() -> Result<
+        (
+            RgbDeviceInfo,
+            RgbHandle,
+            Option<[u8; MSI_MYSTIC_185_REPORT_SIZE]>,
+        ),
+        RgbError,
+    > {
+        let candidates = enumerate_candidates();
+        let mut last_err: Option<RgbError> = None;
+
+        for cand in candidates {
             let rw = unsafe {
                 CreateFileW(
-                    path_u16.as_ptr(),
+                    cand.path_u16.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     ptr::null(),
@@ -2308,48 +2826,104 @@ mod platform {
                 )
             };
             if rw == INVALID_HANDLE_VALUE || rw == 0 {
-                return Err(RgbError::Io(io::Error::last_os_error()));
+                last_err = Some(RgbError::Io(io::Error::last_os_error()));
+                continue;
             }
-            let handle = AuraHandle(rw);
+            let handle = RgbHandle(rw);
 
-            let mut tx = [0u8; AURA_REPORT_SIZE];
-            let mut rx = [0u8; AURA_REPORT_SIZE];
-            tx[0] = AURA_REPORT_ID;
-            tx[1] = 0x82;
-            let firmware =
-                if handle.write_report(&tx).is_ok() && handle.read_report(&mut rx).is_ok() {
-                    parse_aura_firmware(&rx).unwrap_or_default()
-                } else {
-                    String::new()
-                };
+            match cand.vendor {
+                RgbVendor::AsusAura => {
+                    let mut tx = [0u8; AURA_REPORT_SIZE];
+                    let mut rx = [0u8; AURA_REPORT_SIZE];
+                    tx[0] = AURA_REPORT_ID;
+                    tx[1] = 0x82;
+                    let firmware = if handle.write_report(&tx).is_ok()
+                        && handle.read_report(&mut rx).is_ok()
+                    {
+                        parse_aura_firmware(&rx).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
 
-            tx = [0u8; AURA_REPORT_SIZE];
-            rx = [0u8; AURA_REPORT_SIZE];
-            tx[0] = AURA_REPORT_ID;
-            tx[1] = 0xB0;
-            let argb_headers =
-                if handle.write_report(&tx).is_ok() && handle.read_report(&mut rx).is_ok() {
-                    parse_aura_argb_headers(&rx)
-                } else {
-                    3
-                };
+                    tx = [0u8; AURA_REPORT_SIZE];
+                    rx = [0u8; AURA_REPORT_SIZE];
+                    tx[0] = AURA_REPORT_ID;
+                    tx[1] = 0xB0;
+                    let argb_headers = if handle.write_report(&tx).is_ok()
+                        && handle.read_report(&mut rx).is_ok()
+                    {
+                        parse_aura_argb_headers(&rx)
+                    } else {
+                        3
+                    };
 
-            let info = RgbDeviceInfo {
-                path,
-                vid: attrs.vendor_id,
-                pid: attrs.product_id,
-                name: if name.is_empty() {
-                    "ASUS AURA LED Controller".to_string()
-                } else {
-                    name
-                },
-                firmware,
-                argb_headers,
-            };
-            return Ok((info, handle));
+                    return Ok((
+                        RgbDeviceInfo {
+                            vendor: cand.vendor,
+                            path: cand.path,
+                            vid: cand.vid,
+                            pid: cand.pid,
+                            name: cand.name,
+                            firmware,
+                            argb_headers,
+                        },
+                        handle,
+                        None,
+                    ));
+                }
+                RgbVendor::MsiMysticLight => {
+                    let mut snap = [0u8; MSI_MYSTIC_185_REPORT_SIZE];
+                    snap[0] = MSI_MYSTIC_185_REPORT_ID;
+                    match handle.get_feature(&mut snap) {
+                        Ok(n)
+                            if n >= MSI_MYSTIC_185_REPORT_SIZE
+                                && snap[0] == MSI_MYSTIC_185_REPORT_ID =>
+                        {
+                            return Ok((
+                                RgbDeviceInfo {
+                                    vendor: cand.vendor,
+                                    path: cand.path,
+                                    vid: cand.vid,
+                                    pid: cand.pid,
+                                    name: cand.name,
+                                    firmware: String::new(),
+                                    argb_headers: 4,
+                                },
+                                handle,
+                                Some(snap),
+                            ));
+                        }
+                        Ok(_) => {
+                            last_err = Some(RgbError::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "MSI Mystic Light feature report 0x52 length/ID mismatch",
+                            )));
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                RgbVendor::GigabyteRgbFusion2 | RgbVendor::AsrockPolychrome => {
+                    return Ok((
+                        RgbDeviceInfo {
+                            vendor: cand.vendor,
+                            path: cand.path,
+                            vid: cand.vid,
+                            pid: cand.pid,
+                            name: cand.name,
+                            firmware: String::new(),
+                            argb_headers: 4,
+                        },
+                        handle,
+                        None,
+                    ));
+                }
+                RgbVendor::Demo => {}
+            }
         }
 
-        Err(RgbError::NotFound)
+        Err(last_err.unwrap_or(RgbError::NotFound))
     }
 
     fn read_hid_caps(handle: isize) -> Option<HidpCaps> {
@@ -2447,21 +3021,80 @@ fn aura_descriptor_score(desc: &[u8]) -> u8 {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{aura_descriptor_score, is_aura_device, RgbDeviceInfo, RgbError, AURA_REPORT_SIZE};
+    use super::{
+        aura_descriptor_score, classify_rgb_vendor, fusion2_descriptor_score,
+        is_msi_mystic_light_pid, msi_descriptor_score, polychrome_descriptor_score, RgbDeviceInfo,
+        RgbError, RgbVendor, MSI_MYSTIC_185_REPORT_ID, MSI_MYSTIC_185_REPORT_SIZE, MSI_VID,
+    };
+    use std::ffi::c_int;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
+    use std::os::unix::io::AsRawFd;
 
-    pub struct AuraHandle(File);
+    #[cfg(target_env = "musl")]
+    type IoctlReq = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type IoctlReq = std::ffi::c_ulong;
 
-    impl AuraHandle {
-        pub fn write_report(&self, report: &[u8; AURA_REPORT_SIZE]) -> Result<(), RgbError> {
+    extern "C" {
+        fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
+    }
+
+    // Linux hidraw ioctl encoding (_IOC_READ | _IOC_WRITE = 3, type = 'H').
+    #[allow(clippy::unnecessary_cast)]
+    const fn hid_ioc(dir: u32, nr: u32, size: usize) -> IoctlReq {
+        let raw = (dir << 30) | ((size as u32) << 16) | ((b'H' as u32) << 8) | nr;
+        raw as IoctlReq
+    }
+
+    const fn hidiocsfeature(len: usize) -> IoctlReq {
+        hid_ioc(3, 0x06, len)
+    }
+
+    const fn hidiocgfeature(len: usize) -> IoctlReq {
+        hid_ioc(3, 0x07, len)
+    }
+
+    pub struct RgbHandle(File);
+
+    impl RgbHandle {
+        pub fn write_report(&self, report: &[u8]) -> Result<(), RgbError> {
             (&self.0).write_all(report)?;
             (&self.0).flush()?;
             Ok(())
         }
+
+        pub fn set_feature(&self, report: &[u8]) -> Result<(), RgbError> {
+            let rc = unsafe {
+                ioctl(
+                    self.0.as_raw_fd(),
+                    hidiocsfeature(report.len()),
+                    report.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(RgbError::Io(io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        pub fn get_feature(&self, buf: &mut [u8]) -> Result<usize, RgbError> {
+            let rc = unsafe {
+                ioctl(
+                    self.0.as_raw_fd(),
+                    hidiocgfeature(buf.len()),
+                    buf.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(RgbError::Io(io::Error::last_os_error()));
+            }
+            Ok(rc as usize)
+        }
     }
 
     struct Candidate {
+        vendor: RgbVendor,
         score: u8,
         dev_path: String,
         vid: u16,
@@ -2469,8 +3102,10 @@ mod platform {
         name: String,
     }
 
-    pub fn open_first_aura() -> Result<(RgbDeviceInfo, AuraHandle), RgbError> {
-        let entries = fs::read_dir("/sys/class/hidraw").map_err(|_| RgbError::NotFound)?;
+    fn enumerate_candidates() -> Vec<Candidate> {
+        let Ok(entries) = fs::read_dir("/sys/class/hidraw") else {
+            return Vec::new();
+        };
         let mut candidates = Vec::new();
         for entry in entries.flatten() {
             let uevent = fs::read_to_string(entry.path().join("device/uevent")).unwrap_or_default();
@@ -2490,82 +3125,226 @@ mod platform {
                     name = n.trim().to_string();
                 }
             }
-            if !is_aura_device(vid, pid) {
-                continue;
-            }
-            // Prefer interfaces whose report descriptor advertises usage page 0xFF72 / report ID 0xEC.
-            // Skip readable descriptors that match neither so we never probe unrelated HID interfaces;
-            // fall back cleanly if descriptor is unreadable (score 1).
-            let score = match fs::read(entry.path().join("device/report_descriptor")) {
-                Ok(desc) => {
-                    let s = aura_descriptor_score(&desc);
+
+            let desc_opt = fs::read(entry.path().join("device/report_descriptor")).ok();
+            let (vendor, score) = match classify_rgb_vendor(vid, pid) {
+                Some(RgbVendor::AsusAura) => {
+                    let s = match desc_opt.as_deref() {
+                        Some(desc) => aura_descriptor_score(desc),
+                        None => 1,
+                    };
                     if s == 0 {
                         continue;
                     }
-                    s
+                    (RgbVendor::AsusAura, s)
                 }
-                Err(_) => 1,
+                Some(RgbVendor::MsiMysticLight) => {
+                    let s = match desc_opt.as_deref() {
+                        Some(desc) => msi_descriptor_score(desc),
+                        None if is_msi_mystic_light_pid(vid, pid) => 1,
+                        None => 0,
+                    };
+                    if s == 0 {
+                        continue;
+                    }
+                    (RgbVendor::MsiMysticLight, s)
+                }
+                Some(RgbVendor::GigabyteRgbFusion2) => {
+                    let s = match desc_opt.as_deref() {
+                        Some(desc) => fusion2_descriptor_score(desc),
+                        None => 1,
+                    };
+                    if s == 0 {
+                        continue;
+                    }
+                    (RgbVendor::GigabyteRgbFusion2, s)
+                }
+                Some(RgbVendor::AsrockPolychrome) => {
+                    let s = match desc_opt.as_deref() {
+                        Some(desc) => polychrome_descriptor_score(desc),
+                        None => 1,
+                    };
+                    (RgbVendor::AsrockPolychrome, s)
+                }
+                Some(RgbVendor::Demo) | None => {
+                    // Allow unknown MSI VID 0x1462 PIDs ONLY when the report descriptor advertises
+                    // a 185-byte Feature Report 0x52.
+                    if vid == MSI_VID {
+                        if let Some(desc) = desc_opt.as_deref() {
+                            let s = msi_descriptor_score(desc);
+                            if s >= 3 {
+                                (RgbVendor::MsiMysticLight, s)
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
             };
+
             candidates.push(Candidate {
+                vendor,
                 score,
                 dev_path: format!("/dev/{}", entry.file_name().to_string_lossy()),
                 vid,
                 pid,
-                name,
+                name: if name.is_empty() {
+                    vendor.default_device_name().to_string()
+                } else {
+                    name
+                },
             });
         }
         candidates.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
+            a.vendor
+                .priority()
+                .cmp(&b.vendor.priority())
+                .then_with(|| b.score.cmp(&a.score))
                 .then_with(|| a.dev_path.cmp(&b.dev_path))
         });
+        candidates
+    }
 
-        let mut last_err: Option<io::Error> = None;
+    pub fn list_devices() -> Vec<RgbDeviceInfo> {
+        enumerate_candidates()
+            .into_iter()
+            .map(|c| RgbDeviceInfo {
+                vendor: c.vendor,
+                path: c.dev_path,
+                vid: c.vid,
+                pid: c.pid,
+                name: c.name,
+                firmware: String::new(),
+                argb_headers: match c.vendor {
+                    RgbVendor::AsusAura => 3,
+                    RgbVendor::MsiMysticLight
+                    | RgbVendor::GigabyteRgbFusion2
+                    | RgbVendor::AsrockPolychrome => 4,
+                    RgbVendor::Demo => 3,
+                },
+            })
+            .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn open_first_rgb() -> Result<
+        (
+            RgbDeviceInfo,
+            RgbHandle,
+            Option<[u8; MSI_MYSTIC_185_REPORT_SIZE]>,
+        ),
+        RgbError,
+    > {
+        let candidates = enumerate_candidates();
+        let mut last_err: Option<RgbError> = None;
+
         for cand in candidates {
-            match OpenOptions::new()
+            let file = match OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&cand.dev_path)
             {
-                Ok(file) => {
-                    return Ok((
-                        RgbDeviceInfo {
-                            path: cand.dev_path,
-                            vid: cand.vid,
-                            pid: cand.pid,
-                            name: if cand.name.is_empty() {
-                                "ASUS AURA LED Controller".to_string()
-                            } else {
-                                cand.name
-                            },
-                            firmware: String::new(),
-                            argb_headers: 3,
-                        },
-                        AuraHandle(file),
-                    ));
-                }
+                Ok(f) => f,
                 Err(e) => {
-                    last_err = Some(e);
+                    last_err = Some(RgbError::Io(e));
+                    continue;
+                }
+            };
+            let handle = RgbHandle(file);
+
+            if cand.vendor == RgbVendor::MsiMysticLight {
+                let mut snap = [0u8; MSI_MYSTIC_185_REPORT_SIZE];
+                snap[0] = MSI_MYSTIC_185_REPORT_ID;
+                match handle.get_feature(&mut snap) {
+                    Ok(n)
+                        if n >= MSI_MYSTIC_185_REPORT_SIZE
+                            && snap[0] == MSI_MYSTIC_185_REPORT_ID =>
+                    {
+                        return Ok((
+                            RgbDeviceInfo {
+                                vendor: cand.vendor,
+                                path: cand.dev_path,
+                                vid: cand.vid,
+                                pid: cand.pid,
+                                name: cand.name,
+                                firmware: String::new(),
+                                argb_headers: 4,
+                            },
+                            handle,
+                            Some(snap),
+                        ));
+                    }
+                    Ok(_) => {
+                        last_err = Some(RgbError::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MSI Mystic Light feature report 0x52 length/ID mismatch",
+                        )));
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
                 }
             }
+
+            let argb_headers = match cand.vendor {
+                RgbVendor::AsusAura => 3,
+                RgbVendor::MsiMysticLight
+                | RgbVendor::GigabyteRgbFusion2
+                | RgbVendor::AsrockPolychrome => 4,
+                RgbVendor::Demo => 3,
+            };
+            return Ok((
+                RgbDeviceInfo {
+                    vendor: cand.vendor,
+                    path: cand.dev_path,
+                    vid: cand.vid,
+                    pid: cand.pid,
+                    name: cand.name,
+                    firmware: String::new(),
+                    argb_headers,
+                },
+                handle,
+                None,
+            ));
         }
-        Err(match last_err {
-            Some(e) => RgbError::Io(e),
-            None => RgbError::NotFound,
-        })
+
+        Err(last_err.unwrap_or(RgbError::NotFound))
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod platform {
-    use super::{RgbDeviceInfo, RgbError, AURA_REPORT_SIZE};
-    pub struct AuraHandle;
-    impl AuraHandle {
-        pub fn write_report(&self, _report: &[u8; AURA_REPORT_SIZE]) -> Result<(), RgbError> {
+    use super::{RgbDeviceInfo, RgbError, MSI_MYSTIC_185_REPORT_SIZE};
+    pub struct RgbHandle;
+    impl RgbHandle {
+        pub fn write_report(&self, _report: &[u8]) -> Result<(), RgbError> {
+            Err(RgbError::UnsupportedOs)
+        }
+        pub fn set_feature(&self, _report: &[u8]) -> Result<(), RgbError> {
+            Err(RgbError::UnsupportedOs)
+        }
+        pub fn get_feature(&self, _buf: &mut [u8]) -> Result<usize, RgbError> {
             Err(RgbError::UnsupportedOs)
         }
     }
-    pub fn open_first_aura() -> Result<(RgbDeviceInfo, AuraHandle), RgbError> {
+    pub fn list_devices() -> Vec<RgbDeviceInfo> {
+        Vec::new()
+    }
+    #[allow(clippy::type_complexity)]
+    pub fn open_first_rgb() -> Result<
+        (
+            RgbDeviceInfo,
+            RgbHandle,
+            Option<[u8; MSI_MYSTIC_185_REPORT_SIZE]>,
+        ),
+        RgbError,
+    > {
         Err(RgbError::UnsupportedOs)
     }
 }
@@ -2824,5 +3603,511 @@ mod tests {
             aura_descriptor_score(&[0xFE, 0x05, 0x00, 0x06, 0x72, 0xFF, 0x85, 0xEC]),
             0
         );
+    }
+
+    #[test]
+    fn vendor_enum_metadata_and_defaults() {
+        assert_eq!(RgbVendor::ALL.len(), 4);
+        assert_eq!(RgbVendor::AsusAura.as_str(), "asus_aura");
+        assert_eq!(RgbVendor::MsiMysticLight.as_str(), "msi_mystic_light");
+        assert_eq!(
+            RgbVendor::GigabyteRgbFusion2.as_str(),
+            "gigabyte_rgb_fusion2"
+        );
+        assert_eq!(RgbVendor::AsrockPolychrome.as_str(), "asrock_polychrome");
+        assert_eq!(RgbVendor::Demo.as_str(), "demo");
+        assert!(!RgbVendor::AsusAura.display_name().is_empty());
+        assert!(!RgbVendor::MsiMysticLight.display_name().is_empty());
+        assert!(!RgbVendor::GigabyteRgbFusion2.display_name().is_empty());
+        assert!(!RgbVendor::AsrockPolychrome.display_name().is_empty());
+        assert!(!RgbVendor::Demo.display_name().is_empty());
+        assert_eq!(RgbStatus::default().vendor, RgbVendor::Demo);
+        assert_eq!(RgbController::new(true).status().vendor, RgbVendor::Demo);
+    }
+
+    #[test]
+    fn multivendor_vid_pid_matching() {
+        // ASUS Aura: original 8 + newly added 6 PIDs
+        for &pid in KNOWN_AURA_PIDS {
+            assert!(is_aura_device(ASUS_VID, pid));
+            assert_eq!(
+                classify_rgb_vendor(ASUS_VID, pid),
+                Some(RgbVendor::AsusAura)
+            );
+        }
+        for pid in [0x1867u16, 0x1872, 0x18A5, 0x1AA6, 0x1B11, 0x1B4C, 0x19AF] {
+            assert!(is_aura_device(ASUS_VID, pid));
+        }
+        assert!(!is_aura_device(ASUS_VID, 0x0001));
+
+        // MSI Mystic Light
+        for pid in [0x7B85u16, 0x7C91, 0x7C95, 0x7D75, 0x7D99, 0x7E16, 0x7E28] {
+            assert!(is_msi_mystic_light_pid(MSI_VID, pid));
+            assert_eq!(
+                classify_rgb_vendor(MSI_VID, pid),
+                Some(RgbVendor::MsiMysticLight)
+            );
+        }
+        assert!(is_msi_mystic_light_pid(MSI_VID, 0x7A00));
+        assert!(!is_msi_mystic_light_pid(MSI_VID, 0x1234));
+
+        // Gigabyte RGB Fusion 2.0
+        for pid in [0x8297u16, 0x5702, 0x5711] {
+            assert!(is_gigabyte_fusion2_device(GIGABYTE_VID, pid));
+            assert_eq!(
+                classify_rgb_vendor(GIGABYTE_VID, pid),
+                Some(RgbVendor::GigabyteRgbFusion2)
+            );
+        }
+        assert!(!is_gigabyte_fusion2_device(GIGABYTE_VID, 0x1234));
+
+        // ASRock Polychrome
+        assert!(is_asrock_polychrome_device(ASROCK_VID, 0x01A2));
+        assert_eq!(
+            classify_rgb_vendor(ASROCK_VID, 0x01A2),
+            Some(RgbVendor::AsrockPolychrome)
+        );
+        assert!(!is_asrock_polychrome_device(ASROCK_VID, 0x01A3));
+        assert_eq!(classify_rgb_vendor(0x1234, 0x5678), None);
+    }
+
+    #[test]
+    fn msi_mystic_light_185_encoder_preserves_unrelated_zones() {
+        let mut report = [0x5Au8; MSI_MYSTIC_185_REPORT_SIZE];
+        report[0] = MSI_MYSTIC_185_REPORT_ID;
+        report[MSI_OFF_SAVE_DATA] = 0x01;
+
+        // Single channel (JRAINBOW1 = channel 1) updates only offsets 31..42 and save_data.
+        apply_msi_zone_update(
+            &mut report,
+            1,
+            RgbMode::Static,
+            [217, 88, 38],
+            [0, 210, 255],
+            80,
+            5,
+            24,
+            false,
+        );
+        assert_eq!(report[0], 0x52);
+        assert_eq!(report[MSI_OFF_J_RAINBOW_1], MSI_MODE_STATIC);
+        assert_eq!(
+            &report[MSI_OFF_J_RAINBOW_1 + 1..MSI_OFF_J_RAINBOW_1 + 4],
+            &[217, 88, 38]
+        );
+        assert_ne!(report[MSI_OFF_J_RAINBOW_1 + 4] & 0x80, 0); // Hardware-enable bit 7
+        assert_eq!(report[MSI_OFF_J_RAINBOW_1 + 8], 0x80);
+        assert_eq!(report[MSI_OFF_J_RAINBOW_1 + 9], 0x5A); // Zone padding preserved
+        assert_eq!(report[MSI_OFF_J_RAINBOW_1_COUNT], 24);
+        assert_eq!(report[MSI_OFF_SAVE_DATA], 0);
+        // Untouched headers and onboard zones stay 0x5A.
+        assert!(report[MSI_OFF_J_RGB_1..MSI_OFF_J_RAINBOW_1]
+            .iter()
+            .all(|&b| b == 0x5A));
+        assert!(report[MSI_OFF_J_RAINBOW_2..MSI_OFF_J_RGB_2 + 10]
+            .iter()
+            .all(|&b| b == 0x5A));
+
+        // CHANNEL_ALL updates JRGB1, JRAINBOW1, JRAINBOW2, JRGB2 while preserving pipe/corsair/onboard.
+        apply_msi_zone_update(
+            &mut report,
+            CHANNEL_ALL,
+            RgbMode::DualGradient,
+            [10, 20, 30],
+            [40, 50, 60],
+            100,
+            10,
+            99, // clamped to MAX_CONFIG_LEDS (60)
+            true,
+        );
+        for off in [
+            MSI_OFF_J_RGB_1,
+            MSI_OFF_J_RAINBOW_1,
+            MSI_OFF_J_RAINBOW_2,
+            MSI_OFF_J_RGB_2,
+        ] {
+            assert_eq!(report[off], MSI_MODE_BREATHING);
+            assert_eq!(&report[off + 1..off + 4], &[10, 20, 30]);
+            assert_eq!(&report[off + 5..off + 8], &[40, 50, 60]);
+            assert_eq!(report[off + 4], ((10 << 2) | 2) | 0x80);
+        }
+        assert_eq!(report[MSI_OFF_J_RAINBOW_1_COUNT], MAX_CONFIG_LEDS);
+        assert_eq!(report[MSI_OFF_J_RAINBOW_2_COUNT], MAX_CONFIG_LEDS);
+        assert!(report[11..31].iter().all(|&b| b == 0x5A)); // j_pipe_1 & j_pipe_2
+        assert!(report[53..174].iter().all(|&b| b == 0x5A)); // j_corsair & on_board_led
+        assert_eq!(report[MSI_OFF_SAVE_DATA], 1);
+
+        // Rainbow clears color_flags; Off clears mode and flags.
+        apply_msi_zone_update(
+            &mut report,
+            0,
+            RgbMode::RainbowWave,
+            [1, 2, 3],
+            [4, 5, 6],
+            50,
+            1,
+            16,
+            false,
+        );
+        assert_eq!(report[MSI_OFF_J_RGB_1], MSI_MODE_RAINBOW_WAVE);
+        assert_eq!(report[MSI_OFF_J_RGB_1 + 8], 0x00);
+
+        apply_msi_zone_update(
+            &mut report,
+            0,
+            RgbMode::Off,
+            [255, 255, 255],
+            [255, 255, 255],
+            100,
+            10,
+            16,
+            false,
+        );
+        assert_eq!(report[MSI_OFF_J_RGB_1], MSI_MODE_OFF);
+        assert_eq!(&report[MSI_OFF_J_RGB_1 + 1..MSI_OFF_J_RGB_1 + 9], &[0; 8]);
+    }
+
+    #[test]
+    fn gigabyte_fusion2_packet_encoder_uses_bgr_and_zones() {
+        let (eff, col, bright, period) =
+            fusion2_mode_params(RgbMode::Static, [0x11, 0x22, 0x33], 100, 5);
+        assert_eq!(
+            (eff, col, bright, period),
+            (0x01, [0x11, 0x22, 0x33], 100, 0)
+        );
+
+        let (off_eff, off_col, off_bright, _) =
+            fusion2_mode_params(RgbMode::Off, [0xFF, 0xFF, 0xFF], 100, 5);
+        assert_eq!((off_eff, off_col, off_bright), (0x01, [0, 0, 0], 0));
+
+        let (b_eff, _, _, b_period) = fusion2_mode_params(RgbMode::Breathing, [255, 0, 0], 80, 1);
+        assert_eq!((b_eff, b_period), (FUSION2_EFFECT_PULSE, 3000));
+        assert_eq!(
+            fusion2_mode_params(RgbMode::Pulse, [255, 0, 0], 80, 5).0,
+            FUSION2_EFFECT_FLASH
+        );
+        assert_eq!(
+            fusion2_mode_params(RgbMode::ColorCycle, [255, 0, 0], 80, 5).0,
+            FUSION2_EFFECT_COLOR_CYCLE
+        );
+        assert_eq!(
+            fusion2_mode_params(RgbMode::RainbowWave, [255, 0, 0], 80, 5).0,
+            FUSION2_EFFECT_COLOR_CYCLE
+        );
+        assert_eq!(
+            fusion2_mode_params(RgbMode::Comet, [255, 0, 0], 80, 10).0,
+            FUSION2_EFFECT_DOUBLE_FLASH
+        );
+
+        let pkt = build_fusion2_zone_packet(3, FUSION2_EFFECT_PULSE, [0xAA, 0xBB, 0xCC], 85, 1200);
+        assert_eq!(pkt[0], 0xCC);
+        assert_eq!(pkt[1], 0x23);
+        assert_eq!(pkt[2], 0x08);
+        assert_eq!(pkt[11], FUSION2_EFFECT_PULSE);
+        assert_eq!(pkt[12], 85);
+        assert_eq!(pkt[13], 0);
+        assert_eq!(&pkt[14..17], &[0xCC, 0xBB, 0xAA]); // BGR order
+        assert_eq!(&pkt[22..24], &1200u16.to_le_bytes());
+        assert_eq!(&pkt[28..30], &1200u16.to_le_bytes());
+
+        let commit = build_fusion2_commit_packet();
+        assert_eq!(&commit[0..3], &[0xCC, 0x28, 0xFF]);
+        assert!(commit[3..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn asrock_polychrome_packet_encoder_and_speed() {
+        assert_eq!(polychrome_mode_byte(RgbMode::Off), POLYCHROME_MODE_OFF);
+        assert_eq!(
+            polychrome_mode_byte(RgbMode::Static),
+            POLYCHROME_MODE_STATIC
+        );
+        assert_eq!(
+            polychrome_mode_byte(RgbMode::Breathing),
+            POLYCHROME_MODE_BREATHING
+        );
+        assert_eq!(polychrome_mode_byte(RgbMode::Pulse), POLYCHROME_MODE_STROBE);
+        assert_eq!(
+            polychrome_mode_byte(RgbMode::ColorCycle),
+            POLYCHROME_MODE_SPECTRUM_CYCLE
+        );
+        assert_eq!(polychrome_mode_byte(RgbMode::Comet), POLYCHROME_MODE_WAVE);
+        assert_eq!(
+            polychrome_mode_byte(RgbMode::RainbowWave),
+            POLYCHROME_MODE_RAINBOW
+        );
+        assert_eq!(polychrome_speed_byte(1), 255);
+        assert_eq!(polychrome_speed_byte(10), 0);
+
+        let all_pkt = build_polychrome_zone_packet(
+            CHANNEL_ALL,
+            POLYCHROME_MODE_RAINBOW,
+            [12, 34, 56],
+            10,
+            100,
+        );
+        assert_eq!(all_pkt.len(), 65);
+        assert_eq!(
+            &all_pkt[0..11],
+            &[0x00, 0x10, 0x00, 0x00, 0x0E, 12, 34, 56, 0, 255, 1]
+        );
+
+        let single_pkt =
+            build_polychrome_zone_packet(2, POLYCHROME_MODE_STATIC, [200, 100, 50], 1, 50);
+        assert_eq!(
+            &single_pkt[0..11],
+            &[0x00, 0x10, 0x00, 2, 0x01, 200, 100, 50, 255, 127, 0]
+        );
+    }
+
+    #[test]
+    fn vendor_hid_descriptor_scorers() {
+        // MSI report ID 0x52, report size 8 bits, report count 184, Feature (0xB1, 0x02)
+        assert_eq!(
+            msi_descriptor_score(&[0x85, 0x52, 0x75, 0x08, 0x95, 0xB8, 0xB1, 0x02]),
+            3
+        );
+        // Push/Pop preserves report ID 0x52 and 185-byte feature report
+        assert_eq!(
+            msi_descriptor_score(&[0x85, 0x52, 0xA4, 0x75, 0x08, 0x95, 0xB9, 0xB1, 0x02, 0xB4]),
+            3
+        );
+        // Feature report 0x52 with different size scores 2 (still live-checked)
+        assert_eq!(
+            msi_descriptor_score(&[0x85, 0x52, 0x75, 0x08, 0x95, 0x40, 0xB1, 0x02]),
+            2
+        );
+        // Long item bytes must not falsely match
+        assert_eq!(
+            msi_descriptor_score(&[0xFE, 0x06, 0x00, 0x85, 0x52, 0x75, 0x08, 0x95, 0xB8]),
+            0
+        );
+
+        // Gigabyte RGB Fusion 2.0 (UP 0xFF89, RID 0xCC)
+        assert_eq!(fusion2_descriptor_score(&[0x06, 0x89, 0xFF, 0x85, 0xCC]), 3);
+        assert_eq!(fusion2_descriptor_score(&[0x85, 0xCC]), 2);
+        assert_eq!(fusion2_descriptor_score(&[0x05, 0x01, 0x09, 0x06]), 0);
+
+        // ASRock Polychrome prefers vendor usage pages but keeps readable single interface
+        assert_eq!(polychrome_descriptor_score(&[0x06, 0x00, 0xFF]), 3);
+        assert_eq!(polychrome_descriptor_score(&[0x05, 0x01, 0x09, 0x04]), 2);
+    }
+
+    #[test]
+    fn non_aura_mode_dispatch_and_edge_triggered_crit_flash() {
+        // Initial animated mode sends once, then becomes Noop while parameters match.
+        let a1 = plan_non_aura_action(
+            false,
+            0.0,
+            RgbMode::RainbowWave,
+            true,
+            [217, 88, 38],
+            [0, 210, 255],
+            80,
+            5,
+            45.0,
+            &DEFAULT_TEMP_STOPS,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            a1,
+            NonAuraAction::SendMode {
+                mode: RgbMode::RainbowWave,
+                ..
+            }
+        ));
+        let a2 = plan_non_aura_action(
+            false,
+            0.35,
+            RgbMode::RainbowWave,
+            false,
+            [217, 88, 38],
+            [0, 210, 255],
+            80,
+            5,
+            45.0,
+            &DEFAULT_TEMP_STOPS,
+            None,
+            None,
+            Some([217, 88, 38]),
+            Some([0, 210, 255]),
+            Some(80),
+            Some(5),
+        );
+        assert_eq!(a2, NonAuraAction::Noop);
+
+        // TempReactive updates only when mapped RGB changes and must not double-scale brightness.
+        let cool_rgb = scale_brightness(temp_to_rgb_stops(35.0, &DEFAULT_TEMP_STOPS), 50);
+        let t_same = plan_non_aura_action(
+            false,
+            0.0,
+            RgbMode::TempReactive,
+            false,
+            [0, 0, 0],
+            [0, 0, 0],
+            50,
+            5,
+            35.0,
+            &DEFAULT_TEMP_STOPS,
+            None,
+            Some(cool_rgb),
+            None,
+            None,
+            Some(50),
+            Some(5),
+        );
+        assert_eq!(t_same, NonAuraAction::Noop);
+        let hot_raw = temp_to_rgb_stops(90.0, &DEFAULT_TEMP_STOPS);
+        let hot_50 = scale_brightness(hot_raw, 50);
+        let t_hot = plan_non_aura_action(
+            false,
+            0.0,
+            RgbMode::TempReactive,
+            false,
+            [0, 0, 0],
+            [0, 0, 0],
+            50,
+            5,
+            90.0,
+            &DEFAULT_TEMP_STOPS,
+            None,
+            Some(cool_rgb),
+            None,
+            None,
+            Some(50),
+            Some(5),
+        );
+        match t_hot {
+            NonAuraAction::SendMode {
+                mode: RgbMode::TempReactive,
+                primary,
+                brightness,
+                is_temp_reactive: true,
+                ..
+            } => {
+                assert_eq!(primary, hot_50);
+                assert_eq!(brightness, 100);
+                // Downstream Gigabyte and ASRock encoders must preserve `hot_50` without re-scaling.
+                let (_, gb_rgb, gb_bright, _) =
+                    fusion2_mode_params(RgbMode::TempReactive, primary, brightness, 5);
+                assert_eq!((gb_rgb, gb_bright), (hot_50, 100));
+                let ar_pkt = build_polychrome_zone_packet(
+                    CHANNEL_ALL,
+                    POLYCHROME_MODE_STATIC,
+                    primary,
+                    5,
+                    brightness,
+                );
+                assert_eq!(&ar_pkt[5..8], &hot_50);
+                assert_eq!(ar_pkt[9], 255);
+            }
+            other => panic!("expected TempReactive SendMode, got {other:?}"),
+        }
+        let t_zero = plan_non_aura_action(
+            false,
+            0.0,
+            RgbMode::TempReactive,
+            true,
+            [0, 0, 0],
+            [0, 0, 0],
+            0,
+            5,
+            90.0,
+            &DEFAULT_TEMP_STOPS,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            t_zero,
+            NonAuraAction::SendMode {
+                mode: RgbMode::TempReactive,
+                primary: [0, 0, 0],
+                brightness: 0,
+                is_temp_reactive: true,
+                ..
+            }
+        ));
+
+        // Crit alert flashes only on half-cycle edge transitions.
+        let c_on = plan_non_aura_action(
+            true,
+            0.1,
+            RgbMode::Static,
+            false,
+            [0, 210, 255],
+            [0, 0, 0],
+            80,
+            5,
+            95.0,
+            &DEFAULT_TEMP_STOPS,
+            None,
+            None,
+            Some([0, 210, 255]),
+            Some([0, 0, 0]),
+            Some(80),
+            Some(5),
+        );
+        assert!(matches!(
+            c_on,
+            NonAuraAction::SendMode {
+                mode: RgbMode::Static,
+                crit_flash_on: Some(true),
+                ..
+            }
+        ));
+        let c_hold = plan_non_aura_action(
+            true,
+            0.25,
+            RgbMode::Static,
+            false,
+            [0, 210, 255],
+            [0, 0, 0],
+            80,
+            5,
+            95.0,
+            &DEFAULT_TEMP_STOPS,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(c_hold, NonAuraAction::Noop);
+        let c_off = plan_non_aura_action(
+            true,
+            0.75,
+            RgbMode::Static,
+            false,
+            [0, 210, 255],
+            [0, 0, 0],
+            80,
+            5,
+            95.0,
+            &DEFAULT_TEMP_STOPS,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            c_off,
+            NonAuraAction::SendMode {
+                mode: RgbMode::Static,
+                crit_flash_on: Some(false),
+                ..
+            }
+        ));
     }
 }

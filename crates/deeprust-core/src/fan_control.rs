@@ -2,8 +2,9 @@
 //!
 //! Zero external dependencies — pure Rust `std` with:
 //! - **Demo mode**: realistic 5-channel software simulation for testing without hardware access.
-//! - **Windows**: optional Nuvoton NCT677x/NCT679x Super I/O control via user-installed
-//!   `PawnIOLib.dll` + `LpcIO.bin`, guarded by `Global\Access_ISABUS.HTP.Method`.
+//! - **Windows**: optional Nuvoton NCT677x/NCT679x (RPM + PWM) & NCT6683D/6686D/6687D
+//!   (read-only RPM) and ITE IT86xx/IT87xx (16-bit RPM + PWM) Super I/O control via
+//!   user-installed `PawnIOLib.dll` + `LpcIO.bin`, guarded by `Global\Access_ISABUS.HTP.Method`.
 //! - **Linux**: native `/sys/class/hwmon/hwmon*/pwm[1-9]` control.
 //!
 //! Safety invariant: `FanControlConfig::default()` starts in motherboard/BIOS control mode
@@ -26,6 +27,138 @@ const TEMP_HYSTERESIS_C: f32 = 2.0;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum fan channels tracked across a single Windows Super I/O session.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const MAX_SUPERIO_FANS: usize = 7;
+
+/// Maximum fan/PWM channels exposed by supported ITE IT86xx/IT87xx chips (`it87.c`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const MAX_ITE_FANS: usize = 6;
+
+/// Super I/O chip family detected via PawnIO `LpcIO.bin`.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SuperIoKind {
+    NuvotonNct677x,
+    NuvotonNct668x,
+    Ite,
+}
+
+/// Metadata for a detected Super I/O chip.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SuperIoChipInfo {
+    pub kind: SuperIoKind,
+    pub chip_id: u16,
+    pub name: &'static str,
+    pub fan_count: usize,
+    pub pwm_count: usize,
+}
+
+/// Classify a Nuvoton Super I/O device ID (`reg 0x20` = `hi`, `reg 0x21` = `lo`).
+///
+/// Checks `NCT6683D` (`0xC73x`), `NCT6686D` (`0xD44x`), and `NCT6687D` (`0xD59x`) first using a
+/// `0xFFF0` mask so they never collide with `NCT679x` chips sharing high bytes `0xD4`/`0xD5`.
+/// `NCT668x` chips expose read-only RPM (`pwm_count = 0`) because their EC PWM curve layouts vary
+/// across motherboard firmware revisions.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_nuvoton_chip(hi: u8, lo: u8) -> Option<SuperIoChipInfo> {
+    if lo == 0xFF {
+        return None;
+    }
+    let id = ((hi as u16) << 8) | (lo as u16);
+    match id & 0xFFF0 {
+        0xC730 => {
+            return Some(SuperIoChipInfo {
+                kind: SuperIoKind::NuvotonNct668x,
+                chip_id: id,
+                name: "NCT6683D",
+                fan_count: MAX_SUPERIO_FANS,
+                pwm_count: 0,
+            });
+        }
+        0xD440 => {
+            return Some(SuperIoChipInfo {
+                kind: SuperIoKind::NuvotonNct668x,
+                chip_id: id,
+                name: "NCT6686D",
+                fan_count: MAX_SUPERIO_FANS,
+                pwm_count: 0,
+            });
+        }
+        0xD590 => {
+            return Some(SuperIoChipInfo {
+                kind: SuperIoKind::NuvotonNct668x,
+                chip_id: id,
+                name: "NCT6687D",
+                fan_count: MAX_SUPERIO_FANS,
+                pwm_count: 0,
+            });
+        }
+        _ => {}
+    }
+
+    let (name, fan_count, pwm_count) = match hi {
+        0xC3 => ("NCT6776", 5, 3), // NCT6776 only exposes 3 PWM control banks safely.
+        0xC5 => ("NCT6779", 5, 5),
+        0xC8 => ("NCT6791", 5, 5),
+        0xC9 => ("NCT6792", 5, 5),
+        0xD1 => ("NCT6793", 7, 7),
+        0xD3 => ("NCT6795", 7, 7),
+        0xD4 => {
+            if (id & 0xFFF8) == 0xD428 {
+                ("NCT6798", 7, 7)
+            } else if (id & 0xFFF0) == 0xD450 {
+                ("NCT6797", 7, 7)
+            } else {
+                ("NCT6796", 7, 7)
+            }
+        }
+        0xD5 => ("NCT679x", 7, 7),
+        0xD8 => ("NCT6799", 7, 7),
+        _ => return None,
+    };
+
+    Some(SuperIoChipInfo {
+        kind: SuperIoKind::NuvotonNct677x,
+        chip_id: id,
+        name,
+        fan_count,
+        pwm_count,
+    })
+}
+
+/// Classify a supported ITE IT86xx/IT87xx Super I/O device ID (`reg 0x20` = `hi`, `reg 0x21` = `lo`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_ite_chip(hi: u8, lo: u8) -> Option<SuperIoChipInfo> {
+    let id = ((hi as u16) << 8) | (lo as u16);
+    let (name, fan_count, pwm_count) = match id {
+        0x8721 => ("IT8721F", 3, 3),
+        0x8728 => ("IT8728F", 5, 3),
+        0x8771 => ("IT8771E", 3, 3),
+        0x8772 => ("IT8772E", 3, 3),
+        0x8620 => ("IT8620E", 5, 5),
+        0x8625 => ("IT8625E", 6, 6),
+        0x8628 => ("IT8628E", 5, 5),
+        0x8655 => ("IT8655E", 5, 3),
+        0x8665 => ("IT8665E", 6, 6),
+        0x8686 => ("IT8686E", 6, 6),
+        0x8688 => ("IT8688E", 6, 6),
+        0x8689 => ("IT8689E", 6, 6),
+        0x8696 => ("IT8696E", 6, 6),
+        0x8733 | 0x8792 => ("IT8792E", 3, 3),
+        0x8695 => ("IT8795E", 3, 3),
+        _ => return None,
+    };
+    Some(SuperIoChipInfo {
+        kind: SuperIoKind::Ite,
+        chip_id: id,
+        name,
+        fan_count,
+        pwm_count,
+    })
+}
+
 /// Nuvoton NCT677x/NCT679x Super I/O control register banks for FAN1..FAN7.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const FAN_CTRL_BANKS: [u8; 7] = [0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0B];
@@ -33,6 +166,30 @@ pub(crate) const FAN_CTRL_BANKS: [u8; 7] = [0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 
 /// Nuvoton NCT677x/NCT679x live PWM output registers in bank `0x00` for FAN1..FAN7.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const FAN_PWM_OUT_REG: [u8; 7] = [0x01, 0x03, 0x11, 0x13, 0x15, 0x17, 0x29];
+
+/// ITE Environment Controller 16-bit fan tachometer low-byte registers (`IT87_REG_FAN`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const ITE_REG_FAN: [u8; MAX_ITE_FANS] = [0x0D, 0x0E, 0x0F, 0x80, 0x82, 0x4C];
+
+/// ITE Environment Controller 16-bit fan tachometer high-byte registers (`IT87_REG_FANX`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const ITE_REG_FANX: [u8; MAX_ITE_FANS] = [0x18, 0x19, 0x1A, 0x81, 0x83, 0x4D];
+
+/// Standard ITE PWM control registers (`IT87_REG_PWM`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const ITE_REG_PWM: [u8; MAX_ITE_FANS] = [0x15, 0x16, 0x17, 0x7F, 0xA7, 0xAF];
+
+/// Alternate ITE PWM control registers for IT8655E / IT8665E (`IT87_REG_PWM_8665`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const ITE_REG_PWM_8665: [u8; MAX_ITE_FANS] = [0x15, 0x16, 0x17, 0x1E, 0x1F, 0x92];
+
+/// ITE manual PWM duty-cycle registers for `FEAT_NEWER_AUTOPWM` chips (`IT87_REG_PWM_DUTY`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const ITE_REG_PWM_DUTY: [u8; MAX_ITE_FANS] = [0x63, 0x6B, 0x73, 0x7B, 0xA3, 0xAB];
+
+/// Base EC register offset for NCT6683D / NCT6686D / NCT6687D fan RPMs (`NCT6683_REG_FAN_RPM`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const NCT668X_REG_FAN_RPM_BASE: u16 = 0x0140;
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn nuvoton_ctrl_bank(channel_idx: usize) -> Option<u8> {
@@ -42,6 +199,62 @@ pub(crate) fn nuvoton_ctrl_bank(channel_idx: usize) -> Option<u8> {
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn nuvoton_pwm_out_reg(channel_idx: usize) -> Option<u8> {
     FAN_PWM_OUT_REG.get(channel_idx).copied()
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ite_pwm_ctrl_reg(chip_id: u16, channel_idx: usize) -> Option<u8> {
+    let table = if matches!(chip_id, 0x8655 | 0x8665) {
+        &ITE_REG_PWM_8665
+    } else {
+        &ITE_REG_PWM
+    };
+    table.get(channel_idx).copied()
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ite_pwm_duty_reg(channel_idx: usize) -> Option<u8> {
+    ITE_REG_PWM_DUTY.get(channel_idx).copied()
+}
+
+/// Compute the manual software-PWM control register value for an ITE chip.
+///
+/// Clears bit 7 (SmartGuardian automatic mode). On `IT8689E` (`0x8689`), matching Linux
+/// `frankcrawford/it87` #96 and LibreHardwareMonitor, all low 7 bits must be set (`0x7F`) so the
+/// chip unlinks its internal thermal source map and honors `IT87_REG_PWM_DUTY`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ite_manual_pwm_ctrl(chip_id: u16, cur_ctrl: u8) -> u8 {
+    if chip_id == 0x8689 {
+        0x7F
+    } else {
+        cur_ctrl & 0x7F
+    }
+}
+
+/// Convert an ITE 16-bit tachometer reading (`lo` from `IT87_REG_FAN`, `hi` from `IT87_REG_FANX`)
+/// into RPM using Linux `it87.c`'s `FAN16_FROM_REG(val) = 1350000 / (val * 2)`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ite_fan16_rpm(lo: u8, hi: u8) -> u32 {
+    let raw = ((hi as u16) << 8) | (lo as u16);
+    if raw == 0 || raw == 0xFFFF {
+        return 0;
+    }
+    let rpm = 1_350_000u32 / (u32::from(raw) * 2);
+    if (1..=15_000).contains(&rpm) {
+        rpm
+    } else {
+        0
+    }
+}
+
+/// Convert a Nuvoton big-endian RPM register pair (`hi`, `lo`) into RPM.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn nuvoton_rpm_raw(hi: u8, lo: u8) -> u32 {
+    let raw = ((hi as u32) << 8) | (lo as u32);
+    if (1..=15_000).contains(&raw) {
+        raw
+    } else {
+        0
+    }
 }
 
 fn is_valid_cpu_temp(temp_c: f32) -> bool {
@@ -1102,33 +1315,52 @@ fn fallback_states(cfg: &FanControlConfig, external_fans: &[FanReading]) -> Vec<
 }
 
 // ---------------------------------------------------------------------------
-// Windows backend: Nuvoton NCT677x / NCT679x via PawnIO LpcIO.bin
+// Windows backend: Nuvoton NCT677x/NCT679x/NCT668x & ITE IT86xx/IT87xx via PawnIO LpcIO.bin
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
 mod win_backend {
     use super::{
-        apply_smoothness, evaluate_curve, install_emergency_panic_hook, nuvoton_ctrl_bank,
-        nuvoton_pwm_out_reg, pct_to_raw, raw_to_pct, FanChannelState, FanControlConfig,
-        FanControllerStatus, TempAction, TempGuard, FAILSAFE_PWM_PCT, TEMP_HYSTERESIS_C,
+        apply_smoothness, evaluate_curve, install_emergency_panic_hook, ite_fan16_rpm,
+        ite_manual_pwm_ctrl, ite_pwm_ctrl_reg, ite_pwm_duty_reg, nuvoton_ctrl_bank,
+        nuvoton_pwm_out_reg, nuvoton_rpm_raw, pct_to_raw, raw_to_pct, FanChannelState,
+        FanControlConfig, FanControllerStatus, SuperIoKind, TempAction, TempGuard,
+        FAILSAFE_PWM_PCT, ITE_REG_FAN, ITE_REG_FANX, MAX_ITE_FANS, NCT668X_REG_FAN_RPM_BASE,
+        TEMP_HYSTERESIS_C,
     };
     use crate::logger::log_warn;
     use crate::win_util::{LpcIoAccess, LpcIoOpenError, SharedLpcIo, MAX_NUVOTON_FANS};
     use std::sync::{Arc, Mutex, Weak};
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct IteSavedState {
+        ctrl: u8,
+        duty: u8,
+    }
+
     struct EmergencyWinState {
         lpc: Weak<SharedLpcIo>,
+        chip_kind: SuperIoKind,
+        chip_id_full: u16,
         saved_modes: [Option<u8>; MAX_NUVOTON_FANS],
+        saved_ite: [Option<IteSavedState>; MAX_ITE_FANS],
     }
 
     static EMERGENCY_WIN: Mutex<Option<EmergencyWinState>> = Mutex::new(None);
 
-    fn sync_emergency(lpc: &Arc<SharedLpcIo>, saved_modes: &[Option<u8>; MAX_NUVOTON_FANS]) {
+    fn sync_emergency(
+        lpc: &Arc<SharedLpcIo>,
+        saved_modes: &[Option<u8>; MAX_NUVOTON_FANS],
+        saved_ite: &[Option<IteSavedState>; MAX_ITE_FANS],
+    ) {
         if let Ok(mut slot) = EMERGENCY_WIN.try_lock() {
-            if saved_modes.iter().any(Option::is_some) {
+            if saved_modes.iter().any(Option::is_some) || saved_ite.iter().any(Option::is_some) {
                 *slot = Some(EmergencyWinState {
                     lpc: Arc::downgrade(lpc),
+                    chip_kind: lpc.chip_kind,
+                    chip_id_full: lpc.chip_id_full,
                     saved_modes: *saved_modes,
+                    saved_ite: *saved_ite,
                 });
             } else {
                 *slot = None;
@@ -1146,27 +1378,51 @@ mod win_backend {
         let Some(lpc) = state.lpc.upgrade() else {
             return;
         };
-        let _ = lpc.try_with_locked(|io| {
-            for (i, slot) in state
-                .saved_modes
-                .iter_mut()
-                .enumerate()
-                .take(lpc.pwm_count.min(MAX_NUVOTON_FANS))
-            {
-                if let Some(orig_mode) = *slot {
-                    if let Some(bank) = nuvoton_ctrl_bank(i) {
-                        if io.select_bank(bank) && io.write_reg(0x02, orig_mode) {
-                            *slot = None;
+        let _ = lpc.try_with_locked(|io| match state.chip_kind {
+            SuperIoKind::NuvotonNct677x => {
+                for (i, slot) in state
+                    .saved_modes
+                    .iter_mut()
+                    .enumerate()
+                    .take(lpc.pwm_count.min(MAX_NUVOTON_FANS))
+                {
+                    if let Some(orig_mode) = *slot {
+                        if let Some(bank) = nuvoton_ctrl_bank(i) {
+                            if io.select_bank(bank) && io.write_reg(0x02, orig_mode) {
+                                *slot = None;
+                            }
                         }
                     }
                 }
             }
+            SuperIoKind::Ite => {
+                for (i, slot) in state
+                    .saved_ite
+                    .iter_mut()
+                    .enumerate()
+                    .take(lpc.pwm_count.min(MAX_ITE_FANS))
+                {
+                    if let Some(saved) = *slot {
+                        if let (Some(ctrl_reg), Some(duty_reg)) =
+                            (ite_pwm_ctrl_reg(state.chip_id_full, i), ite_pwm_duty_reg(i))
+                        {
+                            let duty_ok = io.write_reg(duty_reg, saved.duty);
+                            let ctrl_ok = io.write_reg(ctrl_reg, saved.ctrl);
+                            if duty_ok && ctrl_ok {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+            }
+            SuperIoKind::NuvotonNct668x => {}
         });
     }
 
     pub struct PawnIoFanBackend {
         lpc: Arc<SharedLpcIo>,
         saved_modes: [Option<u8>; MAX_NUVOTON_FANS],
+        saved_ite: [Option<IteSavedState>; MAX_ITE_FANS],
         current_pwm: [f32; MAX_NUVOTON_FANS],
         pwm_initialized: [bool; MAX_NUVOTON_FANS],
         last_good_rpm: [u32; MAX_NUVOTON_FANS],
@@ -1291,25 +1547,46 @@ mod win_backend {
                             backend_name: "pawnio-lpcio",
                             available: false,
                             needs_admin: false,
-                            note: "No supported Nuvoton NCT677x/NCT679x Super I/O chip detected"
+                            note: "No supported Nuvoton (NCT677x/NCT679x/NCT668x) or ITE (IT86xx/IT87xx) Super I/O chip detected"
                                 .to_string(),
                         },
                     );
                 }
             };
 
-            let status = FanControllerStatus {
-                backend_name: "pawnio-lpcio",
-                available: true,
-                needs_admin: false,
-                note: format!(
-                    "Nuvoton Super I/O 0x{:02X} ({} fan / {} PWM channels, HWM 0x{:04X})",
-                    lpc.chip_id, lpc.fan_count, lpc.pwm_count, lpc.hwm_base
-                ),
+            let status = match lpc.chip_kind {
+                SuperIoKind::NuvotonNct677x => FanControllerStatus {
+                    backend_name: "pawnio-lpcio",
+                    available: lpc.pwm_count > 0,
+                    needs_admin: false,
+                    note: format!(
+                        "Nuvoton {} (0x{:04X}, {} fan / {} PWM channels, HWM 0x{:04X})",
+                        lpc.chip_name, lpc.chip_id_full, lpc.fan_count, lpc.pwm_count, lpc.hwm_base
+                    ),
+                },
+                SuperIoKind::NuvotonNct668x => FanControllerStatus {
+                    backend_name: "pawnio-lpcio",
+                    available: false,
+                    needs_admin: false,
+                    note: format!(
+                        "Nuvoton {} (0x{:04X}, {} fan RPM channels, EC 0x{:04X}; read-only RPM — PWM control disabled for board safety)",
+                        lpc.chip_name, lpc.chip_id_full, lpc.fan_count, lpc.hwm_base
+                    ),
+                },
+                SuperIoKind::Ite => FanControllerStatus {
+                    backend_name: "pawnio-lpcio",
+                    available: lpc.pwm_count > 0,
+                    needs_admin: false,
+                    note: format!(
+                        "ITE {} (0x{:04X}, {} fan / {} PWM channels, EC 0x{:04X})",
+                        lpc.chip_name, lpc.chip_id_full, lpc.fan_count, lpc.pwm_count, lpc.hwm_base
+                    ),
+                },
             };
             let backend = Self {
                 lpc,
                 saved_modes: [None; MAX_NUVOTON_FANS],
+                saved_ite: [None; MAX_ITE_FANS],
                 current_pwm: [0.0; MAX_NUVOTON_FANS],
                 pwm_initialized: [false; MAX_NUVOTON_FANS],
                 last_good_rpm: [0; MAX_NUVOTON_FANS],
@@ -1345,24 +1622,72 @@ mod win_backend {
             ok
         }
 
+        fn restore_ite_channel_locked(
+            chip_id_full: u16,
+            saved_ite: &mut [Option<IteSavedState>; MAX_ITE_FANS],
+            io: &LpcIoAccess<'_>,
+            i: usize,
+        ) -> bool {
+            let Some(saved) = saved_ite[i] else {
+                return true;
+            };
+            let (Some(ctrl_reg), Some(duty_reg)) =
+                (ite_pwm_ctrl_reg(chip_id_full, i), ite_pwm_duty_reg(i))
+            else {
+                log_warn(&format!(
+                    "fan_control: channel index {i} exceeds ITE PWM register table"
+                ));
+                return false;
+            };
+            let duty_ok = io.write_reg(duty_reg, saved.duty);
+            let ctrl_ok = io.write_reg(ctrl_reg, saved.ctrl);
+            if duty_ok && ctrl_ok {
+                saved_ite[i] = None;
+                true
+            } else {
+                log_warn(&format!(
+                    "fan_control: failed to restore ITE fan{} (ctrl 0x{ctrl_reg:02X}=0x{:02X}, duty 0x{duty_reg:02X}=0x{:02X})",
+                    i + 1,
+                    saved.ctrl,
+                    saved.duty
+                ));
+                false
+            }
+        }
+
         fn restore_with_timeout(&mut self, total_ms: u32, step_ms: u32) {
-            if self.lpc.hwm_base < 0x100 || !self.saved_modes.iter().any(Option::is_some) {
+            let has_saved = self.saved_modes.iter().any(Option::is_some)
+                || self.saved_ite.iter().any(Option::is_some);
+            if self.lpc.hwm_base < 0x100 || !has_saved {
                 return;
             }
-            let pwm_count = self.lpc.pwm_count.min(MAX_NUVOTON_FANS);
+            let chip_kind = self.lpc.chip_kind;
+            let chip_id_full = self.lpc.chip_id_full;
+            let pwm_count = self.lpc.pwm_count;
             let saved_modes = &mut self.saved_modes;
-            let locked = self.lpc.with_locked(total_ms, step_ms, |io| {
-                for i in 0..pwm_count {
-                    Self::restore_channel_locked(saved_modes, io, i);
-                }
-            });
+            let saved_ite = &mut self.saved_ite;
+            let locked = self
+                .lpc
+                .with_locked(total_ms, step_ms, |io| match chip_kind {
+                    SuperIoKind::NuvotonNct677x => {
+                        for i in 0..pwm_count.min(MAX_NUVOTON_FANS) {
+                            Self::restore_channel_locked(saved_modes, io, i);
+                        }
+                    }
+                    SuperIoKind::Ite => {
+                        for i in 0..pwm_count.min(MAX_ITE_FANS) {
+                            Self::restore_ite_channel_locked(chip_id_full, saved_ite, io, i);
+                        }
+                    }
+                    SuperIoKind::NuvotonNct668x => {}
+                });
             if locked.is_none() {
                 log_warn(&format!(
                     "fan_control: timed out acquiring ISA mutex after {total_ms}ms during restore"
                 ));
             }
             self.temp_guard.reset();
-            sync_emergency(&self.lpc, &self.saved_modes);
+            sync_emergency(&self.lpc, &self.saved_modes, &self.saved_ite);
         }
 
         pub fn restore_motherboard_control(&mut self) {
@@ -1370,6 +1695,290 @@ mod win_backend {
         }
 
         pub fn update(
+            &mut self,
+            cfg: &FanControlConfig,
+            cpu_temp_c: f32,
+            dt_secs: f32,
+        ) -> Vec<FanChannelState> {
+            match self.lpc.chip_kind {
+                SuperIoKind::NuvotonNct677x => self.update_nuvoton(cfg, cpu_temp_c, dt_secs),
+                SuperIoKind::NuvotonNct668x => self.update_nct668x_readonly(cfg),
+                SuperIoKind::Ite => self.update_ite(cfg, cpu_temp_c, dt_secs),
+            }
+        }
+
+        fn update_nct668x_readonly(&mut self, cfg: &FanControlConfig) -> Vec<FanChannelState> {
+            let fan_count = self.lpc.fan_count.min(MAX_NUVOTON_FANS);
+            let mut out = Vec::with_capacity(fan_count);
+            if self.lpc.hwm_base < 0x100 || fan_count == 0 {
+                return out;
+            }
+            let last_good_rpm = &mut self.last_good_rpm;
+            let miss_count = &mut self.miss_count;
+            let updated = self.lpc.with_locked(80, 0, |io| {
+                // Read sequentially from 0x140 upward to avoid NCT6687D's isolated-read zero quirk.
+                let mut raw_bytes = [None; MAX_NUVOTON_FANS * 2];
+                for (idx, b) in raw_bytes.iter_mut().enumerate().take(fan_count * 2) {
+                    *b = io.read_ec_byte(NCT668X_REG_FAN_RPM_BASE + idx as u16);
+                }
+                for i in 0..fan_count {
+                    let rpm = match (raw_bytes[i * 2], raw_bytes[i * 2 + 1]) {
+                        (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
+                            miss_count[i] = miss_count[i].saturating_add(1);
+                            if miss_count[i] <= 2 {
+                                last_good_rpm[i]
+                            } else {
+                                0
+                            }
+                        }
+                        (Some(h), Some(l)) => {
+                            let val = nuvoton_rpm_raw(h, l);
+                            last_good_rpm[i] = val;
+                            miss_count[i] = 0;
+                            val
+                        }
+                    };
+                    let name = cfg
+                        .channel_by_index(i)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("Fan #{}", i + 1));
+                    out.push(FanChannelState {
+                        index: i,
+                        name,
+                        rpm,
+                        pwm_pct: 0,
+                        controllable: false,
+                    });
+                }
+            });
+            if updated.is_none() {
+                for (i, &rpm) in self.last_good_rpm.iter().enumerate().take(fan_count) {
+                    let name = cfg
+                        .channel_by_index(i)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("Fan #{}", i + 1));
+                    out.push(FanChannelState {
+                        index: i,
+                        name,
+                        rpm,
+                        pwm_pct: 0,
+                        controllable: false,
+                    });
+                }
+            }
+            out
+        }
+
+        fn update_ite(
+            &mut self,
+            cfg: &FanControlConfig,
+            cpu_temp_c: f32,
+            dt_secs: f32,
+        ) -> Vec<FanChannelState> {
+            let fan_count = self.lpc.fan_count.min(MAX_ITE_FANS);
+            let pwm_count = self.lpc.pwm_count.min(MAX_ITE_FANS);
+            let chip_id_full = self.lpc.chip_id_full;
+            let mut out = Vec::with_capacity(fan_count);
+            if self.lpc.hwm_base < 0x100 || fan_count == 0 {
+                return out;
+            }
+
+            let temp_action = if cfg.motherboard_control {
+                self.temp_guard.reset();
+                TempAction::Control(cpu_temp_c)
+            } else {
+                self.temp_guard.step(cpu_temp_c, TEMP_HYSTERESIS_C)
+            };
+
+            let saved_ite = &mut self.saved_ite;
+            let current_pwm = &mut self.current_pwm;
+            let pwm_initialized = &mut self.pwm_initialized;
+            let last_good_rpm = &mut self.last_good_rpm;
+            let miss_count = &mut self.miss_count;
+            let mut took_over_any = false;
+
+            let updated = self.lpc.with_locked(80, 0, |io| {
+                let mut rpms = [0u32; MAX_ITE_FANS];
+                for (i, slot) in rpms.iter_mut().enumerate().take(fan_count) {
+                    let lo = io.read_reg(ITE_REG_FAN[i]);
+                    let hi = io.read_reg(ITE_REG_FANX[i]);
+                    *slot = match (lo, hi) {
+                        (None, _) | (_, None) => {
+                            miss_count[i] = miss_count[i].saturating_add(1);
+                            if miss_count[i] <= 2 {
+                                last_good_rpm[i]
+                            } else {
+                                0
+                            }
+                        }
+                        (Some(l), Some(h)) => {
+                            let val = ite_fan16_rpm(l, h);
+                            last_good_rpm[i] = val;
+                            miss_count[i] = 0;
+                            val
+                        }
+                    };
+                }
+
+                for (i, &rpm) in rpms.iter().enumerate().take(fan_count) {
+                    let ch_cfg = cfg.channel_by_index(i);
+                    let name = ch_cfg
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("Fan #{}", i + 1));
+
+                    let (Some(ctrl_reg), Some(duty_reg)) = (
+                        ite_pwm_ctrl_reg(chip_id_full, i).filter(|_| i < pwm_count),
+                        ite_pwm_duty_reg(i).filter(|_| i < pwm_count),
+                    ) else {
+                        out.push(FanChannelState {
+                            index: i,
+                            name,
+                            rpm,
+                            pwm_pct: 0,
+                            controllable: false,
+                        });
+                        continue;
+                    };
+
+                    let cur_raw = io.read_reg(duty_reg);
+                    let cur_pct = cur_raw
+                        .map(raw_to_pct)
+                        .unwrap_or_else(|| current_pwm[i].round().clamp(0.0, 100.0) as u8);
+
+                    let Some(c) = ch_cfg.filter(|_| !cfg.motherboard_control) else {
+                        if saved_ite[i].is_some() {
+                            Self::restore_ite_channel_locked(chip_id_full, saved_ite, io, i);
+                        }
+                        if let Some(raw) = cur_raw {
+                            current_pwm[i] = raw_to_pct(raw) as f32;
+                            pwm_initialized[i] = true;
+                        }
+                        out.push(FanChannelState {
+                            index: i,
+                            name,
+                            rpm,
+                            pwm_pct: cur_pct,
+                            controllable: true,
+                        });
+                        continue;
+                    };
+
+                    if !pwm_initialized[i] {
+                        current_pwm[i] = cur_pct as f32;
+                        pwm_initialized[i] = true;
+                    }
+                    let next_pwm = match temp_action {
+                        TempAction::Hold => {
+                            out.push(FanChannelState {
+                                index: i,
+                                name,
+                                rpm,
+                                pwm_pct: current_pwm[i].round().clamp(0.0, 100.0) as u8,
+                                controllable: true,
+                            });
+                            continue;
+                        }
+                        TempAction::Failsafe => FAILSAFE_PWM_PCT as f32,
+                        TempAction::Control(eff_temp) => {
+                            let target_pwm = evaluate_curve(&c.active_curve(), eff_temp);
+                            apply_smoothness(
+                                current_pwm[i],
+                                target_pwm,
+                                c.ramp_up,
+                                c.ramp_down,
+                                dt_secs,
+                            )
+                        }
+                    };
+
+                    let Some(cur_ctrl) = io.read_reg(ctrl_reg).filter(|&m| m != 0xFF) else {
+                        out.push(FanChannelState {
+                            index: i,
+                            name,
+                            rpm,
+                            pwm_pct: cur_pct,
+                            controllable: false,
+                        });
+                        continue;
+                    };
+                    let Some(cur_duty) = cur_raw else {
+                        out.push(FanChannelState {
+                            index: i,
+                            name,
+                            rpm,
+                            pwm_pct: cur_pct,
+                            controllable: false,
+                        });
+                        continue;
+                    };
+
+                    let out_pct = next_pwm.round().clamp(0.0, 100.0) as u8;
+                    let out_raw = pct_to_raw(out_pct);
+                    let manual_ctrl = ite_manual_pwm_ctrl(chip_id_full, cur_ctrl);
+
+                    // Write target duty before switching SmartGuardian off to prevent a 0% glitch.
+                    let wrote_duty = io.write_reg(duty_reg, out_raw);
+                    let mut ctrl_ok = true;
+                    if wrote_duty {
+                        let newly_saved = saved_ite[i].is_none();
+                        if newly_saved {
+                            saved_ite[i] = Some(IteSavedState {
+                                ctrl: cur_ctrl,
+                                duty: cur_duty,
+                            });
+                            took_over_any = true;
+                        }
+                        if cur_ctrl != manual_ctrl {
+                            ctrl_ok = io.write_reg(ctrl_reg, manual_ctrl);
+                            if !ctrl_ok && newly_saved && io.write_reg(duty_reg, cur_duty) {
+                                saved_ite[i] = None;
+                            }
+                        }
+                    }
+
+                    if wrote_duty && ctrl_ok {
+                        current_pwm[i] = next_pwm;
+                    }
+
+                    out.push(FanChannelState {
+                        index: i,
+                        name,
+                        rpm,
+                        pwm_pct: if wrote_duty && ctrl_ok {
+                            out_pct
+                        } else {
+                            cur_pct
+                        },
+                        controllable: wrote_duty && ctrl_ok,
+                    });
+                }
+            });
+
+            if took_over_any {
+                install_emergency_panic_hook();
+            }
+            sync_emergency(&self.lpc, &self.saved_modes, &self.saved_ite);
+
+            if updated.is_none() {
+                for i in 0..fan_count {
+                    let name = cfg
+                        .channel_by_index(i)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("Fan #{}", i + 1));
+                    out.push(FanChannelState {
+                        index: i,
+                        name,
+                        rpm: self.last_good_rpm[i],
+                        pwm_pct: self.current_pwm[i].round().clamp(0.0, 100.0) as u8,
+                        controllable: i < pwm_count,
+                    });
+                }
+            }
+
+            out
+        }
+
+        fn update_nuvoton(
             &mut self,
             cfg: &FanControlConfig,
             cpu_temp_c: f32,
@@ -1415,16 +2024,10 @@ mod win_backend {
                                 }
                             }
                             (Some(h), Some(l)) => {
-                                let raw = ((h as u32) << 8) | (l as u32);
-                                if (1..=15_000).contains(&raw) {
-                                    last_good_rpm[i] = raw;
-                                    miss_count[i] = 0;
-                                    raw
-                                } else {
-                                    last_good_rpm[i] = 0;
-                                    miss_count[i] = 0;
-                                    0
-                                }
+                                let raw = nuvoton_rpm_raw(h, l);
+                                last_good_rpm[i] = raw;
+                                miss_count[i] = 0;
+                                raw
                             }
                         };
                     }
@@ -1569,7 +2172,7 @@ mod win_backend {
             if took_over_any {
                 install_emergency_panic_hook();
             }
-            sync_emergency(&self.lpc, &self.saved_modes);
+            sync_emergency(&self.lpc, &self.saved_modes, &self.saved_ite);
 
             if updated.is_none() {
                 for i in 0..fan_count {
@@ -1606,7 +2209,7 @@ mod win_backend {
 pub(crate) fn is_gpu_hwmon_chip(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "amdgpu" | "nouveau" | "i915" | "xe"
+        "amdgpu" | "radeon" | "nouveau" | "i915" | "xe"
     )
 }
 
@@ -1660,13 +2263,108 @@ pub(crate) fn restore_hwmon_enable(path: &Path, orig: &str) -> bool {
     fs::write(path, fallback).is_ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LINUX_SUPERIO_MODULES: &[&str] = &[
+    "nct6775",
+    "nct6683",
+    "nct6687",
+    "it87",
+    "f71882fg",
+    "w83627ehf",
+    "asus_ec_sensors",
+    "asus_wmi_sensors",
+];
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_known_fan_hwmon_chip(name: &str) -> bool {
+    let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+    if norm.is_empty() {
+        return false;
+    }
+    norm.starts_with("nct67")
+        || norm.starts_with("nct668")
+        || norm.starts_with("it8")
+        || norm.starts_with("f718")
+        || norm.starts_with("w836")
+        || norm.starts_with("farbwerk")
+        || matches!(
+            norm.as_str(),
+            "asus_ec_sensors"
+                | "asus_wmi_ec_sensors"
+                | "asus_wmi_sensors"
+                | "corsaircpro"
+                | "corsair_cpro"
+                | "nzxt_smart2"
+                | "nzxtsmart2"
+                | "nzxt_kraken2"
+                | "nzxtkraken2"
+                | "nzxt_kraken3"
+                | "nzxtkraken3"
+                | "aquacomputer_d5next"
+                | "d5next"
+                | "quadro"
+                | "octo"
+                | "highflownext"
+                | "aquaero"
+                | "gigabyte_waterforce"
+        )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_hwmon_fan_label(dir: &Path, chip: &str, fan_n: u32) -> String {
+    let label_path = dir.join(format!("fan{fan_n}_label"));
+    if let Ok(raw) = fs::read_to_string(&label_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!("{chip}/fan{fan_n}")
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_no_pwm_hint(
+    gpu_pwm_seen: bool,
+    seen_chips: &[String],
+    loaded_modules: &[&str],
+) -> String {
+    let known_seen: Vec<&str> = seen_chips
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_known_fan_hwmon_chip(name))
+        .collect();
+    if !loaded_modules.is_empty() {
+        return format!(
+            "Super I/O / board hwmon loaded ({}), but no PWM headers exposed. Check BIOS fan control settings or board support.",
+            loaded_modules.join(", ")
+        );
+    }
+    let driver_list = "nct6775, nct6683/nct6687, it87, f71882fg, w83627ehf, asus_ec_sensors, asus_wmi_sensors, corsaircpro, nzxt_smart2, nzxt_kraken2/3, aquacomputer_d5next, gigabyte_waterforce";
+    if !known_seen.is_empty() {
+        return format!(
+            "Detected hwmon ({}) with no writable PWM headers. Check BIOS settings or supported drivers ({driver_list}).",
+            known_seen.join(", ")
+        );
+    }
+    if gpu_pwm_seen {
+        format!(
+            "No motherboard PWM hwmon found (GPU fans are skipped). Run: sudo sensors-detect; load a supported driver ({driver_list}); restart."
+        )
+    } else {
+        format!(
+            "No motherboard PWM hwmon found. Run: sudo sensors-detect; load a supported driver ({driver_list}); restart."
+        )
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_backend {
     use super::{
         apply_smoothness, discover_pwm_indices, evaluate_curve, hwmon_stable_id,
-        install_emergency_panic_hook, is_gpu_hwmon_chip, pct_to_raw, raw_to_pct,
-        restore_hwmon_enable, FanChannelState, FanControlConfig, FanControllerStatus, TempAction,
-        TempGuard, FAILSAFE_PWM_PCT, TEMP_HYSTERESIS_C,
+        install_emergency_panic_hook, is_gpu_hwmon_chip, linux_no_pwm_hint, pct_to_raw, raw_to_pct,
+        resolve_hwmon_fan_label, restore_hwmon_enable, FanChannelState, FanControlConfig,
+        FanControllerStatus, TempAction, TempGuard, FAILSAFE_PWM_PCT, LINUX_SUPERIO_MODULES,
+        TEMP_HYSTERESIS_C,
     };
     use crate::logger::log_warn;
     use std::fs::{self, OpenOptions};
@@ -1829,10 +2527,11 @@ mod linux_backend {
                     }
                     let index = channels.len();
                     let stable_id = hwmon_stable_id(&chip, resolved_device.as_deref(), n);
+                    let label = resolve_hwmon_fan_label(&dir, &chip, n);
                     channels.push(HwmonFanChannel {
                         index,
                         stable_id,
-                        label: format!("{chip}/fan{n}"),
+                        label,
                         pwm_path,
                         enable_path,
                         fan_input_path,
@@ -1854,22 +2553,19 @@ mod linux_backend {
                     },
                     gpu_pwm_seen
                 ));
-                let has_superio = Path::new("/sys/module/nct6775").exists()
-                    || Path::new("/sys/module/it87").exists();
-                let note = if gpu_pwm_seen {
-                    "No motherboard PWM hwmon found (GPU fans are skipped). Run: sudo sensors-detect; load nct6775 or it87; restart."
-                } else if has_superio {
-                    "Super I/O hwmon loaded, but no PWM headers exposed. Check BIOS fan control settings."
-                } else {
-                    "No motherboard PWM hwmon found. Run: sudo sensors-detect; load nct6775 or it87; restart."
-                };
+                let loaded_modules: Vec<&str> = LINUX_SUPERIO_MODULES
+                    .iter()
+                    .copied()
+                    .filter(|m| Path::new("/sys/module").join(m).exists())
+                    .collect();
+                let note = linux_no_pwm_hint(gpu_pwm_seen, &seen_chips, &loaded_modules);
                 return (
                     None,
                     FanControllerStatus {
                         backend_name: "hwmon",
                         available: false,
                         needs_admin: false,
-                        note: note.to_string(),
+                        note,
                     },
                 );
             }
@@ -2424,6 +3120,7 @@ mod tests {
     #[test]
     fn hwmon_helpers_filter_gpus_parse_pwm10_and_fallback_restore() {
         assert!(is_gpu_hwmon_chip("amdgpu"));
+        assert!(is_gpu_hwmon_chip("radeon"));
         assert!(is_gpu_hwmon_chip("XE"));
         assert!(is_gpu_hwmon_chip("i915"));
         assert!(is_gpu_hwmon_chip("nouveau"));
@@ -2473,5 +3170,193 @@ mod tests {
         let states = ctrl.update(&cfg, 52.0, &[], 1.0);
         assert_eq!(states[0].pwm_pct, 100);
         assert_eq!(states[1].pwm_pct, 39);
+    }
+
+    #[test]
+    fn classify_nuvoton_distinguishes_nct668x_from_nct679x() {
+        // NCT6683D / NCT6686D / NCT6687D must be read-only RPM (pwm_count == 0).
+        let n6683 = classify_nuvoton_chip(0xC7, 0x32).expect("NCT6683D");
+        assert_eq!(n6683.kind, SuperIoKind::NuvotonNct668x);
+        assert_eq!(n6683.name, "NCT6683D");
+        assert_eq!(n6683.chip_id, 0xC732);
+        assert_eq!(n6683.fan_count, MAX_SUPERIO_FANS);
+        assert_eq!(n6683.pwm_count, 0);
+
+        let n6686 = classify_nuvoton_chip(0xD4, 0x41).expect("NCT6686D");
+        assert_eq!(n6686.kind, SuperIoKind::NuvotonNct668x);
+        assert_eq!(n6686.name, "NCT6686D");
+        assert_eq!(n6686.pwm_count, 0);
+
+        let n6687 = classify_nuvoton_chip(0xD5, 0x92).expect("NCT6687D");
+        assert_eq!(n6687.kind, SuperIoKind::NuvotonNct668x);
+        assert_eq!(n6687.name, "NCT6687D");
+        assert_eq!(n6687.pwm_count, 0);
+
+        // NCT679x chips sharing high bytes 0xD4 / 0xD5 must remain controllable NCT677x family.
+        let n6796 = classify_nuvoton_chip(0xD4, 0x23).expect("NCT6796");
+        assert_eq!(n6796.kind, SuperIoKind::NuvotonNct677x);
+        assert_eq!(n6796.pwm_count, 7);
+
+        let n6797 = classify_nuvoton_chip(0xD4, 0x51).expect("NCT6797");
+        assert_eq!(n6797.kind, SuperIoKind::NuvotonNct677x);
+        assert_eq!(n6797.name, "NCT6797");
+        assert_eq!(n6797.pwm_count, 7);
+
+        let n6798 = classify_nuvoton_chip(0xD4, 0x2B).expect("NCT6798");
+        assert_eq!(n6798.kind, SuperIoKind::NuvotonNct677x);
+        assert_eq!(n6798.name, "NCT6798");
+        assert_eq!(n6798.pwm_count, 7);
+
+        let n679x_d5 = classify_nuvoton_chip(0xD5, 0x20).expect("NCT679x D5");
+        assert_eq!(n679x_d5.kind, SuperIoKind::NuvotonNct677x);
+        assert_eq!(n679x_d5.pwm_count, 7);
+
+        let n6776 = classify_nuvoton_chip(0xC3, 0x33).expect("NCT6776");
+        assert_eq!(n6776.kind, SuperIoKind::NuvotonNct677x);
+        assert_eq!(n6776.fan_count, 5);
+        assert_eq!(n6776.pwm_count, 3);
+
+        assert_eq!(classify_nuvoton_chip(0xD4, 0xFF), None);
+        assert_eq!(classify_nuvoton_chip(0x86, 0x89), None);
+        assert_eq!(nuvoton_rpm_raw(0x04, 0xB0), 1200);
+        assert_eq!(nuvoton_rpm_raw(0xFF, 0xFF), 0);
+        assert_eq!(nuvoton_rpm_raw(0x00, 0x00), 0);
+        assert_eq!(NCT668X_REG_FAN_RPM_BASE, 0x0140);
+    }
+
+    #[test]
+    fn classify_ite_chips_and_register_tables() {
+        let cases = [
+            (0x87, 0x21, "IT8721F", 3, 3),
+            (0x87, 0x28, "IT8728F", 5, 3),
+            (0x87, 0x71, "IT8771E", 3, 3),
+            (0x87, 0x72, "IT8772E", 3, 3),
+            (0x86, 0x20, "IT8620E", 5, 5),
+            (0x86, 0x25, "IT8625E", 6, 6),
+            (0x86, 0x28, "IT8628E", 5, 5),
+            (0x86, 0x55, "IT8655E", 5, 3),
+            (0x86, 0x65, "IT8665E", 6, 6),
+            (0x86, 0x86, "IT8686E", 6, 6),
+            (0x86, 0x88, "IT8688E", 6, 6),
+            (0x86, 0x89, "IT8689E", 6, 6),
+            (0x86, 0x96, "IT8696E", 6, 6),
+            (0x87, 0x33, "IT8792E", 3, 3),
+            (0x87, 0x92, "IT8792E", 3, 3),
+            (0x86, 0x95, "IT8795E", 3, 3),
+        ];
+        for (hi, lo, name, fans, pwms) in cases {
+            let info = classify_ite_chip(hi, lo).expect(name);
+            assert_eq!(info.kind, SuperIoKind::Ite);
+            assert_eq!(info.name, name);
+            assert_eq!(info.fan_count, fans);
+            assert_eq!(info.pwm_count, pwms);
+        }
+        assert_eq!(classify_ite_chip(0xC7, 0x30), None);
+        assert_eq!(classify_ite_chip(0xFF, 0xFF), None);
+
+        assert_eq!(ITE_REG_FAN, [0x0D, 0x0E, 0x0F, 0x80, 0x82, 0x4C]);
+        assert_eq!(ITE_REG_FANX, [0x18, 0x19, 0x1A, 0x81, 0x83, 0x4D]);
+        assert_eq!(ITE_REG_PWM, [0x15, 0x16, 0x17, 0x7F, 0xA7, 0xAF]);
+        assert_eq!(ITE_REG_PWM_8665, [0x15, 0x16, 0x17, 0x1E, 0x1F, 0x92]);
+        assert_eq!(ITE_REG_PWM_DUTY, [0x63, 0x6B, 0x73, 0x7B, 0xA3, 0xAB]);
+
+        assert_eq!(ite_pwm_ctrl_reg(0x8689, 3), Some(0x7F));
+        assert_eq!(ite_pwm_ctrl_reg(0x8689, 4), Some(0xA7));
+        assert_eq!(ite_pwm_ctrl_reg(0x8665, 3), Some(0x1E));
+        assert_eq!(ite_pwm_ctrl_reg(0x8655, 4), Some(0x1F));
+        assert_eq!(ite_pwm_ctrl_reg(0x8665, 5), Some(0x92));
+        assert_eq!(ite_pwm_ctrl_reg(0x8689, 6), None);
+        assert_eq!(ite_pwm_duty_reg(0), Some(0x63));
+        assert_eq!(ite_pwm_duty_reg(5), Some(0xAB));
+        assert_eq!(ite_pwm_duty_reg(6), None);
+
+        // IT8689E requires 0x7F in manual mode; other ITE chips clear bit 7 only.
+        assert_eq!(ite_manual_pwm_ctrl(0x8689, 0xD0), 0x7F);
+        assert_eq!(ite_manual_pwm_ctrl(0x8688, 0xD0), 0x50);
+        assert_eq!(ite_manual_pwm_ctrl(0x8686, 0x83), 0x03);
+    }
+
+    #[test]
+    fn ite_fan16_rpm_calculates_and_guards_edges() {
+        assert_eq!(ite_fan16_rpm(0x00, 0x00), 0);
+        assert_eq!(ite_fan16_rpm(0xFF, 0xFF), 0);
+        // 1_350_000 / (675 * 2) = 1000 RPM
+        let val = 675u16;
+        assert_eq!(ite_fan16_rpm((val & 0xFF) as u8, (val >> 8) as u8), 1000);
+        // Raw count 1 => 675000 RPM > 15000 sanity cap => 0.
+        assert_eq!(ite_fan16_rpm(0x01, 0x00), 0);
+        // 1_350_000 / (300 * 2) = 2250 RPM
+        assert_eq!(
+            ite_fan16_rpm((300u16 & 0xFF) as u8, (300u16 >> 8) as u8),
+            2250
+        );
+    }
+
+    #[test]
+    fn linux_fan_labels_and_known_hwmon_hints() {
+        for chip in [
+            "nct6798",
+            "nct6683",
+            "nct6687",
+            "it8689",
+            "f71882fg",
+            "w83627ehf",
+            "asus_ec_sensors",
+            "asus-wmi-ec-sensors",
+            "asus_wmi_sensors",
+            "corsaircpro",
+            "nzxt_smart2",
+            "nzxtsmart2",
+            "nzxt_kraken2",
+            "nzxtkraken3",
+            "aquacomputer_d5next",
+            "d5next",
+            "quadro",
+            "octo",
+            "gigabyte_waterforce",
+        ] {
+            assert!(is_known_fan_hwmon_chip(chip), "expected known chip: {chip}");
+        }
+        assert!(!is_known_fan_hwmon_chip("amdgpu"));
+        assert!(!is_known_fan_hwmon_chip("nvme"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "deeprust-fan-label-test-{}-{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(tmp_dir.join("fan1_label"), "CPU Fan\n").unwrap();
+        fs::write(tmp_dir.join("fan2_label"), "   \n").unwrap();
+        assert_eq!(resolve_hwmon_fan_label(&tmp_dir, "it8689", 1), "CPU Fan");
+        assert_eq!(
+            resolve_hwmon_fan_label(&tmp_dir, "it8689", 2),
+            "it8689/fan2"
+        );
+        assert_eq!(
+            resolve_hwmon_fan_label(&tmp_dir, "it8689", 3),
+            "it8689/fan3"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let loaded_hint = linux_no_pwm_hint(false, &[], &["nct6687"]);
+        assert!(loaded_hint.contains("nct6687"));
+        for m in [
+            "nct6775",
+            "nct6683",
+            "nct6687",
+            "it87",
+            "f71882fg",
+            "w83627ehf",
+            "asus_ec_sensors",
+            "asus_wmi_sensors",
+        ] {
+            assert!(LINUX_SUPERIO_MODULES.contains(&m), "missing module: {m}");
+        }
+        let known_hint = linux_no_pwm_hint(false, &["gigabyte_waterforce".to_string()], &[]);
+        assert!(known_hint.contains("gigabyte_waterforce"));
+        let gpu_hint = linux_no_pwm_hint(true, &["amdgpu".to_string()], &[]);
+        assert!(gpu_hint.contains("GPU fans are skipped"));
+        assert!(gpu_hint.contains("asus_ec_sensors"));
     }
 }

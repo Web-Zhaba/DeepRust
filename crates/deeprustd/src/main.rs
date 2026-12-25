@@ -370,6 +370,7 @@ struct CliOptions {
     config_path: PathBuf,
     config_overridden: bool,
     list: bool,
+    list_rgb: bool,
     list_supported: bool,
     status: bool,
     dump_log: bool,
@@ -485,6 +486,7 @@ where
         config_path: Config::default_path(),
         config_overridden: false,
         list: false,
+        list_rgb: false,
         list_supported: false,
         status: false,
         dump_log: false,
@@ -539,6 +541,7 @@ where
                 return Ok(None);
             }
             "--list" => opts.list = true,
+            "--list-rgb" => opts.list_rgb = true,
             "--list-supported" => opts.list_supported = true,
             "--status" => opts.status = true,
             "--dump-log" => opts.dump_log = true,
@@ -674,6 +677,7 @@ where
     }
 
     let has_other_mode = opts.list
+        || opts.list_rgb
         || opts.list_supported
         || opts.status
         || opts.dump_log
@@ -727,21 +731,22 @@ fn print_help() {
          \n\
          OPTIONS:\n\
          \t--list                 List connected DeepCool Digital HID devices (VID 0x3633)\n\
+         \t--list-rgb             List connected USB RGB controllers (ASUS/MSI/Gigabyte/ASRock)\n\
          \t--list-supported       Print known DeepCool Digital USB PID catalog & protocols\n\
          \t--status               Print current telemetry snapshot & discovered fans\n\
          \t--dump-log             Print diagnostic report (devices, sensors, packet, log tail)\n\
          \t--mode <cpu|gpu|psu|auto> Select display mode (auto cycles enabled modes)\n\
          \t--auto                 Auto-cycle enabled modes every --interval seconds\n\
          \t--cycle-modes <csv>    Modes included in auto-cycle (e.g. cpu,gpu,psu)\n\
-         \t--rgb-status           Print RGB lighting config and controller info\n\
-         \t--rgb-on / --rgb-off   Turn fan RGB lighting on or off\n\
+         \t--rgb-status           Print RGB lighting config and controller vendor/name/firmware\n\
+         \t--rgb-on / --rgb-off   Turn motherboard RGB lighting on or off\n\
          \t--rgb-mode <mode>      Set RGB mode (static, breathing, rainbow_wave, hw_rainbow, ...)\n\
          \t--rgb-color <#RRGGBB>  Set primary RGB color\n\
          \t--rgb-brightness <%>   Set RGB brightness (0..100)\n\
          \t--rgb-speed <1..10>    Set RGB animation speed\n\
          \t--rgb-scene <id>       Apply RGB scene (work, game, night)\n\
-         \t--rgb-channel <all|0..3> Target ARGB header\n\
-         \t--rgb-save-mcu         Commit current static/MCU effect to controller\n\
+         \t--rgb-channel <all|0..3> Target RGB header / zone\n\
+         \t--rgb-save-mcu         Commit current static/MCU effect to RGB controller\n\
          \t--toggle-power         Toggle display power via running Linux daemon IPC\n\
          \t--next-mode            Advance display mode via running Linux daemon IPC\n\
          \t--mcp                  Run stdio JSON-RPC 2.0 MCP server\n\
@@ -1278,7 +1283,7 @@ fn run_rgb_cli(opts: &CliOptions) -> Result<String, (i32, String)> {
         rcfg.target_channel.to_string()
     };
     Ok(format!(
-        "RGB: enabled={} mode={} color={} brightness={}% speed={} channel={} scene={} controller={} ({})",
+        "RGB: enabled={} mode={} color={} brightness={}% speed={} channel={} scene={} vendor={} controller={} ({})",
         rcfg.enabled,
         rcfg.mode.as_str(),
         deeprust_core::rgb::format_hex_color(rcfg.primary_color),
@@ -1286,9 +1291,53 @@ fn run_rgb_cli(opts: &CliOptions) -> Result<String, (i32, String)> {
         rcfg.speed,
         ch_s,
         rcfg.active_scene.map(|s| s.as_str()).unwrap_or("none"),
+        if st.connected { st.vendor.as_str() } else { "none" },
         if st.connected { &st.device_name } else { "disconnected" },
         if st.firmware.is_empty() { "-" } else { &st.firmware }
     ))
+}
+
+fn format_rgb_device_list(demo: bool) -> String {
+    if demo {
+        let ctrl = deeprust_core::RgbController::new(true);
+        let st = ctrl.status();
+        return format!(
+            "{}  vendor={}  fw={}  headers={}",
+            st.device_name,
+            st.vendor.as_str(),
+            if st.firmware.is_empty() {
+                "-"
+            } else {
+                &st.firmware
+            },
+            st.argb_headers
+        );
+    }
+    let rgb_devs = deeprust_core::list_rgb_devices();
+    if rgb_devs.is_empty() {
+        "No supported USB RGB controllers found (ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome).".to_string()
+    } else {
+        rgb_devs
+            .into_iter()
+            .map(|d| {
+                format!(
+                    "{}  {:04x}:{:04x}  vendor={}  fw={}  headers={}  path={}",
+                    d.name,
+                    d.vid,
+                    d.pid,
+                    d.vendor.as_str(),
+                    if d.firmware.is_empty() {
+                        "-"
+                    } else {
+                        &d.firmware
+                    },
+                    d.argb_headers,
+                    d.path
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 fn main() {
@@ -1303,6 +1352,11 @@ fn main() {
 
     if opts.mcp {
         mcp::run_stdio_mcp(opts.config_path, opts.demo, opts.pid_filter);
+        return;
+    }
+
+    if opts.list_rgb {
+        println!("{}", format_rgb_device_list(opts.demo));
         return;
     }
 
@@ -2073,10 +2127,27 @@ mod tests {
             PathBuf::from("rgb.toml")
         );
 
-        // --rgb-status in demo mode reports Demo ARGB Controller.
+        // --rgb-status in demo mode reports Demo ARGB Controller and vendor.
         let status_line = run_rgb_cli(&custom_opts).unwrap();
-        assert!(status_line.contains("controller=Demo ARGB Controller (SIM-1.0)"));
+        assert!(
+            status_line.contains("vendor=demo controller=Demo ARGB Controller (SIM-1.0)"),
+            "unexpected status line: {status_line}"
+        );
         assert!(!rgb_path.exists());
+
+        // --list-rgb parsing, conflict checking, and demo output.
+        let list_rgb_opts = parse_args_from(os_args(&["--list-rgb", "--demo"]))
+            .unwrap()
+            .unwrap();
+        assert!(list_rgb_opts.list_rgb);
+        let list_rgb_out = format_rgb_device_list(true);
+        assert!(
+            list_rgb_out.contains("Demo ARGB Controller") && list_rgb_out.contains("vendor=demo"),
+            "unexpected --list-rgb output: {list_rgb_out}"
+        );
+        assert!(parse_args_from(os_args(&["--mcp", "--list-rgb"])).is_err());
+        assert!(parse_args_from(os_args(&["--toggle-power", "--list-rgb"])).is_err());
+        assert!(parse_args_from(os_args(&["--next-mode", "--list-rgb"])).is_err());
 
         // --rgb-on, --rgb-off, --rgb-mode, --rgb-color, --rgb-brightness, --rgb-speed,
         // --rgb-scene, --rgb-channel, and --rgb-save-mcu.

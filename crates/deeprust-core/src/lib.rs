@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod logger;
 pub mod protocol;
 pub mod rgb;
+pub mod rgb_vendors;
 pub mod sysinfo;
 pub mod telemetry;
 #[cfg(target_os = "windows")]
@@ -29,8 +30,8 @@ pub use protocol::{
     HID_REPORT_SIZE,
 };
 pub use rgb::{
-    RgbConfig, RgbController, RgbMode, RgbScene, RgbSceneId, RgbStatus, RgbTempSource, CHANNEL_ALL,
-    FAVORITE_COUNT,
+    list_rgb_devices, RgbConfig, RgbController, RgbDeviceInfo, RgbMode, RgbScene, RgbSceneId,
+    RgbStatus, RgbTempSource, RgbVendor, CHANNEL_ALL, FAVORITE_COUNT,
 };
 pub use sysinfo::SystemSpecs;
 pub use telemetry::{DiskReading, FanReading, GpuReading, TelemetryCollector, TelemetrySnapshot};

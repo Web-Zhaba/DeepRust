@@ -1,13 +1,23 @@
-# DeepCool Digital HID devices (Vendor ID 0x3633)
+# DeepRust udev rules: DeepCool Digital HID, motherboard RGB controllers,
+# RAPL energy counter and Super I/O / cooler hwmon PWM attributes.
 # Install to: /etc/udev/rules.d/70-deeprust.rules
 # Reload with: sudo udevadm control --reload-rules && sudo udevadm trigger
 # Keep the filename numbered below 73: systemd's 73-seat-late.rules turns
 # TAG+="uaccess" into the ACL grant, so a higher number is processed too late.
 
+# ---------------------------------------------------------------------------
+# DeepCool Digital HID devices (Vendor ID 0x3633)
+# ---------------------------------------------------------------------------
 # CH270-DIGITAL (verified) and CH-series digital cases
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3633", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="3633", MODE="0660", TAG+="uaccess"
 
+# ---------------------------------------------------------------------------
+# Motherboard RGB USB controllers (hidraw). Scoped to exact VID:PID pairs (and
+# MSI's 0x7Axx-0x7Exx motherboard LED range) so unrelated peripherals from the
+# same vendors keep their default permissions.
+# Keep these PID lists in sync with crates/deeprust-core/src/rgb.rs and rgb_vendors.rs.
+# ---------------------------------------------------------------------------
 # ASUS Aura USB motherboard LED controllers (Vendor ID 0x0B05)
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="19af", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="18f3", MODE="0660", TAG+="uaccess"
@@ -17,18 +27,52 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1a52", MODE="06
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1b08", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1b2d", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1b62", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1867", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1872", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="18a5", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1aa6", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1b11", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1b4c", MODE="0660", TAG+="uaccess"
 
+# MSI Mystic Light USB motherboard controllers (Vendor ID 0x1462).
+# MSI motherboard LED controllers enumerate with product IDs in the 0x7Axx-0x7Exx
+# range; mice/keyboards/other MSI peripherals use different PIDs and are not matched.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="7[a-e]??", MODE="0660", TAG+="uaccess"
+
+# Gigabyte RGB Fusion 2.0 USB motherboard controllers (Vendor ID 0x048D, ITE IT5702/IT8297)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="8297", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="5702", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="5711", MODE="0660", TAG+="uaccess"
+
+# ASRock Polychrome USB motherboard controller (Vendor ID 0x26CE)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="26ce", ATTRS{idProduct}=="01a2", MODE="0660", TAG+="uaccess"
+
+# ---------------------------------------------------------------------------
 # RAPL package energy counter is 0400 root-only by default on modern kernels.
 # Let the unprivileged daemon read it so CPU package watts (and the PSU
 # estimate) are populated instead of staying at 0W.
+# ---------------------------------------------------------------------------
 SUBSYSTEM=="powercap", ACTION=="add|change", ATTR{name}=="package-0", RUN+="/bin/chmod 0644 /sys$devpath/energy_uj"
 
-# Motherboard Super I/O hwmon PWM attributes are root-owned by default, so the
-# user daemon can discover fans but cannot switch a channel to manual control.
-# Make the pwmN / pwmN_enable files writable when a supported Super I/O driver
-# is loaded (Nuvoton NCT677x/NCT668x, ITE IT87xx). Applying 0666 is intentional:
-# hwmon sysfs has no devnode for TAG+="uaccess" ACLs.
-SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="nct6*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
-SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="it8*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
-SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="f718*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
-SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="w83*", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"
+# ---------------------------------------------------------------------------
+# hwmon PWM attributes are root-owned by default, so the user daemon can
+# discover fans but cannot switch a channel to manual control. Make the
+# pwmN / pwmN_enable files writable for supported motherboard Super I/O,
+# embedded-controller and USB cooler/controller hwmon drivers.
+# Applying 0666 is intentional: hwmon sysfs has no devnode for TAG+="uaccess" ACLs.
+# chmod on a pwmN file that a driver does not expose is harmless.
+#
+#   nct6*          Nuvoton NCT677x/NCT679x (nct6775) and NCT6683/NCT6686/NCT6687 (nct6683, nct6687)
+#   it8*           ITE IT86xx/IT87xx (it87)
+#   f718*          Fintek F71882FG family (f71882fg)
+#   w83*           Winbond W83627 family (w83627ehf)
+#   asus*          ASUS EC/WMI sensors (asus_ec_sensors, asus_wmi_sensors; PWM only if exposed)
+#   corsaircpro    Corsair Commander Pro (corsair-cpro)
+#   corsair_cpro   Corsair Commander Pro (alternate hwmon name)
+#   nzxt*          NZXT Smart Device v2 / Kraken (nzxt_smart2, nzxt_kraken2, nzxt_kraken3)
+#   aquacomputer*  Aquacomputer D5 Next / Quadro / Octo / Farbwerk / High Flow / aquaero
+#   d5next|quadro|octo|farbwerk*|highflownext|aquaero
+#                  (hwmon names used by aquacomputer_d5next)
+#   gigabyte_waterforce  Gigabyte Waterforce AIO coolers
+# ---------------------------------------------------------------------------
+SUBSYSTEM=="hwmon", ACTION=="add|change", ATTR{name}=="nct6*|it8*|f718*|w83*|asus*|corsaircpro|corsair_cpro|nzxt*|aquacomputer*|d5next|quadro|octo|farbwerk*|highflownext|aquaero|gigabyte_waterforce", RUN+="/bin/chmod 0666 /sys$devpath/pwm1 /sys$devpath/pwm1_enable /sys$devpath/pwm2 /sys$devpath/pwm2_enable /sys$devpath/pwm3 /sys$devpath/pwm3_enable /sys$devpath/pwm4 /sys$devpath/pwm4_enable /sys$devpath/pwm5 /sys$devpath/pwm5_enable /sys$devpath/pwm6 /sys$devpath/pwm6_enable /sys$devpath/pwm7 /sys$devpath/pwm7_enable /sys$devpath/pwm8 /sys$devpath/pwm8_enable /sys$devpath/pwm9 /sys$devpath/pwm9_enable /sys$devpath/pwm10 /sys$devpath/pwm10_enable"

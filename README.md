@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#quick-start)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.6.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.3 MB native binary suite and full 7-screen control panel (including ASUS Aura ARGB lighting and built-in auto-updates).
+Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.7.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.4 MB native binary suite and full 7-screen control panel (including multi-vendor motherboard ARGB lighting, broad Super I/O & `hwmon` fan support, and built-in auto-updates).
 
 > **Linux one-command install:** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
@@ -30,19 +30,25 @@ DeepRust reaches **100%** only when **all three** of the following criteria are 
 Overall:                 [██████████████░░░░░░]  68%  (avg of 3 criteria: 5% / 100% / 100%)
 
 Device Verification      [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 devices confirmed on hardware)
-Full App Parity (v0.6.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, RGB, Settings)
+Full App Parity (v0.7.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, RGB, Settings)
 Linux Hardware Testing   [████████████████████] 100%  (verified on real hardware; CH270-DIGITAL, hwmon fans, SMBIOS RAM)
-Windows Suite (v0.6.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
+Windows Suite (v0.7.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
 ```
 
 > **Note:** Previous releases excluded monitoring graphs and fan control from the parity bar. Starting with `v0.3.0`, the progress bar measures the **full 100% criterion** across all three release gates (20-device hardware verification, full DeepCool 1.2.18 suite parity, and native Linux real-hardware testing). See [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md) for the clean-room audit against DeepCool 1.2.18.
 
-## What's New in v0.6.0
+## What's New in v0.7.0
 
-- **Fan / ARGB Lighting Control (ASUS Aura USB controllers)** — new 7th screen in `deeprust-gui` with live LED ring preview, Basic (2D SV/Hue color picker, #HEX copy/paste, presets, favorites, Work/Game/Night scenes, 14 software + hardware MCU modes) and Advanced (channel `all`/`0..3`, LED count, temperature-reactive curve, night dim schedule, accent sync, critical flash, sleep/exit off) tabs, plus Windows global hotkeys (`Ctrl+Alt+L` / `Ctrl+Alt+S`), tray actions, `deeprustd --rgb-*` CLI flags, `get_rgb_status` / `set_rgb_lighting` MCP tools, and Linux udev rules (`0b05:*`) in `packaging/70-deeprust.rules`.
+- **Multi-vendor USB HID motherboard RGB lighting (0 external crates)** — expanded `deeprust-core` beyond ASUS Aura (`0x0B05`, now 14 PIDs — ✅ verified on hardware) to **MSI Mystic Light USB** (`0x1462`, 185-byte feature report `0x52` with read-modify-write preserving untouched zones and safe `save_data` handling), **Gigabyte RGB Fusion 2.0 USB** (`0x048D`, PIDs `8297`/`5702`/`5711`), and **ASRock Polychrome USB** (`0x26CE`, PID `01a2`) (MSI/Gigabyte/ASRock awaiting community hardware confirmation).
+- **Broad Windows Super I/O & Linux `hwmon` fan/sensor support** — Windows PawnIO `LpcIO.bin` now supports **15 ITE IT86xx/IT87xx chips** (`IT8721F`, `IT8728F`, `IT8771E`, `IT8772E`, `IT8620E`, `IT8625E`, `IT8628E`, `IT8655E`, `IT8665E`, `IT8686E`, `IT8688E`, `IT8689E`, `IT8696E`, `IT8792E`, `IT8795E` — 16-bit tach RPM + PWM with SmartGuardian BIOS save/restore) and **Nuvoton `NCT6683D`/`NCT6686D`/`NCT6687D`** (safe read-only RPM) alongside `NCT677x`/`NCT679x`; Linux `hwmon` adds `fanN_label` names, expanded Super I/O & USB fan/AIO hub support (`nct6683`/`nct6687`, `it87`, `f71882fg`, `w83627ehf`, `asus_ec_sensors`, `corsaircpro`, `nzxt_smart2`, `nzxt_kraken2/3`, `aquacomputer_d5next`, `gigabyte_waterforce`, `zenpower`, `gigabyte_wmi`, `msi-ec`), and strict GPU fan exclusion (`amdgpu`/`radeon`/`nouveau`/`i915`/`xe`).
+- **GUI, CLI, MCP & Linux installer upgrades** — vendor/controller readout in RGB & Settings Diagnostics (EN/RU/ZH), new `deeprustd --list-rgb` flag, `vendor` fields in `--rgb-status` and MCP `get_rgb_status` / `set_rgb_lighting`, multi-vendor RGB + hwmon udev rules in `packaging/70-deeprust.rules`, non-failing `hardware_hints()` diagnostics in `packaging/install.sh`, and **157 passing unit tests**.
+
+### Earlier (`v0.6.0`)
+
+- **Fan / ARGB Lighting Control** — 7th screen in `deeprust-gui` with live LED ring preview, Basic (2D SV/Hue color picker, #HEX copy/paste, presets, favorites, Work/Game/Night scenes, 14 software + hardware MCU modes) and Advanced (channel `all`/`0..3`, LED count, temperature-reactive curve, night dim schedule, accent sync, critical flash, sleep/exit off) tabs, plus Windows global hotkeys (`Ctrl+Alt+L` / `Ctrl+Alt+S`), tray actions, `deeprustd --rgb-*` CLI flags, and `get_rgb_status` / `set_rgb_lighting` MCP tools.
 - **Built-in SHA-256 verified auto-updater** — `deeprust-gui` checks GitHub Releases in the background, verifies archive and extracted binary SHA-256 digests using a zero-dependency pure-Rust implementation, and applies updates safely with `.old` backup/rollback on Windows (including UAC elevation for read-only install folders) and atomic replacement on Linux.
 - **Native Linux tray & single-instance guard** — StatusNotifierItem tray integration (`ksni`) with hidden `--minimized` autostart, single-instance window activation via abstract Unix socket, and a **Tray Icon** toggle on Windows and Linux.
-- **Security & reliability hardening** — overlapped Windows Aura HID I/O with timeouts, strict CPU PawnIO module detection, `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` clean shutdown handling, broken stdout pipe handling in `deeprustd`, and expanded unit test coverage (140+ tests).
+- **Security & reliability hardening** — overlapped Windows Aura HID I/O with timeouts, strict CPU PawnIO module detection, `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` clean shutdown handling, and broken stdout pipe handling in `deeprustd`.
 
 ### Earlier (`v0.5.0`)
 
@@ -108,21 +114,21 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 
 | Component | Architecture | Dependencies |
 |---|---|---|
-| `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, fan curve engine (`fans.toml`/PWM), ASUS Aura RGB (`rgb.toml`), sysinfo (SMBIOS/DMI), IPC, rolling logger, telemetry, HID | **0 crates** |
+| `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, fan curve engine (`fans.toml`/PWM, Nuvoton & ITE Super I/O), multi-vendor RGB (`rgb.toml`: ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome), sysinfo (SMBIOS/DMI), IPC, rolling logger, telemetry, HID | **0 crates** |
 | `deeprustd` | Headless CLI (display + RGB) + background daemon + Linux Unix socket IPC + stdio MCP server (9 tools) | `deeprust-core` only |
 | `deeprust-gui` | 7-screen suite (Monitoring, Specs, Devices, Detail, Fan Control, RGB Lighting, Settings & Diagnostics), auto-updater, mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` (+ `ksni` on Linux) |
 
 ### Measured Resource Usage (Windows x86_64)
 
-On **`v0.6.0`** release builds (`target/release/`): **381 KB** (`deeprustd.exe`, 390,144 B) and **992 KB** (`deeprust-gui.exe`, 1,015,808 B) — **1.34 MB total on disk**. Runtime memory below (measured on `v0.4.1`, same zero-GPU architecture) includes Windows OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache.
+On **`v0.7.0`** release builds (`target/release/`): **398 KB** (`deeprustd.exe`, 407,040 B) and **1,014 KB** (`deeprust-gui.exe`, 1,037,824 B) — **1.38 MB total on disk**. Runtime memory below (measured on `v0.4.1`, same zero-GPU architecture) includes Windows OS DLLs (`pdh.dll`, GPU/HID libraries) and, for the GUI, the `softbuffer` framebuffer and `fontdue` font cache.
 
-| Mode | Binary Size (`v0.6.0`) | Working Set (RAM) | Private Bytes | CPU (startup) |
+| Mode | Binary Size (`v0.7.0`) | Working Set (RAM) | Private Bytes | CPU (startup) |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 381 KB | 8.3 MB | 1.5 MB | 0.016 s |
-| `deeprustd.exe --dry-run` *(live telemetry)* | 381 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
-| `deeprust-gui.exe --demo --minimized` *(EN)* | 992 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
-| `deeprust-gui.exe --demo` *(EN, dashboard)* | 992 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
-| `deeprust-gui.exe --minimized` *(live, EN)* | 992 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
+| `deeprustd.exe --demo --dry-run` | 398 KB | 8.3 MB | 1.5 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *(live telemetry)* | 398 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
+| `deeprust-gui.exe --demo --minimized` *(EN)* | 1,014 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
+| `deeprust-gui.exe --demo` *(EN, dashboard)* | 1,014 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
+| `deeprust-gui.exe --minimized` *(live, EN)* | 1,014 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
 
 > Compared to the ~750 MB official DeepCool Electron suite and its background services on Windows, `deeprustd` uses **~3.7 MB private / ~16.9 MB working set**, and `deeprust-gui` uses only **~18.3–24.9 MB private / ~31.8–39.2 MB working set** (**~19–44× lighter!**). The system CJK font (`msyh.ttc`) is loaded lazily only when Simplified Chinese (`ZH`) is active.
 
@@ -168,8 +174,8 @@ Documentation: [docs/PROTOCOL.md](docs/PROTOCOL.md) (wire protocol) · [docs/DES
 | Feature | Windows | Linux |
 |---|---|---|
 | **DeepCool Digital displays & telemetry** | **Any motherboard** (standard USB HID `0x3633:*`) | **Any motherboard** (`/dev/hidraw*`, `hwmon`, `RAPL`, `drm`) |
-| **Smart Fan Control (PWM curves)** | **Any board with Nuvoton `NCT677x`/`NCT679x` Super I/O** via PawnIO `LpcIO.bin` (common on ASUS, MSI, ASRock; boards with ITE chips can still read RPM via HWiNFO64) | **Any board with a kernel `hwmon` PWM driver** (`nct6775`, `it87`, `f71882fg`, `w83627ehf` — covers most ASUS, MSI, Gigabyte, ASRock boards) |
-| **ARGB / Fan RGB Lighting** | **ASUS Aura USB controllers only** (`VID 0x0B05`, 8 known PIDs; no Admin required) | **ASUS Aura USB controllers only** (`VID 0x0B05`, udev rules included in `70-deeprust.rules`) |
+| **Smart Fan Control (PWM curves)** | Via PawnIO `LpcIO.bin`: **Nuvoton `NCT677x`/`NCT679x`** — RPM + PWM with BIOS SmartFan restore (✅ verified on an ASUS `NCT6799D` board); **ITE `IT8620E`/`IT8625E`/`IT8628E`/`IT8655E`/`IT8665E`/`IT8686E`/`IT8688E`/`IT8689E`/`IT8696E`/`IT8721F`/`IT8728F`/`IT8771E`/`IT8772E`/`IT8792E`/`IT8795E`** (most Gigabyte boards, many ASRock/ASUS/MSI) — 16-bit RPM + PWM with SmartGuardian restore (❓ awaiting community hardware confirmation); **Nuvoton `NCT6683D`/`NCT6686D`/`NCT6687D`** (common on MSI) — **read-only RPM** (❓ unconfirmed). HWiNFO64 Shared Memory remains an RPM-only alternative. | **Any board with a kernel `hwmon` PWM driver** — `nct6775`, `nct6683`, `nct6687`, `it87`, `f71882fg`, `w83627ehf`, `asus_ec_sensors`/`asus_wmi_sensors` (✅ verified with `nct6775` on an ASUS `nct6799` board), plus USB fan/AIO hubs exposed via `hwmon` (`corsaircpro`, `nzxt_smart2`, `nzxt_kraken2/3`, `aquacomputer_d5next`, `gigabyte_waterforce`). Channels use the driver's `fanN_label` names when available. |
+| **ARGB / Fan RGB Lighting** | Zero-admin USB HID: **ASUS Aura** (`0x0B05`, 14 PIDs — ✅ verified on hardware); **MSI Mystic Light** (`0x1462`, 185-byte report `0x52`, known MS-7xxx PIDs + `7a00..=7eff` report-verified), **Gigabyte RGB Fusion 2.0** (`0x048D`, PIDs `8297`/`5702`/`5711`), **ASRock Polychrome** (`0x26CE`, PID `01a2`) — ❓ awaiting community hardware confirmation | Same 4 USB HID vendors via `/dev/hidraw*` (udev rules included in `70-deeprust.rules`; ASUS Aura ✅ verified, MSI/Gigabyte/ASRock ❓ awaiting community confirmation) |
 
 ## Prebuilt Releases
 
@@ -193,7 +199,7 @@ Download ready-to-run **Windows (`x86_64`)** and **Linux (`x86_64`)** archives p
   - **Other GPUs**: fallback 3D utilization % via PDH (`\GPU Engine(*)\Utilization Percentage`).
   - **PSU estimate**: `cpu_power + gpu_power` and load `%` with `--psu-watts <W>`.
 - **Optional CPU temperature, CPU package power, motherboard fans & digital PSU on Windows:**
-  - **PawnIO** (optional, not bundled in DeepRust; **requires Administrator rights**): if [PawnIO](https://pawnio.eu) is installed (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), place official signed modules from [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT), `IntelMSR.bin` (Intel DTS + RAPL), and/or `LpcIO.bin` (Nuvoton NCT677x/679x motherboard fan RPMs) — into `%ProgramFiles%\PawnIO\modules\` or `%ProgramFiles%\PawnIO\`.
+  - **PawnIO** (optional, not bundled in DeepRust; **requires Administrator rights**): if [PawnIO](https://pawnio.eu) is installed (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), place official signed modules from [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT), `IntelMSR.bin` (Intel DTS + RAPL), and/or `LpcIO.bin` (Super I/O motherboard fans: Nuvoton NCT677x/679x RPM + PWM, ITE IT86xx/IT87xx RPM + PWM, Nuvoton NCT6683D/6686D/6687D read-only RPM) — into `%ProgramFiles%\PawnIO\modules\` or `%ProgramFiles%\PawnIO\`.
   - When PawnIO needs elevation, `deeprust-gui` shows a one-click **Run as Admin** button (standard Windows UAC prompt).
   - **HWiNFO64 Shared Memory** (optional): enable *Shared Memory Support* in HWiNFO64 to expose CPU temp/power, motherboard/case fan RPMs, and digital PSU sensors (`Global\HWiNFO_SENS_SM2`).
 - **System Tray, Global Hotkeys, Sleep/Lock, Auto-Update & Autostart**: `deeprust-gui` provides a native Win32 system tray icon (`Shell_NotifyIconW`, supports `--minimized` and a **Tray Icon** toggle), close-to-tray, global hotkeys (`Ctrl+Alt+D` power, `Ctrl+Alt+M` mode, `Ctrl+Alt+L` RGB toggle, `Ctrl+Alt+S` RGB scene), sleep/lock display blanking (`WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE`), one-click Autostart (`schtasks /RL HIGHEST` when elevated or `HKCU\Run`), built-in SHA-256 verified auto-updates from GitHub Releases, and `ABOVE_NORMAL` priority mode.
@@ -215,7 +221,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-The installer handles everything: udev rules (non-root `/dev/hidraw*` access for DeepCool displays and ASUS Aura `0b05:*` RGB controllers, readable RAPL CPU power, and writable motherboard hwmon PWM), a tmpfiles rule making the SMBIOS/DMI table readable for RAM module specs, binaries into `~/.local/bin`, the desktop entry and icon, the `deeprustd.service` user unit, and starts the daemon. Uninstall with `./packaging/install.sh --uninstall`.
+The installer handles everything: udev rules (non-root `/dev/hidraw*` access for DeepCool displays and ASUS Aura / MSI Mystic Light / Gigabyte RGB Fusion 2.0 / ASRock Polychrome RGB controllers, readable RAPL CPU power, and writable motherboard hwmon PWM), a tmpfiles rule making the SMBIOS/DMI table readable for RAM module specs, binaries into `~/.local/bin`, the desktop entry and icon, the `deeprustd.service` user unit, and starts the daemon. Uninstall with `./packaging/install.sh --uninstall`.
 
 #### 2. Launch GUI
 
@@ -234,6 +240,7 @@ On Linux, `deeprust-gui` provides a native StatusNotifierItem system tray (KDE/G
 
 ```bash
 deeprustd --list                               # List connected DeepCool devices
+deeprustd --list-rgb                           # List detected USB RGB controllers (ASUS/MSI/Gigabyte/ASRock)
 deeprustd --list-supported                     # Print full supported PID catalog
 deeprustd --status                             # Inspect live sensors, PSU & hwmon fans
 deeprustd --dump-log                           # Print diagnostic report + tail of deeprust.log
@@ -243,7 +250,7 @@ deeprustd --mode psu --psu-watts 750           # PSU mode with rated wattage for
 deeprustd --toggle-power                       # Toggle display power via Linux daemon IPC
 deeprustd --next-mode                          # Cycle CPU -> GPU -> PSU -> AUTO via IPC
 deeprustd --mcp                                # Run stdio JSON-RPC MCP server (9 tools, docs/MCP.md)
-deeprustd --rgb-status                         # Show RGB lighting config & ASUS Aura controller info
+deeprustd --rgb-status                         # Show RGB lighting config & detected controller info
 deeprustd --rgb-scene game --rgb-brightness 85 # Apply RGB scene & brightness
 deeprustd --rgb-mode static --rgb-color #00D8F5 --rgb-save-mcu # Set color & commit to MCU
 deeprustd --rgb-off                            # Turn off fan RGB lighting
@@ -312,7 +319,7 @@ fan0_ramp_down = 2                      # 0 (slowest/smoothest) ..= 4 (instant)
 fan0_synced = false
 ```
 
-`rgb.toml` (ASUS Aura USB fan/chassis lighting):
+`rgb.toml` (multi-vendor USB motherboard/fan lighting — ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome):
 
 ```toml
 enabled = true

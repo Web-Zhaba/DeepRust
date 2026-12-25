@@ -3815,15 +3815,26 @@ pub fn render_settings(
         } else {
             s.subtitle_no_device.to_string()
         };
+        let rgb_val = if ctx.rgb_status.connected {
+            format!(
+                "{} ({}: {})",
+                format_rgb_controller_label(ctx.rgb_status),
+                s.rgb_headers_label,
+                ctx.rgb_status.argb_headers
+            )
+        } else {
+            format!("{}  ·  {}", s.rgb_offline, s.rgb_supported_vendors)
+        };
         let meta = [
             (s.row_backend, backend_val),
             (s.nav_fans, fan_be),
+            (s.rgb_controller_label, rgb_val),
             (s.row_device, dev_val),
             (s.row_config_path, ctx.cfg_path_str.to_string()),
             (s.row_log_path, ctx.log_path_str.to_string()),
         ];
         for (i, (k, v)) in meta.iter().enumerate() {
-            let my = y6 + 170 + (i as i32) * 20;
+            let my = y6 + 166 + (i as i32) * 18;
             let kd = truncate_to_width(text, k, sf(120.0), sf(11.0));
             text.draw(
                 fb,
@@ -4249,6 +4260,28 @@ fn draw_rgb_slider(
     fb.fill_circle(kx, ky, (kr - sf(1.7)).max(2.0), knob_col);
 }
 
+/// Format a connected RGB controller as vendor + device name + firmware without awkward duplication.
+fn format_rgb_controller_label(st: &RgbStatus) -> String {
+    let vendor = st.vendor.display_name();
+    let base = if st.device_name.is_empty() {
+        vendor.to_string()
+    } else if st.device_name.eq_ignore_ascii_case(vendor)
+        || st
+            .device_name
+            .to_ascii_lowercase()
+            .contains(&vendor.to_ascii_lowercase())
+    {
+        st.device_name.clone()
+    } else {
+        format!("{vendor}  ·  {}", st.device_name)
+    };
+    if !st.firmware.is_empty() {
+        format!("{base}  ·  {}", st.firmware)
+    } else {
+        base
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_rgb(
     text: &mut TextRenderer,
@@ -4280,11 +4313,7 @@ pub fn render_rgb(
         p.text,
     );
     let sub_text = if st.connected {
-        if !st.firmware.is_empty() {
-            format!("{}  ·  {}", st.device_name, st.firmware)
-        } else {
-            st.device_name.clone()
-        }
+        format_rgb_controller_label(st)
     } else {
         s.rgb_no_device.to_string()
     };
@@ -5624,18 +5653,28 @@ fn render_rgb_advanced(
         sf(10.5),
         p.text_dim,
     );
-    let ctrl_s = format!(
-        "ARGB headers: {}  ·  {}",
-        st.argb_headers,
-        if st.connected { "OK" } else { "Offline" }
-    );
+    let ctrl_s = if st.connected {
+        format!(
+            "{}  ·  {}: {}",
+            format_rgb_controller_label(st),
+            s.rgb_headers_label,
+            st.argb_headers
+        )
+    } else {
+        format!("{}  ·  {}", s.rgb_offline, s.rgb_supported_vendors)
+    };
+    let ctrl_disp = truncate_to_width(text, &ctrl_s, sf(424.0), sf(10.0));
     text.draw(
         fb,
         (ctx.ox + si(584)) as f32,
         (ctx.oy + si(634)) as f32,
-        &ctrl_s,
+        &ctrl_disp,
         sf(10.0),
-        p.text_muted,
+        if st.connected {
+            p.text_dim
+        } else {
+            p.text_muted
+        },
     );
 }
 
@@ -5998,7 +6037,18 @@ mod tests {
                 let mut fb = Canvas::new(&mut pixels, BASE_W as usize, BASE_H as usize);
                 let mut hits = HitMap::default();
                 let mut scrolls = ScrollBounds::default();
-                let rgb_status = RgbStatus::default();
+                let rgb_status = if page == Page::Rgb && rgb_adv {
+                    RgbStatus {
+                        connected: true,
+                        vendor: deeprust_core::RgbVendor::MsiMysticLight,
+                        device_name: "MSI Mystic Light Controller".to_string(),
+                        firmware: "MS-7D75".to_string(),
+                        argb_headers: 2,
+                        ..RgbStatus::default()
+                    }
+                } else {
+                    RgbStatus::default()
+                };
                 let ctx = ViewContext {
                     cfg: use_cfg,
                     cfg_path_str: "config.toml",
@@ -6156,5 +6206,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn format_rgb_controller_label_includes_vendor_name_and_firmware() {
+        let asus = RgbStatus {
+            connected: true,
+            vendor: deeprust_core::RgbVendor::AsusAura,
+            device_name: "ASUS AURA LED Controller".to_string(),
+            firmware: "AULA3-6K75".to_string(),
+            ..RgbStatus::default()
+        };
+        assert_eq!(
+            format_rgb_controller_label(&asus),
+            "ASUS Aura USB  ·  ASUS AURA LED Controller  ·  AULA3-6K75"
+        );
+
+        let msi = RgbStatus {
+            connected: true,
+            vendor: deeprust_core::RgbVendor::MsiMysticLight,
+            device_name: "MSI Mystic Light Controller".to_string(),
+            firmware: "MS-7D75".to_string(),
+            ..RgbStatus::default()
+        };
+        assert_eq!(
+            format_rgb_controller_label(&msi),
+            "MSI Mystic Light Controller  ·  MS-7D75"
+        );
+
+        let gb = RgbStatus {
+            connected: true,
+            vendor: deeprust_core::RgbVendor::GigabyteRgbFusion2,
+            device_name: String::new(),
+            firmware: String::new(),
+            ..RgbStatus::default()
+        };
+        assert_eq!(format_rgb_controller_label(&gb), "Gigabyte RGB Fusion 2.0");
+
+        let asrock = RgbStatus {
+            connected: true,
+            vendor: deeprust_core::RgbVendor::AsrockPolychrome,
+            device_name: "ASRock Polychrome LED Controller".to_string(),
+            firmware: "v2.0".to_string(),
+            ..RgbStatus::default()
+        };
+        assert_eq!(
+            format_rgb_controller_label(&asrock),
+            "ASRock Polychrome LED Controller  ·  v2.0"
+        );
     }
 }

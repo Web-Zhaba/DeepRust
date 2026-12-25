@@ -402,16 +402,8 @@ mod linux {
                     let name = read_trimmed(&dir.join("name")).unwrap_or_default();
                     let name_lc = name.to_ascii_lowercase();
 
-                    // CPU temperature priority: k10temp/zenpower Tctl/Tdie > coretemp Package > acpitz
-                    let temp_prio = if name_lc.contains("k10temp") || name_lc.contains("zenpower") {
-                        3
-                    } else if name_lc.contains("coretemp") || name_lc.contains("cpu") {
-                        2
-                    } else if name_lc.contains("acpitz") || name_lc.contains("nct") {
-                        1
-                    } else {
-                        0
-                    };
+                    // CPU temperature priority: k10temp/zenpower > coretemp/cpu > board/EC/Super I/O/acpitz
+                    let temp_prio = linux_cpu_temp_priority(&name_lc);
                     if temp_prio > cpu_temp_prio {
                         if let Some(p) = find_best_temp_input(&dir, &name_lc) {
                             cpu_temp_path = Some(p);
@@ -441,12 +433,7 @@ mod linux {
                     }
 
                     // Optional digital PSU hwmon (e.g. corsairpsu, dr_power, power_supply)
-                    if psu_power_path.is_none()
-                        && (matches!(
-                            name_lc.as_str(),
-                            "corsairpsu" | "corsair-psu" | "dr_power" | "power_supply"
-                        ) || name_lc.starts_with("psu"))
-                    {
+                    if psu_power_path.is_none() && linux_is_psu_hwmon_chip(&name_lc) {
                         let p1 = dir.join("power1_input");
                         let p_avg = dir.join("power1_average");
                         if p1.exists() {
@@ -1076,7 +1063,7 @@ mod linux {
     }
 
     fn find_best_temp_input(dir: &Path, name_lc: &str) -> Option<PathBuf> {
-        let mut fallback = None;
+        let mut best: Option<(u8, PathBuf)> = None;
         let entries = fs::read_dir(dir).ok()?;
         for e in entries.flatten() {
             let fname = e.file_name();
@@ -1088,17 +1075,15 @@ mod linux {
             let label = read_trimmed(&dir.join(format!("temp{idx}_label")))
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if ((name_lc.contains("k10temp") || name_lc.contains("zenpower"))
-                && (label.contains("tctl") || label.contains("tdie")))
-                || (name_lc.contains("coretemp") && label.contains("package"))
-            {
+            let prio = linux_temp_label_priority(name_lc, &label);
+            if prio == 3 {
                 return Some(e.path());
             }
-            if fallback.is_none() {
-                fallback = Some(e.path());
+            if best.as_ref().is_none_or(|(p, _)| prio > *p) {
+                best = Some((prio, e.path()));
             }
         }
-        fallback
+        best.map(|(_, p)| p)
     }
 
     fn parse_active_sclk_mhz(path: &Path) -> Option<f32> {
@@ -1218,9 +1203,82 @@ mod linux {
     }
 
     use super::{
+        linux_cpu_temp_priority, linux_is_psu_hwmon_chip, linux_temp_label_priority,
         parse_cpuinfo_model, parse_diskstats_sectors, parse_net_dev_bytes, parse_nvidia_smi_output,
         parse_proc_stat_totals, unescape_mount_path,
     };
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_cpu_temp_priority(name: &str) -> u8 {
+    let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+    if norm.contains("k10temp") || norm.contains("zenpower") {
+        3
+    } else if norm.contains("coretemp") || norm.contains("cpu") {
+        2
+    } else if norm.contains("acpitz")
+        || norm.starts_with("nct")
+        || norm.starts_with("it8")
+        || norm.starts_with("f718")
+        || norm.starts_with("w836")
+        || norm.contains("asus_ec_sensors")
+        || norm.contains("asus_wmi_ec_sensors")
+        || norm.contains("asus_wmi_sensors")
+        || norm == "gigabyte_wmi"
+        || norm == "msi_ec"
+        || norm == "dell_smm"
+        || norm == "thinkpad"
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_is_psu_hwmon_chip(name: &str) -> bool {
+    let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "corsairpsu" | "corsair_psu" | "dr_power" | "power_supply"
+    ) || norm.starts_with("psu")
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_temp_label_priority(name: &str, label: &str) -> u8 {
+    let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+    let label_lc = label.trim().to_ascii_lowercase();
+    if ((norm.contains("k10temp") || norm.contains("zenpower"))
+        && (label_lc.contains("tctl") || label_lc.contains("tdie")))
+        || (norm.contains("coretemp") && label_lc.contains("package"))
+    {
+        return 3;
+    }
+    let is_board_or_ec = norm.starts_with("nct")
+        || norm.starts_with("it8")
+        || norm.starts_with("f718")
+        || norm.starts_with("w836")
+        || norm.contains("asus_ec_sensors")
+        || norm.contains("asus_wmi_ec_sensors")
+        || norm.contains("asus_wmi_sensors")
+        || norm == "gigabyte_wmi"
+        || norm == "msi_ec"
+        || norm == "dell_smm"
+        || norm == "thinkpad";
+    if is_board_or_ec
+        && (label_lc == "cpu"
+            || label_lc.contains("cpu package")
+            || label_lc.contains("tctl")
+            || label_lc.contains("tdie")
+            || label_lc.contains("cputin")
+            || label_lc.contains("cpu temp"))
+    {
+        2
+    } else if label_lc.contains("cpu") {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1502,5 +1560,42 @@ veth12ab: 8888 10 0 0 0 0 0 0 8888 10 0 0 0 0 0 0
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], (62.0, 100.0, 210.5, 2500.0, 4096, 16384));
         assert_eq!(rows[1], (0.0, 0.0, 0.0, 0.0, 1024, 8192));
+    }
+
+    #[test]
+    fn linux_hwmon_sensor_classifiers_cover_board_ec_and_psu_drivers() {
+        assert_eq!(linux_cpu_temp_priority("zenpower"), 3);
+        assert_eq!(linux_cpu_temp_priority("k10temp"), 3);
+        assert_eq!(linux_cpu_temp_priority("coretemp"), 2);
+        assert_eq!(linux_cpu_temp_priority("asus-ec-sensors"), 1);
+        assert_eq!(linux_cpu_temp_priority("asus_wmi_ec_sensors"), 1);
+        assert_eq!(linux_cpu_temp_priority("nct6687"), 1);
+        assert_eq!(linux_cpu_temp_priority("it87"), 1);
+        assert_eq!(linux_cpu_temp_priority("gigabyte_wmi"), 1);
+        assert_eq!(linux_cpu_temp_priority("msi-ec"), 1);
+        assert_eq!(linux_cpu_temp_priority("dell_smm"), 1);
+        assert_eq!(linux_cpu_temp_priority("thinkpad"), 1);
+        assert_eq!(linux_cpu_temp_priority("amdgpu"), 0);
+
+        assert_eq!(linux_temp_label_priority("zenpower", "Tdie"), 3);
+        assert_eq!(linux_temp_label_priority("k10temp", "Tctl"), 3);
+        assert_eq!(linux_temp_label_priority("coretemp", "Package id 0"), 3);
+        assert_eq!(linux_temp_label_priority("asus-ec-sensors", "CPU"), 2);
+        assert_eq!(
+            linux_temp_label_priority("asus-ec-sensors", "CPU Package"),
+            2
+        );
+        assert_eq!(linux_temp_label_priority("nct6687", "CPUTIN"), 2);
+        assert_eq!(linux_temp_label_priority("it8689", "CPU Temp"), 2);
+        assert_eq!(linux_temp_label_priority("dell_smm", "CPU"), 2);
+        assert_eq!(linux_temp_label_priority("thinkpad", "CPU"), 2);
+        assert_eq!(linux_temp_label_priority("asus-ec-sensors", "Chipset"), 0);
+
+        assert!(linux_is_psu_hwmon_chip("corsairpsu"));
+        assert!(linux_is_psu_hwmon_chip("corsair-psu"));
+        assert!(linux_is_psu_hwmon_chip("dr_power"));
+        assert!(linux_is_psu_hwmon_chip("power_supply"));
+        assert!(linux_is_psu_hwmon_chip("psu_main"));
+        assert!(!linux_is_psu_hwmon_chip("nct6798"));
     }
 }

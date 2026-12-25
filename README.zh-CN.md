@@ -10,7 +10,7 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.6.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.3 MB 的原生二进制套件和完整的 7 屏控制面板（含 ASUS Aura ARGB 灯光与内置自动更新）替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.7.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.4 MB 的原生二进制套件和完整的 7 屏控制面板（含多厂商主板 ARGB 灯光、广泛的 Super I/O 与 `hwmon` 风扇支持以及内置自动更新）替代约 750 MB 的官方 DeepCool Electron 套件。
 
 > **Linux 一键安装：** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
@@ -30,19 +30,25 @@
 总体进度:                [██████████████░░░░░░]  68%  (三项标准均值: 5% / 100% / 100%)
 
 设备硬件验证             [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 款设备已实机确认)
-完整功能对等 (v0.6.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、RGB、设置)
+完整功能对等 (v0.7.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、RGB、设置)
 Linux 实机测试           [████████████████████] 100%  (已在实体硬件确认；CH270-DIGITAL、hwmon、SMBIOS)
-Windows 套件 (v0.6.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
+Windows 套件 (v0.7.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
 ```
 
 > **说明：** 早期版本的进度条排除了监控图表与风扇控制。自 `v0.3.0` 起，进度条按**完整 100% 标准**如实评估上述三项发布门槛（20 款设备实机验证、DeepCool 1.2.18 全功能对等、原生 Linux 实机测试）。关于 DeepCool 1.2.18 的净室（clean-room）审计，请参阅 [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)。
 
-## v0.6.0 更新亮点
+## v0.7.0 更新亮点
 
-- **风扇 / ARGB 灯光控制（ASUS Aura USB 控制器）** —— `deeprust-gui` 新增第 7 屏灯光页面，内置实时 LED 光环预览、基础页（2D SV/色相取色器、#HEX 复制/粘贴、预设色、收藏夹、工作/游戏/夜间场景、14 种软件与硬件 MCU 模式）与高级页（通道 `all`/`0..3`、灯珠数量、温度曲线、夜间降亮计划、主题色同步、高温闪烁、休眠/退出关闭），同时支持 Windows 全局快捷键（`Ctrl+Alt+L` / `Ctrl+Alt+S`）、托盘菜单、`deeprustd --rgb-*` CLI、MCP 工具 `get_rgb_status` / `set_rgb_lighting` 以及 `packaging/70-deeprust.rules` 中的 Linux udev 规则（`0b05:*`）。
+- **多厂商 USB HID 主板 ARGB 灯光控制（零外部依赖）** —— 在 **ASUS Aura USB**（`0x0B05`，扩展至 14 个 PID —— ✅ 已实机验证）之外，新增 **MSI Mystic Light USB**（`0x1462`，185 字节 Feature Report `0x52`，读-改-写保留未改动灯区并安全重置 `save_data`）、**Gigabyte RGB Fusion 2.0 USB**（`0x048D`，PID `8297`/`5702`/`5711`）及 **ASRock Polychrome USB**（`0x26CE`，PID `01a2`）（MSI/Gigabyte/ASRock 待社区实机确认）。
+- **广泛的 Windows Super I/O 与 Linux `hwmon` 风扇/传感器支持** —— Windows PawnIO `LpcIO.bin` 新增 **15 款 ITE IT86xx/IT87xx 芯片**（`IT8721F`、`IT8728F`、`IT8771E`、`IT8772E`、`IT8620E`、`IT8625E`、`IT8628E`、`IT8655E`、`IT8665E`、`IT8686E`、`IT8688E`、`IT8689E`、`IT8696E`、`IT8792E`、`IT8795E` —— 16 位转速 + PWM 与 SmartGuardian BIOS 恢复）和 **Nuvoton `NCT6683D`/`NCT6686D`/`NCT6687D`**（安全只读转速），与 `NCT677x`/`NCT679x` 并列；Linux `hwmon` 支持 `fanN_label`、更多 Super I/O 与 USB 风扇/水冷集线器（`nct6683`/`nct6687`、`it87`、`f71882fg`、`w83627ehf`、`asus_ec_sensors`、`corsaircpro`、`nzxt_smart2`、`nzxt_kraken2/3`、`aquacomputer_d5next`、`gigabyte_waterforce`、`zenpower`、`gigabyte_wmi`、`msi-ec`），并严格排除 GPU 风扇（`amdgpu`/`radeon`/`nouveau`/`i915`/`xe`）。
+- **GUI、CLI、MCP 与 Linux 安装脚本升级** —— RGB 页面与设置诊断卡片展示控制器厂商（EN/RU/ZH），新增 `deeprustd --list-rgb` 参数，在 `--rgb-status` 与 MCP `get_rgb_status`/`set_rgb_lighting` 中加入 `vendor` 字段，扩展 `packaging/70-deeprust.rules` 多厂商规则，在 `packaging/install.sh` 中新增硬件检测提示，并将单元测试扩展至 **157 项**。
+
+### 早期版本（`v0.6.0`）
+
+- **风扇 / ARGB 灯光控制** —— `deeprust-gui` 新增第 7 屏灯光页面，内置实时 LED 光环预览、基础页（2D SV/色相取色器、#HEX、预设色、收藏夹、工作/游戏/夜间场景、14 种软件与硬件 MCU 模式）与高级页（通道 `all`/`0..3`、灯珠数量、温度曲线、夜间降亮计划、主题色同步、高温闪烁、休眠/退出关闭），支持 Windows 全局快捷键（`Ctrl+Alt+L` / `Ctrl+Alt+S`）、托盘菜单、`deeprustd --rgb-*` CLI 与 MCP 工具 `get_rgb_status` / `set_rgb_lighting`。
 - **内置 SHA-256 校验自动更新** —— `deeprust-gui` 在后台检查 GitHub Releases，使用零外部依赖的纯 Rust 实现校验压缩包和提取后可执行文件的 SHA-256，并在 Windows 上通过 `.old` 备份/回滚（只读目录支持 UAC 提权）、Linux 上通过原子替换安全完成更新。
 - **原生 Linux 托盘与单实例守护** —— 集成 StatusNotifierItem 系统托盘（`ksni`）、`--minimized` 隐藏自启、基于抽象 Unix socket 的单实例窗口激活，以及 Windows/Linux 托盘图标显示开关。
-- **安全与稳定性加固** —— Windows Aura HID 改用带超时的 overlapped I/O、PawnIO CPU 模块校验、处理 `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` 优雅退出、`deeprustd` 管道断开容错，并将单元测试扩展至 140+ 项。
+- **安全与稳定性加固** —— Windows Aura HID 改用带超时的 overlapped I/O、PawnIO CPU 模块校验、处理 `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` 优雅退出以及 `deeprustd` 管道断开容错。
 
 ### 早期版本（`v0.5.0`）
 
@@ -98,21 +104,21 @@ Windows 套件 (v0.6.0)    [█████████████████�
 
 | 组件 | 架构职责 | 外部依赖 |
 |---|---|---|
-| `deeprust-core` | 协议编码器（`0x68` 与 classic）、设备表、配置、风扇曲线引擎（`fans.toml`/PWM）、ASUS Aura RGB（`rgb.toml`）、sysinfo（SMBIOS/DMI）、IPC、滚动日志、遥测、HID | **0 crate** |
+| `deeprust-core` | 协议编码器（`0x68` 与 classic）、设备表、配置、风扇曲线引擎（`fans.toml`/PWM，Nuvoton 与 ITE Super I/O）、多厂商 RGB（`rgb.toml`：ASUS Aura、MSI Mystic Light、Gigabyte RGB Fusion 2.0、ASRock Polychrome）、sysinfo（SMBIOS/DMI）、IPC、滚动日志、遥测、HID | **0 crate** |
 | `deeprustd` | 无头 CLI（数显 + RGB）+ 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（9 工具） | 仅 `deeprust-core` |
 | `deeprust-gui` | 7 屏套件（监控、配置、设备、详情、风扇控制、RGB 灯光、设置与诊断）、自动更新、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue`（Linux 含 `ksni`） |
 
 ### 实测资源占用（Windows x86_64）
 
-**`v0.6.0`** Release 构建体积（`target/release/`）：**381 KB**（`deeprustd.exe`，390,144 B）和 **992 KB**（`deeprust-gui.exe`，1,015,808 B），**磁盘合计 1.34 MB**。下表运行时内存测自 `v0.4.1`（同为零 GPU 架构），包含 Windows 系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
+**`v0.7.0`** Release 构建体积（`target/release/`）：**398 KB**（`deeprustd.exe`，407,040 B）和 **1,014 KB**（`deeprust-gui.exe`，1,037,824 B），**磁盘合计 1.38 MB**。下表运行时内存测自 `v0.4.1`（同为零 GPU 架构），包含 Windows 系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
 
-| 模式 | 文件大小（`v0.6.0`） | Working Set（内存） | Private Bytes | CPU（启动） |
+| 模式 | 文件大小（`v0.7.0`） | Working Set（内存） | Private Bytes | CPU（启动） |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 381 KB | 8.3 MB | 1.5 MB | 0.016 s |
-| `deeprustd.exe --dry-run` *（实时遥测）* | 381 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
-| `deeprust-gui.exe --demo --minimized` *（EN）* | 992 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
-| `deeprust-gui.exe --demo` *（EN，监控面板）* | 992 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
-| `deeprust-gui.exe --minimized` *（实时，EN）* | 992 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
+| `deeprustd.exe --demo --dry-run` | 398 KB | 8.3 MB | 1.5 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *（实时遥测）* | 398 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
+| `deeprust-gui.exe --demo --minimized` *（EN）* | 1,014 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
+| `deeprust-gui.exe --demo` *（EN，监控面板）* | 1,014 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
+| `deeprust-gui.exe --minimized` *（实时，EN）* | 1,014 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
 
 > 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 占用 **~3.7 MB private / ~16.9 MB working set**，`deeprust-gui` 仅占用 **~18.3–24.9 MB private / ~31.8–39.2 MB working set**（**轻量约 19–44 倍！**）。系统中文字体（`msyh.ttc`）按需懒加载，仅在启用简体中文（`ZH`）时载入。
 
@@ -158,8 +164,8 @@ Windows 套件 (v0.6.0)    [█████████████████�
 | 功能 | Windows | Linux |
 |---|---|---|
 | **DeepCool Digital 数显与遥测** | **任意主板**（标准 USB HID `0x3633:*`） | **任意主板**（`/dev/hidraw*`、`hwmon`、`RAPL`、`drm`） |
-| **智能风扇控制（PWM 曲线）** | **任意搭载 Nuvoton `NCT677x`/`NCT679x` Super I/O 芯片的主板**（通过 PawnIO `LpcIO.bin`，常见于 ASUS、MSI、ASRock；ITE 芯片主板仍可通过 HWiNFO64 读取转速） | **任意带内核 `hwmon` PWM 驱动的主板**（`nct6775`、`it87`、`f71882fg`、`w83627ehf` —— 覆盖绝大多数 ASUS、MSI、Gigabyte、ASRock 主板） |
-| **ARGB / 风扇 RGB 灯光** | **目前仅支持 ASUS Aura USB 控制器**（`VID 0x0B05`，8 个已知 PID；无需管理员权限） | **目前仅支持 ASUS Aura USB 控制器**（`VID 0x0B05`，udev 规则已内置于 `70-deeprust.rules`） |
+| **智能风扇控制（PWM 曲线）** | 通过 PawnIO `LpcIO.bin`：**Nuvoton `NCT677x`/`NCT679x`** —— 转速 + PWM，并恢复 BIOS SmartFan（✅ 已在 ASUS `NCT6799D` 主板实机验证）；**ITE `IT8620E`/`IT8625E`/`IT8628E`/`IT8655E`/`IT8665E`/`IT8686E`/`IT8688E`/`IT8689E`/`IT8696E`/`IT8721F`/`IT8728F`/`IT8771E`/`IT8772E`/`IT8792E`/`IT8795E`**（绝大多数 Gigabyte 主板及部分 ASRock/ASUS/MSI）—— 16 位转速 + PWM，并恢复 SmartGuardian（❓ 待社区实机确认）；**Nuvoton `NCT6683D`/`NCT6686D`/`NCT6687D`**（常见于 MSI）—— **仅读取转速**（❓ 未确认）。HWiNFO64 共享内存仍可作为仅读取转速的替代方案。 | **任意带内核 `hwmon` PWM 驱动的主板** —— `nct6775`、`nct6683`、`nct6687`、`it87`、`f71882fg`、`w83627ehf`、`asus_ec_sensors`/`asus_wmi_sensors`（✅ 已在 ASUS `nct6799` 主板上以 `nct6775` 验证），以及通过 `hwmon` 暴露的 USB 风扇/水冷控制器（`corsaircpro`、`nzxt_smart2`、`nzxt_kraken2/3`、`aquacomputer_d5next`、`gigabyte_waterforce`）。驱动提供 `fanN_label` 时通道使用其真实名称。 |
+| **ARGB / 风扇 RGB 灯光** | 免管理员权限 USB HID：**ASUS Aura**（`0x0B05`，14 个 PID —— ✅ 已实机验证）；**MSI Mystic Light**（`0x1462`，185 字节报告 `0x52`，已知 MS-7xxx PID + `7a00..=7eff` 报告校验）、**Gigabyte RGB Fusion 2.0**（`0x048D`，PID `8297`/`5702`/`5711`）、**ASRock Polychrome**（`0x26CE`，PID `01a2`）—— ❓ 待社区实机确认 | 通过 `/dev/hidraw*` 支持相同 4 家 USB HID 厂商（udev 规则已内置于 `70-deeprust.rules`；ASUS Aura ✅ 已实机验证，MSI/Gigabyte/ASRock ❓ 待社区实机确认） |
 
 ## 预编译发布包
 
@@ -183,7 +189,7 @@ Windows 套件 (v0.6.0)    [█████████████████�
   - **其他 GPU**：通过 PDH（`\GPU Engine(*)\Utilization Percentage`）回退采集 3D 占用率。
   - **PSU 估算**：`cpu_power + gpu_power`，配合 `--psu-watts <W>` 计算负载百分比。
 - **可选的 CPU 温度、CPU 封装功耗、主板风扇与数字电源数据：**
-  - **PawnIO**（可选，未内置于 DeepRust；**需要管理员权限**）：若已安装 [PawnIO](https://pawnio.eu)（`%ProgramFiles%\PawnIO\PawnIOLib.dll`），可将 [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) 提供的官方签名模块 —— `AMDFamily17.bin`（Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT）、`IntelMSR.bin`（Intel DTS + RAPL）和/或 `LpcIO.bin`（Nuvoton NCT677x/679x 主板风扇转速）—— 放入 `%ProgramFiles%\PawnIO\modules\` 或 `%ProgramFiles%\PawnIO\`。
+  - **PawnIO**（可选，未内置于 DeepRust；**需要管理员权限**）：若已安装 [PawnIO](https://pawnio.eu)（`%ProgramFiles%\PawnIO\PawnIOLib.dll`），可将 [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) 提供的官方签名模块 —— `AMDFamily17.bin`（Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT）、`IntelMSR.bin`（Intel DTS + RAPL）和/或 `LpcIO.bin`（Super I/O 主板风扇：Nuvoton NCT677x/679x 转速 + PWM、ITE IT86xx/IT87xx 转速 + PWM、Nuvoton NCT6683D/6686D/6687D 仅转速）—— 放入 `%ProgramFiles%\PawnIO\modules\` 或 `%ProgramFiles%\PawnIO\`。
   - 当 PawnIO 需要提权时，`deeprust-gui` 会显示一键 **Run as Admin** 按钮（触发标准 Windows UAC 提示）。
   - **HWiNFO64 共享内存**（可选）：在 HWiNFO64 中启用 *Shared Memory Support*，即可读取 CPU 温度/功耗、主板/机箱风扇转速及数字电源传感器（`Global\HWiNFO_SENS_SM2`）。
 - **系统托盘、全局快捷键、休眠/锁屏、自动更新与开机自启**：`deeprust-gui` 内置原生 Win32 系统托盘图标（`Shell_NotifyIconW`，支持 `--minimized` 与托盘图标开关）、关闭至托盘、全局快捷键（`Ctrl+Alt+D` 开关屏、`Ctrl+Alt+M` 切模式、`Ctrl+Alt+L` RGB 开关、`Ctrl+Alt+S` 切换 RGB 场景）、休眠与锁屏自动熄屏（`WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE`）、一键自启（提权时使用 `schtasks /RL HIGHEST`，否则写入 `HKCU\Run`）、内置基于 GitHub Releases 与 SHA-256 校验的自动更新，以及 `ABOVE_NORMAL` 进程优先级模式。
@@ -205,7 +211,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-安装脚本会自动完成全部步骤：udev 规则（非 root 访问 DeepCool 数显与 ASUS Aura `0b05:*` RGB 设备的 `/dev/hidraw*`、开放 RAPL CPU 功耗读取，并允许写入主板 hwmon PWM）、用于读取 SMBIOS/DMI 内存规格表的 tmpfiles 规则、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
+安装脚本会自动完成全部步骤：udev 规则（非 root 访问 DeepCool 数显与 ASUS Aura / MSI Mystic Light / Gigabyte RGB Fusion 2.0 / ASRock Polychrome RGB 设备的 `/dev/hidraw*`、开放 RAPL CPU 功耗读取，并允许写入主板 hwmon PWM）、用于读取 SMBIOS/DMI 内存规格表的 tmpfiles 规则、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
 
 #### 2. 启动 GUI
 
@@ -224,6 +230,7 @@ Linux 下 `deeprust-gui` 通过 StatusNotifierItem 提供系统托盘（KDE/GNOM
 
 ```bash
 deeprustd --list                               # 列出已连接的 DeepCool 设备
+deeprustd --list-rgb                           # 列出已检测到的 USB RGB 控制器（ASUS/MSI/Gigabyte/ASRock）
 deeprustd --list-supported                     # 打印完整的支持 PID 目录
 deeprustd --status                             # 查看实时传感器、PSU 与 hwmon 风扇
 deeprustd --dump-log                           # 输出诊断报告与 deeprust.log 末尾日志
@@ -233,7 +240,7 @@ deeprustd --mode psu --psu-watts 750           # PSU 模式并指定额定功率
 deeprustd --toggle-power                       # 通过 Linux 守护进程 IPC 切换屏幕电源
 deeprustd --next-mode                          # 通过 IPC 切换 CPU -> GPU -> PSU -> AUTO
 deeprustd --mcp                                # 启动 stdio JSON-RPC MCP 服务器（9 工具，docs/MCP.md）
-deeprustd --rgb-status                         # 查看 RGB 配置与 ASUS Aura 控制器状态
+deeprustd --rgb-status                         # 查看 RGB 配置与已检测到的控制器状态
 deeprustd --rgb-scene game --rgb-brightness 85 # 应用 RGB 场景与亮度
 deeprustd --rgb-mode static --rgb-color #00D8F5 --rgb-save-mcu # 设置颜色并写入 MCU
 deeprustd --rgb-off                            # 关闭风扇 RGB 灯光
@@ -302,7 +309,7 @@ fan0_ramp_down = 2                      # 0（最平滑）..= 4（即时响应�
 fan0_synced = false
 ```
 
-`rgb.toml`（ASUS Aura USB 风扇/机箱 ARGB 灯光）：
+`rgb.toml`（多厂商 USB 主板/风扇 ARGB 灯光 —— ASUS Aura、MSI Mystic Light、Gigabyte RGB Fusion 2.0、ASRock Polychrome）：
 
 ```toml
 enabled = true

@@ -437,6 +437,11 @@ pub struct Strings {
     pub rgb_hint_mode_mcu: &'static str,
     pub rgb_hint_tab_basic: &'static str,
     pub rgb_hint_tab_adv: &'static str,
+    // Multi-vendor RGB controller info (Advanced card / Diagnostics)
+    pub rgb_controller_label: &'static str,
+    pub rgb_supported_vendors: &'static str,
+    pub rgb_headers_label: &'static str,
+    pub rgb_offline: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -694,10 +699,10 @@ const EN: Strings = Strings {
     set_lang_name_zh: "Chinese (ZH)",
 
     rgb_title: "Fan Lighting",
-    rgb_subtitle: "Direct zero-dependency control for ARGB fan headers",
+    rgb_subtitle: "Direct zero-dependency control for motherboard ARGB headers",
     rgb_on: "Lighting: ON",
     rgb_off: "Lighting: OFF",
-    rgb_no_device: "No ASUS Aura USB controller detected",
+    rgb_no_device: "No supported USB RGB controller detected (ASUS / MSI / Gigabyte / ASRock)",
     rgb_rescan: "Rescan",
     rgb_mode_title: "Lighting Mode",
     rgb_mode_static: "Static",
@@ -781,7 +786,7 @@ const EN: Strings = Strings {
     rgb_adv_cli_note: "CLI: deeprustd --rgb-scene game --rgb-color #00D8F5",
     rgb_adv_dc_note: "DeepCool logo ref: #00D8F5 (sampled from CH270-DIGITAL)",
     rgb_hint_power: "Master switch: turn all fan RGB LEDs on or off.",
-    rgb_hint_rescan: "Re-scan USB HID for ASUS Aura LED controllers.",
+    rgb_hint_rescan: "Re-scan USB HID for ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2 and ASRock Polychrome controllers.",
     rgb_hint_save_mcu: "Commit current Static or MCU effect to the motherboard controller.",
     rgb_hint_scene: "Apply saved lighting profile (Work, Game, or Night).",
     rgb_hint_scene_save: "Save current mode, color, brightness and speed into active scene.",
@@ -810,6 +815,10 @@ const EN: Strings = Strings {
         "Runs directly on the motherboard controller (0% CPU, stays active without app).",
     rgb_hint_tab_basic: "Color picker, presets, scenes, effects, brightness and speed.",
     rgb_hint_tab_adv: "ARGB header, LED count, thermal curve, night schedule, power & shortcuts.",
+    rgb_controller_label: "RGB Controller",
+    rgb_supported_vendors: "ASUS Aura / MSI Mystic Light / Gigabyte RGB Fusion 2 / ASRock Polychrome",
+    rgb_headers_label: "ARGB headers",
+    rgb_offline: "Offline",
 };
 
 const RU: Strings = Strings {
@@ -1067,10 +1076,10 @@ const RU: Strings = Strings {
     set_lang_name_zh: "Китайский (ZH)",
 
     rgb_title: "Подсветка вентиляторов",
-    rgb_subtitle: "Прямое управление ARGB-разъёмами без лишних зависимостей",
+    rgb_subtitle: "Прямое управление ARGB-разъёмами материнской платы без лишних зависимостей",
     rgb_on: "Подсветка: ВКЛ",
     rgb_off: "Подсветка: ВЫКЛ",
-    rgb_no_device: "Контроллер ASUS Aura USB не найден",
+    rgb_no_device: "USB RGB-контроллер не найден (ASUS / MSI / Gigabyte / ASRock)",
     rgb_rescan: "Поиск",
     rgb_mode_title: "Режим подсветки",
     rgb_mode_static: "Статика",
@@ -1151,7 +1160,7 @@ const RU: Strings = Strings {
     rgb_adv_cli_note: "CLI: deeprustd --rgb-scene game --rgb-color #00D8F5",
     rgb_adv_dc_note: "Эталон DeepCool: #00D8F5 (снят с ореола логотипа CH270)",
     rgb_hint_power: "Общий выключатель подсветки вентиляторов.",
-    rgb_hint_rescan: "Повторный поиск контроллера ASUS Aura по USB.",
+    rgb_hint_rescan: "Повторный поиск контроллеров ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2 и ASRock Polychrome по USB.",
     rgb_hint_save_mcu: "Записать текущий статический или аппаратный режим в контроллер.",
     rgb_hint_scene: "Применить сохранённый профиль (Работа, Игра или Ночь).",
     rgb_hint_scene_save: "Перезаписать текущими настройками выбранную сцену.",
@@ -1178,6 +1187,10 @@ const RU: Strings = Strings {
     rgb_hint_mode_mcu: "Работает на самом контроллере (0% CPU, держится даже после закрытия).",
     rgb_hint_tab_basic: "Выбор цвета, избранное, сцены, эффекты, яркость и скорость.",
     rgb_hint_tab_adv: "Разъём, число диодов, температурная кривая, ночь, питание и клавиши.",
+    rgb_controller_label: "RGB-контроллер",
+    rgb_supported_vendors: "ASUS Aura / MSI Mystic Light / Gigabyte RGB Fusion 2 / ASRock Polychrome",
+    rgb_headers_label: "ARGB-разъёмов",
+    rgb_offline: "Не подключён",
 };
 
 const ZH: Strings = Strings {
@@ -1435,10 +1448,10 @@ const ZH: Strings = Strings {
     set_lang_name_zh: "简体中文",
 
     rgb_title: "风扇灯光",
-    rgb_subtitle: "零依赖直接控制主板 ARGB 风扇接口",
+    rgb_subtitle: "零依赖直接控制主板 ARGB 灯光接口",
     rgb_on: "灯光: 开",
     rgb_off: "灯光: 关",
-    rgb_no_device: "未检测到 ASUS Aura USB 控制器",
+    rgb_no_device: "未检测到受支持的 USB RGB 控制器（ASUS / MSI / Gigabyte / ASRock）",
     rgb_rescan: "重新扫描",
     rgb_mode_title: "灯光模式",
     rgb_mode_static: "常亮",
@@ -1519,7 +1532,7 @@ const ZH: Strings = Strings {
     rgb_adv_cli_note: "CLI: deeprustd --rgb-scene game --rgb-color #00D8F5",
     rgb_adv_dc_note: "DeepCool 标色参考：#00D8F5（取自 CH270 实机）",
     rgb_hint_power: "总开关：开启或关闭风扇 RGB 灯光。",
-    rgb_hint_rescan: "重新扫描 USB 上的 ASUS Aura 控制器。",
+    rgb_hint_rescan: "重新扫描 USB 上的 ASUS Aura、MSI Mystic Light、Gigabyte RGB Fusion 2 与 ASRock Polychrome 控制器。",
     rgb_hint_save_mcu: "将当前静态或硬件模式写入主板控制器。",
     rgb_hint_scene: "切换保存的灯光场景（工作、游戏、夜间）。",
     rgb_hint_scene_save: "将当前模式、颜色、亮度与速度覆盖到当前场景。",
@@ -1546,6 +1559,10 @@ const ZH: Strings = Strings {
     rgb_hint_mode_mcu: "直接在主板控制器运行（0% CPU，退出后仍有效）。",
     rgb_hint_tab_basic: "取色器、收藏、场景、灯效、亮度与速度。",
     rgb_hint_tab_adv: "接口、灯珠数、温度曲线、夜间调暗、电源与快捷键。",
+    rgb_controller_label: "RGB 控制器",
+    rgb_supported_vendors: "ASUS Aura / MSI Mystic Light / Gigabyte RGB Fusion 2 / ASRock Polychrome",
+    rgb_headers_label: "ARGB 接口",
+    rgb_offline: "未连接",
 };
 
 /// Return the static localized string table for `lang`.
@@ -1912,6 +1929,10 @@ mod tests {
             ("rgb_hint_mode_mcu", s.rgb_hint_mode_mcu),
             ("rgb_hint_tab_basic", s.rgb_hint_tab_basic),
             ("rgb_hint_tab_adv", s.rgb_hint_tab_adv),
+            ("rgb_controller_label", s.rgb_controller_label),
+            ("rgb_supported_vendors", s.rgb_supported_vendors),
+            ("rgb_headers_label", s.rgb_headers_label),
+            ("rgb_offline", s.rgb_offline),
         ];
         for (name, val) in fields {
             assert!(!val.trim().is_empty(), "empty string for {tag}.{name}");

@@ -1949,7 +1949,7 @@ impl App {
                 match self.rgb_controller.save_to_mcu(&self.rgb_cfg) {
                     Ok(()) => {
                         self.rgb_saved_mcu_until = Some(Instant::now() + Duration::from_secs(2));
-                        logger::log_info("rgb: committed current state to Aura MCU");
+                        logger::log_info("rgb: committed current state to RGB controller MCU");
                     }
                     Err(e) => logger::log_warn(&format!("rgb: save_to_mcu failed: {e}")),
                 }

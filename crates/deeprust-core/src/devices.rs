@@ -65,11 +65,13 @@ pub struct DeviceSpec {
     pub protocol: ProtocolFamily,
 }
 
-/// Known DeepCool Digital HID devices.
+/// Known DeepCool Digital HID devices (20 entries).
 ///
 /// CH270-DIGITAL (`0x3633:0x0016`) is verified directly against attached hardware
 /// and DeepCool 1.2.18 `WorkerService` dispatch. Other PIDs come from the same
 /// dispatch table (`0x01/0x3b/0x3f`, `0x10..0x12`, `0x13/0x16/0x1b/0x1c/0x20`, `0x0d`).
+/// Note: `ProtocolFamily::AkPro03` and `ProtocolFamily::LqSeries07` are implemented
+/// wire-protocol variants with no verified catalog PID assigned yet.
 pub const KNOWN_DEVICES: &[DeviceSpec] = &[
     // Priority target: Digital cases (CH170/CH270/CH160/CH690/CH760 family)
     DeviceSpec {
@@ -252,6 +254,32 @@ pub fn lookup_device(vid: u16, pid: u16) -> Option<&'static DeviceSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    const ALL_PROTOCOLS: [ProtocolFamily; 8] = [
+        ProtocolFamily::AkClassic,
+        ProtocolFamily::AkPro01,
+        ProtocolFamily::AkPro02,
+        ProtocolFamily::AkPro03,
+        ProtocolFamily::AkPro04,
+        ProtocolFamily::ChDigital06,
+        ProtocolFamily::LqSeries07,
+        ProtocolFamily::LqSeries08,
+    ];
+
+    fn protocol_variant_index(p: ProtocolFamily) -> usize {
+        // Exhaustive match guarantees every ProtocolFamily variant is accounted for.
+        match p {
+            ProtocolFamily::AkClassic => 0,
+            ProtocolFamily::AkPro01 => 1,
+            ProtocolFamily::AkPro02 => 2,
+            ProtocolFamily::AkPro03 => 3,
+            ProtocolFamily::AkPro04 => 4,
+            ProtocolFamily::ChDigital06 => 5,
+            ProtocolFamily::LqSeries07 => 6,
+            ProtocolFamily::LqSeries08 => 7,
+        }
+    }
 
     #[test]
     fn ch270_is_mapped_to_protocol_06() {
@@ -260,6 +288,7 @@ mod tests {
         assert_eq!(spec.protocol, ProtocolFamily::ChDigital06);
         assert!(spec.protocol.supports_gpu_mode());
         assert!(spec.protocol.supports_psu_mode());
+        assert!(spec.protocol.supports_fan_rotation());
     }
 
     #[test]
@@ -270,6 +299,10 @@ mod tests {
         );
         assert_eq!(
             lookup_device(DEEPCOOL_VID, 0x003b).map(|s| s.protocol),
+            Some(ProtocolFamily::AkClassic)
+        );
+        assert_eq!(
+            lookup_device(DEEPCOOL_VID, 0x003f).map(|s| s.protocol),
             Some(ProtocolFamily::AkClassic)
         );
         assert_eq!(
@@ -284,5 +317,100 @@ mod tests {
             lookup_device(DEEPCOOL_VID, 0x0012).map(|s| s.protocol),
             Some(ProtocolFamily::AkPro04)
         );
+    }
+
+    #[test]
+    fn known_devices_have_no_duplicate_pids_and_valid_metadata() {
+        let mut seen_vid_pid = HashSet::new();
+        for spec in KNOWN_DEVICES {
+            assert_eq!(spec.vid, DEEPCOOL_VID, "unexpected VID for {}", spec.name);
+            assert!(
+                seen_vid_pid.insert((spec.vid, spec.pid)),
+                "duplicate VID/PID {:04x}:{:04x} ({})",
+                spec.vid,
+                spec.pid,
+                spec.name
+            );
+            assert!(
+                !spec.name.trim().is_empty(),
+                "empty name for {:04x}",
+                spec.pid
+            );
+            assert!(
+                !spec.category.trim().is_empty(),
+                "empty category for {:04x}",
+                spec.pid
+            );
+            assert_eq!(
+                lookup_device(spec.vid, spec.pid),
+                Some(spec),
+                "lookup mismatch for {:04x}:{:04x}",
+                spec.vid,
+                spec.pid
+            );
+        }
+        assert_eq!(KNOWN_DEVICES.len(), 20);
+    }
+
+    #[test]
+    fn all_protocol_families_covered_with_unique_names_and_flags() {
+        let mut seen_indices = HashSet::new();
+        let mut seen_names = HashSet::new();
+        for proto in ALL_PROTOCOLS {
+            assert!(seen_indices.insert(protocol_variant_index(proto)));
+            let name = proto.as_str();
+            assert!(!name.trim().is_empty());
+            assert!(seen_names.insert(name), "duplicate protocol name {name}");
+
+            let is_ch06 = proto == ProtocolFamily::ChDigital06;
+            assert_eq!(proto.supports_gpu_mode(), is_ch06);
+            assert_eq!(proto.supports_psu_mode(), is_ch06);
+            assert_eq!(proto.supports_fan_rotation(), is_ch06);
+        }
+
+        // Every protocol assigned in KNOWN_DEVICES belongs to ALL_PROTOCOLS.
+        let mut catalog_protocols = HashSet::new();
+        for spec in KNOWN_DEVICES {
+            catalog_protocols.insert(protocol_variant_index(spec.protocol));
+        }
+        assert!(catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::AkClassic)));
+        assert!(catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::AkPro01)));
+        assert!(catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::AkPro02)));
+        assert!(catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::AkPro04)));
+        assert!(catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::ChDigital06)));
+        assert!(catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::LqSeries08)));
+        // AkPro03 and LqSeries07 are implemented wire protocols without verified catalog PIDs yet.
+        assert!(!catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::AkPro03)));
+        assert!(!catalog_protocols.contains(&protocol_variant_index(ProtocolFamily::LqSeries07)));
+    }
+
+    #[test]
+    fn lookup_device_and_display_name_fallbacks() {
+        assert_eq!(lookup_device(0x0000, 0x0016), None);
+        assert_eq!(lookup_device(DEEPCOOL_VID, 0xFFFF), None);
+
+        let with_product = DeviceInfo {
+            path: "/dev/hidraw0".to_string(),
+            vid: DEEPCOOL_VID,
+            pid: 0x0016,
+            product: "Custom CH270".to_string(),
+            manufacturer: "DC".to_string(),
+            serial: String::new(),
+            protocol: ProtocolFamily::ChDigital06,
+        };
+        assert_eq!(with_product.display_name(), "Custom CH270");
+
+        let from_catalog = DeviceInfo {
+            product: String::new(),
+            ..with_product.clone()
+        };
+        assert_eq!(from_catalog.display_name(), "CH270-DIGITAL");
+
+        let unknown = DeviceInfo {
+            pid: 0xFFFF,
+            product: String::new(),
+            ..with_product
+        };
+        assert_eq!(unknown.display_name(), "DeepCool Digital Device");
     }
 }

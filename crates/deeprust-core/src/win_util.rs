@@ -36,7 +36,9 @@ pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 
 pub const ISA_MUTEX_NAME: &str = r"Global\Access_ISABUS.HTP.Method";
-pub const MAX_NUVOTON_FANS: usize = 7;
+pub const MAX_NUVOTON_FANS: usize = crate::fan_control::MAX_SUPERIO_FANS;
+
+pub(crate) use crate::fan_control::SuperIoKind;
 
 #[repr(C)]
 struct Guid {
@@ -620,7 +622,9 @@ pub type PawnCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
 pub struct SharedLpcIo {
     lock: Mutex<LpcIoInner>,
     pub hwm_base: u16,
-    pub chip_id: u8,
+    pub chip_kind: SuperIoKind,
+    pub chip_id_full: u16,
+    pub chip_name: &'static str,
     pub fan_count: usize,
     pub pwm_count: usize,
 }
@@ -713,7 +717,25 @@ impl LpcIoInner {
         self.pio_outb(addr, reg) && self.pio_outb(data, val)
     }
 
-    unsafe fn probe_nuvoton(&self) -> Option<(u16, u8, usize, usize)> {
+    unsafe fn read_ec_byte(&self, hwm_base: u16, reg: u16) -> Option<u8> {
+        let page_port = hwm_base + 4;
+        let idx_port = hwm_base + 5;
+        let data_port = hwm_base + 6;
+        // NCT6683/6686/6687 EC access protocol (`drivers/hwmon/nct6683.c`).
+        if !self.pio_outb(page_port, 0xFF)
+            || !self.pio_outb(page_port, (reg >> 8) as u8)
+            || !self.pio_outb(idx_port, (reg & 0xFF) as u8)
+        {
+            return None;
+        }
+        self.pio_inb(data_port)
+    }
+
+    unsafe fn probe_superio(&self) -> Option<(u16, crate::fan_control::SuperIoChipInfo)> {
+        self.probe_nuvoton().or_else(|| self.probe_ite())
+    }
+
+    unsafe fn probe_nuvoton(&self) -> Option<(u16, crate::fan_control::SuperIoChipInfo)> {
         for (slot, port) in [(0u64, 0x2Eu16), (1u64, 0x4Eu16)] {
             if self
                 .exec_n(b"ioctl_select_slot\0", &[slot], false)
@@ -722,33 +744,66 @@ impl LpcIoInner {
                 continue;
             }
             // Nuvoton/Winbond extended function entry sequence.
-            let _ = self.pio_outb(port, 0x87);
-            let _ = self.pio_outb(port, 0x87);
+            if !self.pio_outb(port, 0x87) || !self.pio_outb(port, 0x87) {
+                continue;
+            }
             let hi = self.sio_inb(0x20).unwrap_or(0);
             let lo = self.sio_inb(0x21).unwrap_or(0);
-            let supported = matches!(
-                hi,
-                0xC3 | 0xC5 | 0xC8 | 0xC9 | 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8
-            );
-            if supported && lo != 0xFF && self.exec_n(b"ioctl_find_bars\0", &[], false).is_some() {
-                self.sio_outb(0x07, 0x0B); // LDN 0x0B = Hardware Monitor
-                let b_hi = self.sio_inb(0x60).unwrap_or(0) as u16;
-                let b_lo = self.sio_inb(0x61).unwrap_or(0) as u16;
-                let bar = ((b_hi << 8) | b_lo) & 0xFFF8;
+            if let Some(info) = crate::fan_control::classify_nuvoton_chip(hi, lo) {
+                let bar = if self.exec_n(b"ioctl_find_bars\0", &[], false).is_some() {
+                    self.sio_outb(0x07, 0x0B); // LDN 0x0B = Hardware Monitor / EC
+                    let b_hi = self.sio_inb(0x60).unwrap_or(0) as u16;
+                    let b_lo = self.sio_inb(0x61).unwrap_or(0) as u16;
+                    ((b_hi << 8) | b_lo) & 0xFFF8
+                } else {
+                    0
+                };
                 let _ = self.pio_outb(port, 0xAA);
                 if bar >= 0x100 {
-                    let fan_count = if matches!(hi, 0xD1 | 0xD3 | 0xD4 | 0xD5 | 0xD8) {
-                        7
-                    } else {
-                        5
-                    };
-                    // NCT6776 (0xC3) only exposes 3 PWM control banks safely.
-                    let pwm_count = if hi == 0xC3 { 3 } else { fan_count };
-                    return Some((bar, hi, fan_count, pwm_count));
+                    return Some((bar, info));
                 }
                 continue;
             }
             let _ = self.pio_outb(port, 0xAA);
+        }
+        None
+    }
+
+    unsafe fn probe_ite(&self) -> Option<(u16, crate::fan_control::SuperIoChipInfo)> {
+        for (slot, port, seq) in [
+            (0u64, 0x2Eu16, [0x87u8, 0x01, 0x55, 0x55]),
+            (1u64, 0x4Eu16, [0x87u8, 0x01, 0x55, 0xAA]),
+        ] {
+            if self
+                .exec_n(b"ioctl_select_slot\0", &[slot], false)
+                .is_none()
+            {
+                continue;
+            }
+            // ITE MB PnP entry sequence (`drivers/hwmon/it87.c` / LibreHardwareMonitor).
+            if seq.iter().any(|&b| !self.pio_outb(port, b)) {
+                continue;
+            }
+            let hi = self.sio_inb(0x20).unwrap_or(0);
+            let lo = self.sio_inb(0x21).unwrap_or(0);
+            if let Some(info) = crate::fan_control::classify_ite_chip(hi, lo) {
+                let bar = if self.exec_n(b"ioctl_find_bars\0", &[], false).is_some() {
+                    self.sio_outb(0x07, 0x04); // LDN 0x04 = Environment Controller
+                    let b_hi = self.sio_inb(0x60).unwrap_or(0) as u16;
+                    let b_lo = self.sio_inb(0x61).unwrap_or(0) as u16;
+                    ((b_hi << 8) | b_lo) & 0xFFF8
+                } else {
+                    0
+                };
+                self.sio_outb(0x02, 0x02); // Exit ITE MB PnP config mode.
+                if bar >= 0x100 {
+                    return Some((bar, info));
+                }
+                continue;
+            }
+            if hi != 0x00 && hi != 0xFF {
+                self.sio_outb(0x02, 0x02);
+            }
         }
         None
     }
@@ -758,6 +813,7 @@ impl LpcIoInner {
 /// intra-process mutex and `Global\Access_ISABUS.HTP.Method` are held.
 pub struct LpcIoAccess<'a> {
     inner: &'a LpcIoInner,
+    pub hwm_base: u16,
     pub addr: u16,
     pub data: u16,
 }
@@ -773,6 +829,10 @@ impl<'a> LpcIoAccess<'a> {
 
     pub fn write_reg(&self, reg: u8, val: u8) -> bool {
         unsafe { self.inner.write_reg(self.addr, self.data, reg, val) }
+    }
+
+    pub fn read_ec_byte(&self, reg: u16) -> Option<u8> {
+        unsafe { self.inner.read_ec_byte(self.hwm_base, reg) }
     }
 }
 
@@ -860,10 +920,10 @@ impl SharedLpcIo {
                 if !guard.is_acquired() {
                     None
                 } else {
-                    inner.probe_nuvoton()
+                    inner.probe_superio()
                 }
             };
-            let Some((hwm_base, chip_id, fan_count, pwm_count)) = probe else {
+            let Some((hwm_base, info)) = probe else {
                 drop(inner);
                 return Err(LpcIoOpenError::NoSupportedChip);
             };
@@ -871,9 +931,11 @@ impl SharedLpcIo {
             let shared = Arc::new(Self {
                 lock: Mutex::new(inner),
                 hwm_base,
-                chip_id,
-                fan_count,
-                pwm_count,
+                chip_kind: info.kind,
+                chip_id_full: info.chip_id,
+                chip_name: info.name,
+                fan_count: info.fan_count,
+                pwm_count: info.pwm_count,
             });
             *slot = Some(Arc::downgrade(&shared));
             Ok(shared)
@@ -900,10 +962,15 @@ impl SharedLpcIo {
         }
         let access = LpcIoAccess {
             inner: &inner,
+            hwm_base: self.hwm_base,
             addr: self.hwm_base + 5,
             data: self.hwm_base + 6,
         };
-        let old_bank = access.read_reg(0x4E);
+        // Only Nuvoton NCT677x/NCT679x use register 0x4E for bank selection.
+        // On ITE chips, 0x4E is FAN6_MIN_LO — never touch it!
+        let old_bank = (self.chip_kind == SuperIoKind::NuvotonNct677x)
+            .then(|| access.read_reg(0x4E))
+            .flatten();
         let result = f(&access);
         if let Some(b) = old_bank {
             let _ = access.select_bank(b);
@@ -920,10 +987,13 @@ impl SharedLpcIo {
         }
         let access = LpcIoAccess {
             inner: &inner,
+            hwm_base: self.hwm_base,
             addr: self.hwm_base + 5,
             data: self.hwm_base + 6,
         };
-        let old_bank = access.read_reg(0x4E);
+        let old_bank = (self.chip_kind == SuperIoKind::NuvotonNct677x)
+            .then(|| access.read_reg(0x4E))
+            .flatten();
         let result = f(&access);
         if let Some(b) = old_bank {
             let _ = access.select_bank(b);
@@ -931,7 +1001,8 @@ impl SharedLpcIo {
         Some(result)
     }
 
-    /// Read raw RPM registers from bank 4 using the shared mutex + handle.
+    /// Read live RPMs for the detected Super I/O chip (Nuvoton NCT677x/NCT679x, Nuvoton
+    /// NCT6683D/6686D/6687D, or ITE IT86xx/IT87xx) using the shared mutex + handle.
     pub fn read_rpms(
         &self,
         timeout_ms: u32,
@@ -940,36 +1011,85 @@ impl SharedLpcIo {
     ) -> Option<[u32; MAX_NUVOTON_FANS]> {
         self.with_locked(timeout_ms, 0, |io| {
             let mut rpms = [0u32; MAX_NUVOTON_FANS];
-            if !io.select_bank(4) {
-                return rpms;
-            }
-            for (i, slot) in rpms.iter_mut().enumerate().take(self.fan_count) {
-                let reg_hi = 0xC0 + (i as u8) * 2;
-                let reg_lo = reg_hi + 1;
-                let hi = io.read_reg(reg_hi);
-                let lo = io.read_reg(reg_lo);
-                *slot = match (hi, lo) {
-                    (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
-                        miss_count[i] = miss_count[i].saturating_add(1);
-                        if miss_count[i] <= 2 {
-                            last_good[i]
-                        } else {
-                            0
-                        }
+            let count = self.fan_count.min(MAX_NUVOTON_FANS);
+            match self.chip_kind {
+                SuperIoKind::NuvotonNct677x => {
+                    if !io.select_bank(4) {
+                        return rpms;
                     }
-                    (Some(h), Some(l)) => {
-                        let raw = ((h as u32) << 8) | (l as u32);
-                        if (1..=15_000).contains(&raw) {
-                            last_good[i] = raw;
-                            miss_count[i] = 0;
-                            raw
-                        } else {
-                            last_good[i] = 0;
-                            miss_count[i] = 0;
-                            0
-                        }
+                    for (i, slot) in rpms.iter_mut().enumerate().take(count) {
+                        let reg_hi = 0xC0 + (i as u8) * 2;
+                        let reg_lo = reg_hi + 1;
+                        let hi = io.read_reg(reg_hi);
+                        let lo = io.read_reg(reg_lo);
+                        *slot = match (hi, lo) {
+                            (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
+                                miss_count[i] = miss_count[i].saturating_add(1);
+                                if miss_count[i] <= 2 {
+                                    last_good[i]
+                                } else {
+                                    0
+                                }
+                            }
+                            (Some(h), Some(l)) => {
+                                let raw = crate::fan_control::nuvoton_rpm_raw(h, l);
+                                last_good[i] = raw;
+                                miss_count[i] = 0;
+                                raw
+                            }
+                        };
                     }
-                };
+                }
+                SuperIoKind::NuvotonNct668x => {
+                    // Sequential read from 0x140 upward avoids NCT6687D isolated-read zeros.
+                    let mut raw_bytes = [None; MAX_NUVOTON_FANS * 2];
+                    for (idx, b) in raw_bytes.iter_mut().enumerate().take(count * 2) {
+                        *b = io.read_ec_byte(
+                            crate::fan_control::NCT668X_REG_FAN_RPM_BASE + idx as u16,
+                        );
+                    }
+                    for (i, slot) in rpms.iter_mut().enumerate().take(count) {
+                        *slot = match (raw_bytes[i * 2], raw_bytes[i * 2 + 1]) {
+                            (Some(0xFF), Some(0xFF)) | (None, _) | (_, None) => {
+                                miss_count[i] = miss_count[i].saturating_add(1);
+                                if miss_count[i] <= 2 {
+                                    last_good[i]
+                                } else {
+                                    0
+                                }
+                            }
+                            (Some(h), Some(l)) => {
+                                let raw = crate::fan_control::nuvoton_rpm_raw(h, l);
+                                last_good[i] = raw;
+                                miss_count[i] = 0;
+                                raw
+                            }
+                        };
+                    }
+                }
+                SuperIoKind::Ite => {
+                    let ite_count = count.min(crate::fan_control::MAX_ITE_FANS);
+                    for (i, slot) in rpms.iter_mut().enumerate().take(ite_count) {
+                        let lo = io.read_reg(crate::fan_control::ITE_REG_FAN[i]);
+                        let hi = io.read_reg(crate::fan_control::ITE_REG_FANX[i]);
+                        *slot = match (lo, hi) {
+                            (None, _) | (_, None) => {
+                                miss_count[i] = miss_count[i].saturating_add(1);
+                                if miss_count[i] <= 2 {
+                                    last_good[i]
+                                } else {
+                                    0
+                                }
+                            }
+                            (Some(l), Some(h)) => {
+                                let raw = crate::fan_control::ite_fan16_rpm(l, h);
+                                last_good[i] = raw;
+                                miss_count[i] = 0;
+                                raw
+                            }
+                        };
+                    }
+                }
             }
             rpms
         })

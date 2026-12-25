@@ -10,7 +10,7 @@
 [![Платформа](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#быстрый-старт)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-Сверхлёгкий **драйвер и GUI-сьют с программным рендерингом на Rust (`v0.6.0`)** с открытым исходным кодом для дисплеев **DeepCool Digital** (корпусов, воздушных кулеров и систем жидкостного охлаждения) под **Windows** и **нативный Linux** — замена официального ~750 МБ Electron-комбайна DeepCool на компактный пакет (~1.3 МБ на диске) с полноценной 7-экранной панелью управления (включая ARGB-подсветку ASUS Aura и встроенное автообновление).
+Сверхлёгкий **драйвер и GUI-сьют с программным рендерингом на Rust (`v0.7.0`)** с открытым исходным кодом для дисплеев **DeepCool Digital** (корпусов, воздушных кулеров и систем жидкостного охлаждения) под **Windows** и **нативный Linux** — замена официального ~750 МБ Electron-комбайна DeepCool на компактный пакет (~1.4 МБ на диске) с полноценной 7-экранной панелью управления (включая мультивендорную ARGB-подсветку материнских плат, расширенную поддержку вентиляторов Super I/O и `hwmon` и встроенное автообновление).
 
 > **Установка на Linux одной командой:** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
@@ -30,19 +30,25 @@
 Общий прогресс:          [██████████████░░░░░░]  68%  (среднее 3 критериев: 5% / 100% / 100%)
 
 Проверка устройств       [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 устройств подтверждено на железе)
-Полный паритет (v0.6.0)  [████████████████████] 100%  (Мониторинг, ПК, Устройства, Вентиляторы, RGB, Настройки)
+Полный паритет (v0.7.0)  [████████████████████] 100%  (Мониторинг, ПК, Устройства, Вентиляторы, RGB, Настройки)
 Тестирование на Linux    [████████████████████] 100%  (подтверждено на реальном железе; CH270-DIGITAL, hwmon, SMBIOS)
-Пакет Windows (v0.6.0)   [███████████████████░]  95%  (проверено на железе; CH270-DIGITAL)
+Пакет Windows (v0.7.0)   [███████████████████░]  95%  (проверено на железе; CH270-DIGITAL)
 ```
 
 > **Примечание:** в прошлых версиях из шкалы паритета исключались графики мониторинга и управление вентиляторами. Начиная с `v0.3.0`, шкала честно оценивает **полный критерий 100%** по трём релизным гейтам (проверка всех 20 устройств, полный паритет с DeepCool 1.2.18 и тестирование на реальном железе под нативным Linux). Подробный clean-room аудит против DeepCool 1.2.18 доступен в [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md).
 
-## Что нового в v0.6.0
+## Что нового в v0.7.0
 
-- **Управление ARGB-подсветкой вентиляторов (контроллеры ASUS Aura USB)** — новый 7-й экран в `deeprust-gui` с живым превью LED-кольца, вкладками «Базовые» (2D SV/Hue палитра, #HEX копирование/вставка, пресеты, избранное, сцены Работа/Игра/Ночь, 14 программных и аппаратных MCU-режимов) и «Расширенные» (каналы `all`/`0..3`, число диодов, температурная кривая, ночное приглушение, синхронизация с акцентом, критическое мигание, выключение при сне/выходе), а также глобальные клавиши Windows (`Ctrl+Alt+L` / `Ctrl+Alt+S`), пункты трея, CLI-флаги `deeprustd --rgb-*`, MCP-инструменты `get_rgb_status` / `set_rgb_lighting` и udev-правила (`0b05:*`) в `packaging/70-deeprust.rules`.
+- **Мультивендорное управление USB HID ARGB-подсветкой (0 внешних крейтов)** — помимо **ASUS Aura USB** (`0x0B05`, расширено до 14 PID — ✅ проверено на железе) добавлена поддержка **MSI Mystic Light USB** (`0x1462`, 185-байтный Feature Report `0x52` с read-modify-write сохранением других зон и безопасным `save_data`), **Gigabyte RGB Fusion 2.0 USB** (`0x048D`, PID `8297`/`5702`/`5711`) и **ASRock Polychrome USB** (`0x26CE`, PID `01a2`) (MSI/Gigabyte/ASRock ждут подтверждения от сообщества на реальном железе).
+- **Расширенная поддержка Super I/O на Windows (`PawnIO LpcIO.bin`) и `hwmon` на Linux** — добавлены **15 чипов ITE IT86xx/IT87xx** (`IT8721F`, `IT8728F`, `IT8771E`, `IT8772E`, `IT8620E`, `IT8625E`, `IT8628E`, `IT8655E`, `IT8665E`, `IT8686E`, `IT8688E`, `IT8689E`, `IT8696E`, `IT8792E`, `IT8795E` — 16-битный RPM + PWM с откатом SmartGuardian) и **Nuvoton `NCT6683D`/`NCT6686D`/`NCT6687D`** (безопасный read-only RPM) наряду с `NCT677x`/`NCT679x`; на Linux добавлены имена `fanN_label`, поддержка USB-хабов/СЖО (`corsaircpro`, `nzxt_smart2`, `nzxt_kraken2/3`, `aquacomputer_d5next`, `gigabyte_waterforce`), датчики `zenpower`/`asus_ec_sensors`/`gigabyte_wmi`/`msi-ec` и исключение GPU-вентиляторов (`amdgpu`/`radeon`/`nouveau`/`i915`/`xe`).
+- **Обновления GUI, CLI, MCP и Linux-установщика** — отображение вендора/контроллера на экране RGB и в Diagnostics (EN/RU/ZH), новый флаг `deeprustd --list-rgb`, поле `vendor` в `--rgb-status` и MCP `get_rgb_status`/`set_rgb_lighting`, мультивендорные udev-правила в `packaging/70-deeprust.rules`, диагностика железа в `packaging/install.sh` и **157 юнит-тестов**.
+
+### Ранее (`v0.6.0`)
+
+- **Управление ARGB-подсветкой вентиляторов** — 7-й экран в `deeprust-gui` с живым превью LED-кольца, вкладками «Базовые» (2D SV/Hue палитра, #HEX, пресеты, избранное, сцены Работа/Игра/Ночь, 14 режимов) и «Расширенные» (каналы `all`/`0..3`, число диодов, температурная кривая, ночное приглушение, синхронизация акцента, критическое мигание, выключение при сне/выходе), глобальными клавишами Windows (`Ctrl+Alt+L` / `Ctrl+Alt+S`), пунктами трея, CLI `--rgb-*` и MCP-инструментами `get_rgb_status` / `set_rgb_lighting`.
 - **Встроенное автообновление с проверкой SHA-256** — `deeprust-gui` проверяет GitHub Releases в фоне, сверяет SHA-256 архива и извлечённых бинарников встроенной реализацией без внешних зависимостей и безопасно обновляет файлы с откатом `.old` на Windows (включая UAC для защищённых папок) и атомарной заменой на Linux.
 - **Нативный трей и single-instance на Linux** — системный трей StatusNotifierItem (`ksni`), скрытый автозапуск `--minimized`, активация существующего окна через abstract Unix socket и переключатель видимости иконки трея на Windows и Linux.
-- **Укрепление безопасности и стабильности** — асинхронный overlapped HID I/O с таймаутами для ASUS Aura на Windows, проверка CPU-модуля PawnIO, чистое завершение по `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM`, обработка broken stdout pipe в `deeprustd` и расширенный набор тестов (140+ тестов).
+- **Укрепление безопасности и стабильности** — асинхронный overlapped HID I/O с таймаутами для ASUS Aura на Windows, проверка CPU-модуля PawnIO, чистое завершение по `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` и обработка broken stdout pipe в `deeprustd`.
 
 ### Ранее (`v0.5.0`)
 
@@ -98,21 +104,21 @@
 
 | Компонент | Архитектура | Зависимости |
 |---|---|---|
-| `deeprust-core` | Кодеры протоколов (`0x68` и classic), таблица устройств, конфиг, движок кривых вентиляторов (`fans.toml`/PWM), RGB ASUS Aura (`rgb.toml`), sysinfo (SMBIOS/DMI), IPC, логгер, телеметрия, HID | **0 крейтов** |
+| `deeprust-core` | Кодеры протоколов (`0x68` и classic), таблица устройств, конфиг, движок кривых вентиляторов (`fans.toml`/PWM, Super I/O Nuvoton и ITE), мультивендорный RGB (`rgb.toml`: ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome), sysinfo (SMBIOS/DMI), IPC, логгер, телеметрия, HID | **0 крейтов** |
 | `deeprustd` | Консольный CLI (дисплей + RGB) + фоновый демон + Unix socket IPC на Linux + stdio MCP-сервер (9 инструментов) | только `deeprust-core` |
 | `deeprust-gui` | 7-экранный сьют (Мониторинг, ПК, Устройства, Детали, Вентиляторы, RGB, Настройки и диагностика), автообновление, мини-виджет, i18n EN/RU/ZH, горячие клавиши, сон/блокировка, трей | `winit`, `softbuffer`, `fontdue` (+ `ksni` на Linux) |
 
 ### Измеренное потребление ресурсов (Windows x86_64)
 
-На релизных сборках **`v0.6.0`** (`target/release/`): **381 КБ** (`deeprustd.exe`, 390 144 Б) и **992 КБ** (`deeprust-gui.exe`, 1 015 808 Б) — **1.34 МБ суммарно на диске**. Память в рантайме ниже (замерена на `v0.4.1`, та же архитектура без GPU) включает системные DLL Windows (`pdh.dll`, библиотеки GPU/HID), а для GUI — буфер кадра `softbuffer` и кэш шрифтов `fontdue`.
+На релизных сборках **`v0.7.0`** (`target/release/`): **398 КБ** (`deeprustd.exe`, 407 040 Б) и **1 014 КБ** (`deeprust-gui.exe`, 1 037 824 Б) — **1.38 МБ суммарно на диске**. Память в рантайме ниже (замерена на `v0.4.1`, та же архитектура без GPU) включает системные DLL Windows (`pdh.dll`, библиотеки GPU/HID), а для GUI — буфер кадра `softbuffer` и кэш шрифтов `fontdue`.
 
-| Режим | Размер файла (`v0.6.0`) | Working Set (ОЗУ) | Private Bytes | CPU (старт) |
+| Режим | Размер файла (`v0.7.0`) | Working Set (ОЗУ) | Private Bytes | CPU (старт) |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 381 КБ | 8.3 МБ | 1.5 МБ | 0.016 с |
-| `deeprustd.exe --dry-run` *(живая телеметрия)* | 381 КБ | **16.9 МБ** | **3.7 МБ** | 0.062 с |
-| `deeprust-gui.exe --demo --minimized` *(EN)* | 992 КБ | **31.8 МБ** | **18.5 МБ** | 0.062 с |
-| `deeprust-gui.exe --demo` *(EN, мониторинг)* | 992 КБ | **39.2 МБ** | **24.9 МБ** | 0.094 с |
-| `deeprust-gui.exe --minimized` *(живой, EN)* | 992 КБ | **31.8 МБ** | **18.3 МБ** | 0.078 с |
+| `deeprustd.exe --demo --dry-run` | 398 КБ | 8.3 МБ | 1.5 МБ | 0.016 с |
+| `deeprustd.exe --dry-run` *(живая телеметрия)* | 398 КБ | **16.9 МБ** | **3.7 МБ** | 0.062 с |
+| `deeprust-gui.exe --demo --minimized` *(EN)* | 1 014 КБ | **31.8 МБ** | **18.5 МБ** | 0.062 с |
+| `deeprust-gui.exe --demo` *(EN, мониторинг)* | 1 014 КБ | **39.2 МБ** | **24.9 МБ** | 0.094 с |
+| `deeprust-gui.exe --minimized` *(живой, EN)* | 1 014 КБ | **31.8 МБ** | **18.3 МБ** | 0.078 с |
 
 > По сравнению с ~750 МБ официального пакета DeepCool Electron и его фоновых служб на Windows, демон `deeprustd` занимает **~3.7 МБ private / ~16.9 МБ working set**, а `deeprust-gui` — всего **~18.3–24.9 МБ private / ~31.8–39.2 МБ working set** (**в ~19–44 раза легче!**). Системный CJK-шрифт (`msyh.ttc`) загружается лениво — только при включении китайской локали (`ZH`).
 
@@ -158,8 +164,8 @@
 | Функция | Windows | Linux |
 |---|---|---|
 | **Дисплеи DeepCool Digital и телеметрия** | **Любая материнская плата** (обычный USB HID `0x3633:*`) | **Любая материнская плата** (`/dev/hidraw*`, `hwmon`, `RAPL`, `drm`) |
-| **Управление вентиляторами (кривые PWM)** | **Любая плата с чипом Nuvoton `NCT677x`/`NCT679x`** через PawnIO `LpcIO.bin` (частый чип у ASUS, MSI, ASRock; на платах с ITE обороты RPM можно читать через HWiNFO64) | **Любая плата с драйвером `hwmon` PWM** (`nct6775`, `it87`, `f71882fg`, `w83627ehf` — большинство плат ASUS, MSI, Gigabyte, ASRock) |
-| **ARGB / RGB-подсветка вентиляторов** | **Только контроллеры ASUS Aura USB** (`VID 0x0B05`, 8 известных PID; права администратора не требуются) | **Только контроллеры ASUS Aura USB** (`VID 0x0B05`, udev-правила уже в `70-deeprust.rules`) |
+| **Управление вентиляторами (кривые PWM)** | Через PawnIO `LpcIO.bin`: **Nuvoton `NCT677x`/`NCT679x`** — RPM + PWM с восстановлением BIOS SmartFan (✅ проверено на плате ASUS с `NCT6799D`); **ITE `IT8620E`/`IT8625E`/`IT8628E`/`IT8655E`/`IT8665E`/`IT8686E`/`IT8688E`/`IT8689E`/`IT8696E`/`IT8721F`/`IT8728F`/`IT8771E`/`IT8772E`/`IT8792E`/`IT8795E`** (большинство плат Gigabyte, многие ASRock/ASUS/MSI) — 16-битные RPM + PWM с восстановлением SmartGuardian (❓ ждёт подтверждения на железе); **Nuvoton `NCT6683D`/`NCT6686D`/`NCT6687D`** (часто у MSI) — **только чтение RPM** (❓ не подтверждено). HWiNFO64 Shared Memory остаётся альтернативой только для RPM. | **Любая плата с драйвером `hwmon` PWM** — `nct6775`, `nct6683`, `nct6687`, `it87`, `f71882fg`, `w83627ehf`, `asus_ec_sensors`/`asus_wmi_sensors` (✅ проверено с `nct6775` на плате ASUS с `nct6799`), а также USB-хабы вентиляторов/СЖО через `hwmon` (`corsaircpro`, `nzxt_smart2`, `nzxt_kraken2/3`, `aquacomputer_d5next`, `gigabyte_waterforce`). Каналы получают имена из `fanN_label`, если драйвер их отдаёт. |
+| **ARGB / RGB-подсветка вентиляторов** | USB HID без прав администратора: **ASUS Aura** (`0x0B05`, 14 PID — ✅ проверено на железе); **MSI Mystic Light** (`0x1462`, 185-байтный отчёт `0x52`, известные PID MS-7xxx + `7a00..=7eff` с проверкой отчёта), **Gigabyte RGB Fusion 2.0** (`0x048D`, PID `8297`/`5702`/`5711`), **ASRock Polychrome** (`0x26CE`, PID `01a2`) — ❓ ждут подтверждения от сообщества | Те же 4 USB HID-вендора через `/dev/hidraw*` (udev-правила уже в `70-deeprust.rules`; ASUS Aura ✅ проверено, MSI/Gigabyte/ASRock ❓ ждут подтверждения от сообщества) |
 
 ## Готовые сборки
 
@@ -183,7 +189,7 @@
   - **Другие GPU**: резервный сбор 3D-загрузки через PDH (`\GPU Engine(*)\Utilization Percentage`).
   - **Оценка PSU**: `cpu_power + gpu_power` и процент нагрузки с параметром `--psu-watts <W>`.
 - **Опциональные температура/мощность CPU, вентиляторы платы и цифровой БП на Windows:**
-  - **PawnIO** (опционально, не входит в комплект DeepRust; **требуются права администратора**): если установлен [PawnIO](https://pawnio.eu) (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), положите официальные подписанные модули из [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT), `IntelMSR.bin` (Intel DTS + RAPL) и/или `LpcIO.bin` (вентиляторы Nuvoton NCT677x/679x) — в `%ProgramFiles%\PawnIO\modules\` или `%ProgramFiles%\PawnIO\`.
+  - **PawnIO** (опционально, не входит в комплект DeepRust; **требуются права администратора**): если установлен [PawnIO](https://pawnio.eu) (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), положите официальные подписанные модули из [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) — `AMDFamily17.bin` (Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT), `IntelMSR.bin` (Intel DTS + RAPL) и/или `LpcIO.bin` (вентиляторы Super I/O: Nuvoton NCT677x/679x — RPM + PWM, ITE IT86xx/IT87xx — RPM + PWM, Nuvoton NCT6683D/6686D/6687D — только RPM) — в `%ProgramFiles%\PawnIO\modules\` или `%ProgramFiles%\PawnIO\`.
   - Если PawnIO нужны права администратора, в `deeprust-gui` появляется кнопка **Run as Admin** (стандартный запрос UAC).
   - **HWiNFO64 Shared Memory** (опционально): включите *Shared Memory Support* в HWiNFO64 для чтения температуры/мощности CPU, корпусных вентиляторов и цифрового БП (`Global\HWiNFO_SENS_SM2`).
 - **Трей, глобальные горячие клавиши, сон/блокировка, автообновление и автозапуск**: `deeprust-gui` включает нативную иконку в трее Win32 (`Shell_NotifyIconW`, флаг `--minimized` и переключатель видимости иконки), сворачивание в трей при закрытии, горячие клавиши (`Ctrl+Alt+D` питание, `Ctrl+Alt+M` режим, `Ctrl+Alt+L` RGB вкл./выкл., `Ctrl+Alt+S` сцена RGB), гашение дисплея при сне и блокировке (`WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE`), автозапуск в один клик (`schtasks /RL HIGHEST` при повышении прав или `HKCU\Run`), встроенное автообновление из GitHub Releases с проверкой SHA-256 и режим приоритета `ABOVE_NORMAL`.
@@ -205,7 +211,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-Скрипт делает всё сам: udev-правила (доступ к `/dev/hidraw*` без root для дисплеев DeepCool и RGB-контроллеров ASUS Aura `0b05:*`, чтение RAPL для CPU Power и запись PWM материнской платы через hwmon), tmpfiles-правило для чтения таблицы SMBIOS/DMI (спецификации модулей памяти), бинарники в `~/.local/bin`, ярлык и иконку, user-сервис `deeprustd.service` и запускает демон. Удаление: `./packaging/install.sh --uninstall`.
+Скрипт делает всё сам: udev-правила (доступ к `/dev/hidraw*` без root для дисплеев DeepCool и RGB-контроллеров ASUS Aura / MSI Mystic Light / Gigabyte RGB Fusion 2.0 / ASRock Polychrome, чтение RAPL для CPU Power и запись PWM материнской платы через hwmon), tmpfiles-правило для чтения таблицы SMBIOS/DMI (спецификации модулей памяти), бинарники в `~/.local/bin`, ярлык и иконку, user-сервис `deeprustd.service` и запускает демон. Удаление: `./packaging/install.sh --uninstall`.
 
 #### 2. Запуск GUI
 
@@ -224,6 +230,7 @@ deeprust-gui --demo # Запуск с синтетической телемет�
 
 ```bash
 deeprustd --list                               # Список подключённых устройств DeepCool
+deeprustd --list-rgb                           # Список обнаруженных USB RGB-контроллеров (ASUS/MSI/Gigabyte/ASRock)
 deeprustd --list-supported                     # Полный каталог поддерживаемых PID
 deeprustd --status                             # Просмотр живых датчиков, PSU и вентиляторов hwmon
 deeprustd --dump-log                           # Диагностический отчёт + хвост deeprust.log
@@ -233,7 +240,7 @@ deeprustd --mode psu --psu-watts 750           # Режим PSU с номина�
 deeprustd --toggle-power                       # Вкл./выкл. дисплей через IPC демона (Linux)
 deeprustd --next-mode                          # Переключение CPU -> GPU -> PSU -> AUTO через IPC
 deeprustd --mcp                                # Запуск stdio JSON-RPC MCP-сервера (9 инструментов, docs/MCP.md)
-deeprustd --rgb-status                         # Статус конфигурации RGB и контроллера ASUS Aura
+deeprustd --rgb-status                         # Статус конфигурации RGB и подключённого контроллера
 deeprustd --rgb-scene game --rgb-brightness 85 # Применить сцену RGB и яркость
 deeprustd --rgb-mode static --rgb-color #00D8F5 --rgb-save-mcu # Задать цвет и записать в MCU
 deeprustd --rgb-off                            # Выключить подсветку вентиляторов
@@ -302,7 +309,7 @@ fan0_ramp_down = 2                      # 0 (самый плавный) ..= 4 (�
 fan0_synced = false
 ```
 
-`rgb.toml` (ARGB-подсветка контроллера ASUS Aura USB):
+`rgb.toml` (мультивендорная ARGB-подсветка — ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome):
 
 ```toml
 enabled = true

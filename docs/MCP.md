@@ -73,8 +73,8 @@ You can also pass `--config /path/to/config.toml` if you use a non-default confi
 | `set_power` | `screen_on`: `boolean` | Turn the digital display on or off, persist config, and notify a running Linux daemon via IPC if available. |
 | `get_log` | `lines` *(optional)*: integer `1..=500` (default `50`) | Return the tail of `deeprust.log` plus the current outgoing HID TX packet hex. |
 | `get_specs` | *(none)* | Collect static hardware and OS specifications (`device_name`, `os_name`, `cpu_name`, `gpus[]`, `motherboard`, `memory_modules[]`, `storage_drives[]`) without WMI or PowerShell. |
-| `get_rgb_status` | *(none)* | Read current PC fan RGB lighting config (`rgb.toml`) and connected ASUS Aura controller info. |
-| `set_rgb_lighting` | *(all optional)*: `enabled`, `mode`, `primary_color`, `secondary_color`, `brightness`, `speed`, `reverse`, `scene`, `target_channel` | Update PC fan RGB lighting settings, save `rgb.toml` (skipped in `--demo` mode), and apply immediately. |
+| `get_rgb_status` | *(none)* | Read current motherboard/fan RGB lighting config (`rgb.toml`) and connected multi-vendor RGB controller info (`ASUS Aura`, `MSI Mystic Light`, `Gigabyte RGB Fusion 2.0`, `ASRock Polychrome`). |
+| `set_rgb_lighting` | *(all optional)*: `enabled`, `mode`, `primary_color`, `secondary_color`, `brightness`, `speed`, `reverse`, `scene`, `target_channel` | Update motherboard/fan RGB lighting settings across supported controllers, save `rgb.toml` (skipped in `--demo` mode), and apply immediately. |
 
 All tool calls return standard MCP content blocks (`{"content":[{"type":"text","text":"..."}]}`), with `isError: true` on invalid arguments, wrong JSON types, or unknown tool names. All tools enforce `additionalProperties: false`.
 
@@ -105,9 +105,10 @@ Calls `deeprust_core::sysinfo::SystemSpecs::collect(demo)` (respecting `--demo`)
 
 ### `get_rgb_status` Fields
 
-Reads `rgb.toml` (resolved alongside `--config` when it has a parent directory and filename, or from the default `rgb.toml` path otherwise) and queries the ASUS Aura USB controller (`--demo` returns the simulated controller):
+Reads `rgb.toml` (resolved alongside `--config` when it has a parent directory and filename, or from the default `rgb.toml` path otherwise) and queries the first detected USB RGB controller across ASUS Aura (`0x0B05`), MSI Mystic Light (`0x1462`), Gigabyte RGB Fusion 2.0 (`0x048D`), and ASRock Polychrome (`0x26CE`) (`--demo` returns the simulated controller):
 
 - `connected` (`boolean`): Whether a compatible RGB controller is connected.
+- `vendor` (`string`): Controller vendor identifier (`"asus_aura"`, `"msi_mystic_light"`, `"gigabyte_rgb_fusion2"`, `"asrock_polychrome"`, `"demo"`, or `"none"` when disconnected).
 - `device_name` (`string`): Controller name (empty if disconnected; `"Demo ARGB Controller"` in `--demo`).
 - `firmware` (`string`): Controller firmware string (empty if unavailable; `"SIM-1.0"` in `--demo`).
 - `enabled` (`boolean`): Master RGB lighting enabled flag.
@@ -183,6 +184,7 @@ When `effective_mode()` is `temp_reactive`, the server samples the real CPU or G
 - `target_channel` (`string | integer`)
 - `scene` (`string`)
 - `connected` (`boolean`)
+- `vendor` (`string`, `"none"` when disconnected)
 - `controller_error` (`string`, empty if none)
 
 Example call:

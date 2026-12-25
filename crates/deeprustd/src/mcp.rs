@@ -781,6 +781,14 @@ impl McpServer {
         let payload = JsonValue::obj(vec![
             ("connected", JsonValue::Bool(st.connected)),
             (
+                "vendor",
+                JsonValue::str(if st.connected {
+                    st.vendor.as_str()
+                } else {
+                    "none"
+                }),
+            ),
+            (
                 "device_name",
                 JsonValue::str(sanitize_text(&st.device_name, false)),
             ),
@@ -922,19 +930,29 @@ impl McpServer {
             0.0
         };
 
-        let (connected, controller_error) = if !self.demo {
+        let (connected, vendor, controller_error) = if !self.demo {
             if let Err(e) = rcfg.save(&path) {
                 return tool_error(&format!("failed to save rgb.toml: {e}"));
             }
             let mut ctrl = deeprust_core::RgbController::new(false);
             ctrl.apply_now(&rcfg, temp_c, cfg.crit_temp_c);
             let st = ctrl.status();
-            (st.connected, sanitize_text(&st.last_error, false))
+            let vendor = if st.connected {
+                st.vendor.as_str()
+            } else {
+                "none"
+            };
+            (st.connected, vendor, sanitize_text(&st.last_error, false))
         } else {
             let mut ctrl = deeprust_core::RgbController::new(true);
             ctrl.apply_now(&rcfg, temp_c, cfg.crit_temp_c);
             let st = ctrl.status();
-            (st.connected, sanitize_text(&st.last_error, false))
+            let vendor = if st.connected {
+                st.vendor.as_str()
+            } else {
+                "none"
+            };
+            (st.connected, vendor, sanitize_text(&st.last_error, false))
         };
 
         let ch = if rcfg.target_channel == deeprust_core::CHANNEL_ALL {
@@ -964,6 +982,7 @@ impl McpServer {
                     JsonValue::str(rcfg.active_scene.map(|s| s.as_str()).unwrap_or("none")),
                 ),
                 ("connected", JsonValue::Bool(connected)),
+                ("vendor", JsonValue::str(vendor)),
                 ("controller_error", JsonValue::str(controller_error)),
             ])
             .to_json_string(),
@@ -1746,7 +1765,9 @@ fn tools_list_result() -> JsonValue {
             ("name", JsonValue::str("get_rgb_status")),
             (
                 "description",
-                JsonValue::str("Read current PC fan RGB lighting config and connected ASUS Aura controller info."),
+                JsonValue::str(
+                    "Read current motherboard/fan RGB lighting config and connected multi-vendor RGB controller info (ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome).",
+                ),
             ),
             ("inputSchema", empty_schema()),
         ]),
@@ -1754,7 +1775,9 @@ fn tools_list_result() -> JsonValue {
             ("name", JsonValue::str("set_rgb_lighting")),
             (
                 "description",
-                JsonValue::str("Control PC fan RGB lighting (enabled, mode, color, brightness, speed, direction, channel, scene), save rgb.toml, and apply immediately."),
+                JsonValue::str(
+                    "Control multi-vendor motherboard/fan RGB lighting (ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion 2.0, ASRock Polychrome): enabled, mode, color, brightness, speed, direction, channel, scene; saves rgb.toml and applies immediately.",
+                ),
             ),
             (
                 "inputSchema",
@@ -2658,6 +2681,7 @@ mod tests {
         assert!(!is_err);
         let st = parse_json(&status_txt).expect("valid get_rgb_status JSON");
         assert_eq!(st.get("connected").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(st.get("vendor").and_then(JsonValue::as_str), Some("demo"));
         assert_eq!(
             st.get("device_name").and_then(JsonValue::as_str),
             Some("Demo ARGB Controller")
@@ -2723,6 +2747,7 @@ mod tests {
             res.get("connected").and_then(JsonValue::as_bool),
             Some(true)
         );
+        assert_eq!(res.get("vendor").and_then(JsonValue::as_str), Some("demo"));
         assert_eq!(
             res.get("controller_error").and_then(JsonValue::as_str),
             Some("")
