@@ -11,6 +11,7 @@ pub mod hid;
 pub mod ipc;
 pub mod logger;
 pub mod protocol;
+pub mod rgb;
 pub mod sysinfo;
 pub mod telemetry;
 #[cfg(target_os = "windows")]
@@ -26,6 +27,10 @@ pub use hid::{HidDeviceHandle, HidError};
 pub use protocol::{
     build_close_report, build_init_report, build_update_report, build_update_report_with_alert,
     HID_REPORT_SIZE,
+};
+pub use rgb::{
+    RgbConfig, RgbController, RgbMode, RgbScene, RgbSceneId, RgbStatus, RgbTempSource, CHANNEL_ALL,
+    FAVORITE_COUNT,
 };
 pub use sysinfo::SystemSpecs;
 pub use telemetry::{DiskReading, FanReading, GpuReading, TelemetryCollector, TelemetrySnapshot};

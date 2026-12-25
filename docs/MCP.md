@@ -60,7 +60,7 @@ To test integration without physical DeepCool hardware or sensor permissions:
 }
 ```
 
-You can also pass `--config /path/to/config.toml` if you use a non-default configuration file.
+You can also pass `--config /path/to/config.toml` if you use a non-default configuration file. When `--config` includes a directory component (for example, `/path/to/config.toml`), `rgb.toml` is resolved alongside it (`/path/to/rgb.toml`); otherwise the default `rgb.toml` path is used.
 
 ## Tool Reference
 
@@ -73,8 +73,10 @@ You can also pass `--config /path/to/config.toml` if you use a non-default confi
 | `set_power` | `screen_on`: `boolean` | Turn the digital display on or off, persist config, and notify a running Linux daemon via IPC if available. |
 | `get_log` | `lines` *(optional)*: integer `1..=500` (default `50`) | Return the tail of `deeprust.log` plus the current outgoing HID TX packet hex. |
 | `get_specs` | *(none)* | Collect static hardware and OS specifications (`device_name`, `os_name`, `cpu_name`, `gpus[]`, `motherboard`, `memory_modules[]`, `storage_drives[]`) without WMI or PowerShell. |
+| `get_rgb_status` | *(none)* | Read current PC fan RGB lighting config (`rgb.toml`) and connected ASUS Aura controller info. |
+| `set_rgb_lighting` | *(all optional)*: `enabled`, `mode`, `primary_color`, `secondary_color`, `brightness`, `speed`, `reverse`, `scene`, `target_channel` | Update PC fan RGB lighting settings, save `rgb.toml` (skipped in `--demo` mode), and apply immediately. |
 
-All tool calls return standard MCP content blocks (`{"content":[{"type":"text","text":"..."}]}`), with `isError: true` on invalid arguments or unknown tool names.
+All tool calls return standard MCP content blocks (`{"content":[{"type":"text","text":"..."}]}`), with `isError: true` on invalid arguments, wrong JSON types, or unknown tool names. All tools enforce `additionalProperties: false`.
 
 On Linux `get_specs`/`get_status` resolve GPU names from the local `pci.ids` database (`hwdata`/`pciutils`). If `/sys/firmware/dmi/tables/DMI` is root-only, the installer adds `/etc/tmpfiles.d/deeprust.conf` to make it world-readable; without that rule `memory_modules` falls back to total RAM from `/proc/meminfo`.
 
@@ -100,6 +102,100 @@ Calls `deeprust_core::sysinfo::SystemSpecs::collect(demo)` (respecting `--demo`)
 - `motherboard` (`string`): Baseboard manufacturer and product name.
 - `memory_modules` (`string[]`): Populated memory DIMMs from SMBIOS Type 17 (or total memory fallback).
 - `storage_drives` (`string[]`): Detected physical storage drives.
+
+### `get_rgb_status` Fields
+
+Reads `rgb.toml` (resolved alongside `--config` when it has a parent directory and filename, or from the default `rgb.toml` path otherwise) and queries the ASUS Aura USB controller (`--demo` returns the simulated controller):
+
+- `connected` (`boolean`): Whether a compatible RGB controller is connected.
+- `device_name` (`string`): Controller name (empty if disconnected; `"Demo ARGB Controller"` in `--demo`).
+- `firmware` (`string`): Controller firmware string (empty if unavailable; `"SIM-1.0"` in `--demo`).
+- `enabled` (`boolean`): Master RGB lighting enabled flag.
+- `mode` (`string`): Configured lighting mode.
+- `primary_color`, `secondary_color` (`string`): Hex colors in `#RRGGBB` format.
+- `brightness` (`integer`): Brightness percentage (`0..=100`).
+- `speed` (`integer`): Animation speed (`1..=10`).
+- `reverse` (`boolean`): Whether ring animation direction is reversed.
+- `target_channel` (`string | integer`): `"all"` or header index `0..=3`.
+- `scene` (`string`): Active scene (`"work"`, `"game"`, `"night"`, or `"none"`).
+- `night_enabled` (`boolean`): Whether scheduled night dimming is enabled.
+
+### `set_rgb_lighting` Schema & Behavior
+
+Every argument is optional, strictly type-checked, and rejected with `isError: true` on wrong JSON type or out-of-range value:
+
+| Parameter | JSON Schema Type | Constraints / Values |
+| --- | --- | --- |
+| `enabled` | `boolean` | Applied after `scene` and `mode`, so `{"mode": "static", "enabled": false}` stays disabled. |
+| `mode` | `string` | `off`, `static`, `breathing`, `rainbow_wave`, `color_cycle`, `comet`, `dual_gradient`, `pulse`, `temp_reactive`, `hw_breathing`, `hw_flashing`, `hw_color_cycle`, `hw_rainbow`, `hw_chase_fade` (aliases accepted by `RgbMode::parse`). Clears `scene` and sets `enabled = (mode != "off")` before applying any explicit `enabled`. |
+| `primary_color` | `string` | `#RRGGBB` hex color. Clears `scene`. |
+| `secondary_color` | `string` | `#RRGGBB` hex color. Clears `scene`. |
+| `brightness` | `integer` | `0..=100` (floats, strings, booleans, and out-of-range integers are rejected). |
+| `speed` | `integer` | `1..=10` (floats, strings, booleans, and out-of-range integers are rejected). |
+| `reverse` | `boolean` | Reverse ring animation direction. |
+| `scene` | `string` | `work`, `game`, or `night` (applied first, before `mode` and `enabled`). |
+| `target_channel` | `["string", "integer"]` | `"all"`, `"0"`..`"3"`, or integer `0..=3`. Any other value or type is rejected. |
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "enabled": { "type": "boolean" },
+    "mode": {
+      "type": "string",
+      "description": "RGB mode (off, static, breathing, rainbow_wave, color_cycle, comet, dual_gradient, pulse, temp_reactive, hw_breathing, hw_flashing, hw_color_cycle, hw_rainbow, hw_chase_fade)."
+    },
+    "primary_color": {
+      "type": "string",
+      "description": "Primary color in #RRGGBB format."
+    },
+    "secondary_color": {
+      "type": "string",
+      "description": "Secondary color in #RRGGBB format."
+    },
+    "brightness": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "speed": { "type": "integer", "minimum": 1, "maximum": 10 },
+    "reverse": { "type": "boolean" },
+    "scene": {
+      "type": "string",
+      "description": "Scene preset: work, game, or night."
+    },
+    "target_channel": {
+      "type": ["string", "integer"],
+      "description": "Target ARGB header: \"all\", \"0\"..\"3\", or integer 0..3."
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+When `effective_mode()` is `temp_reactive`, the server samples the real CPU or GPU temperature (matching `temp_source` in `rgb.toml`) and uses `crit_temp_c` from `config.toml` when applying to the controller. In non-demo mode, `rgb.toml` is saved so a running GUI can hot-reload even if no hardware controller is currently attached; check `connected` and `controller_error` in the response:
+
+- `ok` (`boolean`)
+- `mode` (`string`)
+- `enabled` (`boolean`)
+- `primary_color`, `secondary_color` (`string`)
+- `brightness` (`integer`)
+- `speed` (`integer`)
+- `reverse` (`boolean`)
+- `target_channel` (`string | integer`)
+- `scene` (`string`)
+- `connected` (`boolean`)
+- `controller_error` (`string`, empty if none)
+
+Example call:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_rgb_lighting","arguments":{"scene":"game","mode":"dual_gradient","primary_color":"#00D2FF","secondary_color":"#FF288C","brightness":85,"speed":6,"reverse":false,"target_channel":"all"}}}
+```
+
+Example disabling lighting while updating mode (stays off):
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_rgb_lighting","arguments":{"mode":"static","enabled":false,"target_channel":1}}}
+```
 
 ## Linux Global Hotkeys via Daemon IPC
 

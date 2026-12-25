@@ -368,6 +368,7 @@ impl DisplayCycleState {
 
 struct CliOptions {
     config_path: PathBuf,
+    config_overridden: bool,
     list: bool,
     list_supported: bool,
     status: bool,
@@ -392,6 +393,31 @@ struct CliOptions {
     device_serial: Option<String>,
     psu_rated_w: Option<u16>,
     blank_on_exit: Option<bool>,
+    rgb_status: bool,
+    rgb_on: bool,
+    rgb_off: bool,
+    rgb_save_mcu: bool,
+    rgb_mode: Option<deeprust_core::RgbMode>,
+    rgb_color: Option<[u8; 3]>,
+    rgb_brightness: Option<u8>,
+    rgb_speed: Option<u8>,
+    rgb_scene: Option<deeprust_core::RgbSceneId>,
+    rgb_channel: Option<u8>,
+}
+
+impl CliOptions {
+    fn has_rgb_flag(&self) -> bool {
+        self.rgb_status
+            || self.rgb_on
+            || self.rgb_off
+            || self.rgb_save_mcu
+            || self.rgb_mode.is_some()
+            || self.rgb_color.is_some()
+            || self.rgb_brightness.is_some()
+            || self.rgb_speed.is_some()
+            || self.rgb_scene.is_some()
+            || self.rgb_channel.is_some()
+    }
 }
 
 fn parse_cycle_modes(csv: &str) -> Result<(bool, bool, bool), String> {
@@ -457,6 +483,7 @@ where
 {
     let mut opts = CliOptions {
         config_path: Config::default_path(),
+        config_overridden: false,
         list: false,
         list_supported: false,
         status: false,
@@ -481,6 +508,16 @@ where
         device_serial: None,
         psu_rated_w: None,
         blank_on_exit: None,
+        rgb_status: false,
+        rgb_on: false,
+        rgb_off: false,
+        rgb_save_mcu: false,
+        rgb_mode: None,
+        rgb_color: None,
+        rgb_brightness: None,
+        rgb_speed: None,
+        rgb_scene: None,
+        rgb_channel: None,
     };
     let mut config_overridden = false;
 
@@ -572,6 +609,66 @@ where
                 let v = next_utf8_arg(&mut args, "--pid")?;
                 opts.pid_filter = Some(parse_hex_pid(&v)?);
             }
+            "--rgb-status" => opts.rgb_status = true,
+            "--rgb-on" => {
+                opts.rgb_on = true;
+                opts.rgb_off = false;
+            }
+            "--rgb-off" => {
+                opts.rgb_off = true;
+                opts.rgb_on = false;
+            }
+            "--rgb-save-mcu" => opts.rgb_save_mcu = true,
+            "--rgb-mode" => {
+                let v = next_utf8_arg(&mut args, "--rgb-mode")?;
+                opts.rgb_mode = Some(
+                    deeprust_core::RgbMode::parse(&v)
+                        .ok_or_else(|| format!("invalid --rgb-mode: {v}"))?,
+                );
+            }
+            "--rgb-color" => {
+                let v = next_utf8_arg(&mut args, "--rgb-color")?;
+                opts.rgb_color = Some(
+                    deeprust_core::rgb::parse_hex_color(&v)
+                        .ok_or_else(|| format!("invalid --rgb-color (expected #RRGGBB): {v}"))?,
+                );
+            }
+            "--rgb-brightness" => {
+                let v = next_utf8_arg(&mut args, "--rgb-brightness")?;
+                let n = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --rgb-brightness: {v}"))?;
+                opts.rgb_brightness = Some(n.min(100));
+            }
+            "--rgb-speed" => {
+                let v = next_utf8_arg(&mut args, "--rgb-speed")?;
+                let n = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --rgb-speed: {v}"))?;
+                opts.rgb_speed = Some(n.clamp(1, 10));
+            }
+            "--rgb-scene" => {
+                let v = next_utf8_arg(&mut args, "--rgb-scene")?;
+                opts.rgb_scene = Some(
+                    deeprust_core::RgbSceneId::parse(&v)
+                        .ok_or_else(|| format!("invalid --rgb-scene (work|game|night): {v}"))?,
+                );
+            }
+            "--rgb-channel" => {
+                let v = next_utf8_arg(&mut args, "--rgb-channel")?;
+                opts.rgb_channel = Some(if v.eq_ignore_ascii_case("all") {
+                    deeprust_core::CHANNEL_ALL
+                } else {
+                    let n = v
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid --rgb-channel (all|0..3): {v}"))?;
+                    if n <= 3 {
+                        n
+                    } else {
+                        return Err(format!("invalid --rgb-channel (all|0..3): {v}"));
+                    }
+                });
+            }
             other => return Err(format!("unknown argument: {other} (try --help)")),
         }
     }
@@ -601,12 +698,13 @@ where
     if exclusive_count > 1 {
         return Err("--mcp, --toggle-power, and --next-mode are mutually exclusive".to_string());
     }
-    if opts.mcp && (has_other_mode || has_cfg_override) {
+    if opts.mcp && (has_other_mode || has_cfg_override || opts.has_rgb_flag()) {
         return Err("--mcp only accepts --config, --demo, and --pid".to_string());
     }
     if (opts.toggle_power || opts.next_mode)
         && (has_other_mode
             || has_cfg_override
+            || opts.has_rgb_flag()
             || opts.demo
             || opts.pid_filter.is_some()
             || config_overridden)
@@ -616,6 +714,7 @@ where
         );
     }
 
+    opts.config_overridden = config_overridden;
     Ok(Some(opts))
 }
 
@@ -634,6 +733,15 @@ fn print_help() {
          \t--mode <cpu|gpu|psu|auto> Select display mode (auto cycles enabled modes)\n\
          \t--auto                 Auto-cycle enabled modes every --interval seconds\n\
          \t--cycle-modes <csv>    Modes included in auto-cycle (e.g. cpu,gpu,psu)\n\
+         \t--rgb-status           Print RGB lighting config and controller info\n\
+         \t--rgb-on / --rgb-off   Turn fan RGB lighting on or off\n\
+         \t--rgb-mode <mode>      Set RGB mode (static, breathing, rainbow_wave, hw_rainbow, ...)\n\
+         \t--rgb-color <#RRGGBB>  Set primary RGB color\n\
+         \t--rgb-brightness <%>   Set RGB brightness (0..100)\n\
+         \t--rgb-speed <1..10>    Set RGB animation speed\n\
+         \t--rgb-scene <id>       Apply RGB scene (work, game, night)\n\
+         \t--rgb-channel <all|0..3> Target ARGB header\n\
+         \t--rgb-save-mcu         Commit current static/MCU effect to controller\n\
          \t--toggle-power         Toggle display power via running Linux daemon IPC\n\
          \t--next-mode            Advance display mode via running Linux daemon IPC\n\
          \t--mcp                  Run stdio JSON-RPC 2.0 MCP server\n\
@@ -1075,6 +1183,114 @@ fn log_discovered_devices(devices: &[deeprust_core::DeviceInfo]) {
     }
 }
 
+fn resolve_rgb_config_path(opts: &CliOptions) -> PathBuf {
+    if opts.config_overridden && opts.config_path.file_name().is_some() {
+        opts.config_path.with_file_name("rgb.toml")
+    } else {
+        deeprust_core::RgbConfig::default_path()
+    }
+}
+
+fn apply_rgb_cli_options(rcfg: &mut deeprust_core::RgbConfig, opts: &CliOptions) -> bool {
+    let mut changed = false;
+    if let Some(sc) = opts.rgb_scene {
+        rcfg.apply_scene(sc);
+        changed = true;
+    }
+    // Apply --rgb-mode before --rgb-on/--rgb-off so explicit --rgb-off always wins.
+    if let Some(m) = opts.rgb_mode {
+        rcfg.mode = m;
+        rcfg.enabled = m != deeprust_core::RgbMode::Off;
+        rcfg.active_scene = None;
+        changed = true;
+    }
+    if opts.rgb_on {
+        rcfg.enabled = true;
+        changed = true;
+    }
+    if opts.rgb_off {
+        rcfg.enabled = false;
+        changed = true;
+    }
+    if let Some(c) = opts.rgb_color {
+        rcfg.primary_color = c;
+        rcfg.active_scene = None;
+        changed = true;
+    }
+    if let Some(b) = opts.rgb_brightness {
+        rcfg.brightness = b;
+        changed = true;
+    }
+    if let Some(sp) = opts.rgb_speed {
+        rcfg.speed = sp;
+        changed = true;
+    }
+    if let Some(ch) = opts.rgb_channel {
+        rcfg.target_channel = ch;
+        changed = true;
+    }
+    changed
+}
+
+fn run_rgb_cli(opts: &CliOptions) -> Result<String, (i32, String)> {
+    let rgb_path = resolve_rgb_config_path(opts);
+    let mut rcfg = deeprust_core::RgbConfig::load_or_default(&rgb_path);
+    let changed = apply_rgb_cli_options(&mut rcfg, opts);
+    if changed && !opts.demo {
+        if let Err(e) = rcfg.save(&rgb_path) {
+            return Err((1, format!("error saving rgb.toml: {e}")));
+        }
+    }
+    let mut ctrl = deeprust_core::RgbController::new(opts.demo);
+    if changed {
+        let cfg = Config::load_or_default(&opts.config_path);
+        let temp_c = if rcfg.effective_mode() == deeprust_core::RgbMode::TempReactive {
+            let mut collector = TelemetryCollector::new(opts.demo);
+            let _ = collector.sample();
+            if !opts.demo {
+                thread::sleep(Duration::from_millis(200));
+            }
+            let snap = collector.sample();
+            match rcfg.temp_source {
+                deeprust_core::rgb::RgbTempSource::Cpu => snap.cpu_temp_c,
+                deeprust_core::rgb::RgbTempSource::Gpu => snap.gpu_temp_c,
+            }
+        } else {
+            0.0
+        };
+        ctrl.apply_now(&rcfg, temp_c, cfg.crit_temp_c);
+    }
+    if opts.rgb_save_mcu {
+        if let Err(e) = ctrl.save_to_mcu(&rcfg) {
+            return Err((1, format!("error committing RGB to MCU: {e}")));
+        }
+    }
+    let st = ctrl.status();
+    if !opts.demo && changed && !st.connected && !st.last_error.is_empty() {
+        eprintln!(
+            "warning: RGB config saved, but controller apply failed: {}",
+            st.last_error
+        );
+    }
+    let ch_s = if rcfg.target_channel == deeprust_core::CHANNEL_ALL {
+        "all".to_string()
+    } else {
+        rcfg.target_channel.to_string()
+    };
+    Ok(format!(
+        "RGB: enabled={} mode={} color={} brightness={}% speed={} channel={} scene={} controller={} ({})",
+        rcfg.enabled,
+        rcfg.mode.as_str(),
+        deeprust_core::rgb::format_hex_color(rcfg.primary_color),
+        rcfg.brightness,
+        rcfg.speed,
+        ch_s,
+        rcfg.active_scene.map(|s| s.as_str()).unwrap_or("none"),
+        if st.connected { &st.device_name } else { "disconnected" },
+        if st.firmware.is_empty() { "-" } else { &st.firmware }
+    ))
+}
+
 fn main() {
     let opts = match parse_args() {
         Ok(Some(o)) => o,
@@ -1087,6 +1303,17 @@ fn main() {
 
     if opts.mcp {
         mcp::run_stdio_mcp(opts.config_path, opts.demo, opts.pid_filter);
+        return;
+    }
+
+    if opts.has_rgb_flag() {
+        match run_rgb_cli(&opts) {
+            Ok(line) => println!("{line}"),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                std::process::exit(code);
+            }
+        }
         return;
     }
 
@@ -1803,5 +2030,169 @@ mod tests {
 
         let _ = fs::remove_file(&cfg_path);
         let _ = fs::remove_dir(&dir_path);
+    }
+
+    #[test]
+    fn rgb_cli_parsing_ordering_paths_and_demo_safety() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("deeprustd-rgb-cli-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let cfg_str = cfg_path.to_str().unwrap();
+        let rgb_path = dir.join("rgb.toml");
+
+        // Default config path falls back to RgbConfig::default_path().
+        let default_opts = parse_args_from(os_args(&["--rgb-status"]))
+            .unwrap()
+            .unwrap();
+        assert!(default_opts.rgb_status);
+        assert!(!default_opts.config_overridden);
+        assert_eq!(
+            resolve_rgb_config_path(&default_opts),
+            deeprust_core::RgbConfig::default_path()
+        );
+
+        // Custom --config resolves rgb.toml alongside it.
+        let custom_opts =
+            parse_args_from(os_args(&["--config", cfg_str, "--rgb-status", "--demo"]))
+                .unwrap()
+                .unwrap();
+        assert!(custom_opts.config_overridden);
+        assert_eq!(resolve_rgb_config_path(&custom_opts), rgb_path);
+
+        // Relative --config filename resolves alongside it in current directory.
+        let rel_opts = parse_args_from(os_args(&["--config", "custom.toml", "--rgb-status"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_rgb_config_path(&rel_opts),
+            PathBuf::from("rgb.toml")
+        );
+
+        // --rgb-status in demo mode reports Demo ARGB Controller.
+        let status_line = run_rgb_cli(&custom_opts).unwrap();
+        assert!(status_line.contains("controller=Demo ARGB Controller (SIM-1.0)"));
+        assert!(!rgb_path.exists());
+
+        // --rgb-on, --rgb-off, --rgb-mode, --rgb-color, --rgb-brightness, --rgb-speed,
+        // --rgb-scene, --rgb-channel, and --rgb-save-mcu.
+        let full_opts = parse_args_from(os_args(&[
+            "--config",
+            cfg_str,
+            "--demo",
+            "--rgb-scene",
+            "game",
+            "--rgb-on",
+            "--rgb-mode",
+            "temp_reactive",
+            "--rgb-color",
+            "#11AA22",
+            "--rgb-brightness",
+            "150",
+            "--rgb-speed",
+            "0",
+            "--rgb-channel",
+            "3",
+            "--rgb-save-mcu",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(full_opts.rgb_scene, Some(deeprust_core::RgbSceneId::Game));
+        assert!(full_opts.rgb_on);
+        assert!(!full_opts.rgb_off);
+        assert_eq!(
+            full_opts.rgb_mode,
+            Some(deeprust_core::RgbMode::TempReactive)
+        );
+        assert_eq!(full_opts.rgb_color, Some([0x11, 0xAA, 0x22]));
+        assert_eq!(full_opts.rgb_brightness, Some(100));
+        assert_eq!(full_opts.rgb_speed, Some(1));
+        assert_eq!(full_opts.rgb_channel, Some(3));
+        assert!(full_opts.rgb_save_mcu);
+
+        let full_line = run_rgb_cli(&full_opts).unwrap();
+        assert!(
+            full_line.contains("enabled=true mode=temp_reactive color=#11AA22 brightness=100% speed=1 channel=3 scene=none"),
+            "unexpected output: {full_line}"
+        );
+        // Demo mode MUST NOT create rgb.toml on disk.
+        assert!(!rgb_path.exists());
+
+        // Explicit --rgb-off wins over --rgb-mode static regardless of flag order.
+        let off_mode_opts = parse_args_from(os_args(&[
+            "--config",
+            cfg_str,
+            "--demo",
+            "--rgb-off",
+            "--rgb-mode",
+            "static",
+            "--rgb-channel",
+            "0",
+        ]))
+        .unwrap()
+        .unwrap();
+        let off_line = run_rgb_cli(&off_mode_opts).unwrap();
+        assert!(
+            off_line.contains("enabled=false mode=static"),
+            "expected enabled=false mode=static, got: {off_line}"
+        );
+        assert!(off_line.contains("channel=0"));
+        assert!(!rgb_path.exists());
+
+        // Channel "all" and scene alone.
+        let scene_all_opts = parse_args_from(os_args(&[
+            "--config",
+            cfg_str,
+            "--demo",
+            "--rgb-scene",
+            "night",
+            "--rgb-channel",
+            "all",
+        ]))
+        .unwrap()
+        .unwrap();
+        let scene_all_line = run_rgb_cli(&scene_all_opts).unwrap();
+        assert!(
+            scene_all_line.contains("channel=all scene=night"),
+            "unexpected output: {scene_all_line}"
+        );
+
+        // Invalid RGB flag values rejected.
+        let ch4_err = parse_args_from(os_args(&["--rgb-channel", "4"]))
+            .err()
+            .expect("--rgb-channel 4 must fail");
+        assert!(ch4_err.contains("all|0..3"), "got {ch4_err}");
+        let ch_bad_err = parse_args_from(os_args(&["--rgb-channel", "bad"]))
+            .err()
+            .expect("--rgb-channel bad must fail");
+        assert!(ch_bad_err.contains("all|0..3"), "got {ch_bad_err}");
+        assert!(parse_args_from(os_args(&["--rgb-mode", "invalid"])).is_err());
+        assert!(parse_args_from(os_args(&["--rgb-color", "#GGGGGG"])).is_err());
+        assert!(parse_args_from(os_args(&["--rgb-brightness", "nope"])).is_err());
+        assert!(parse_args_from(os_args(&["--rgb-speed", "nope"])).is_err());
+        assert!(parse_args_from(os_args(&["--rgb-scene", "party"])).is_err());
+
+        // RGB flags conflict with --mcp, --toggle-power, and --next-mode.
+        assert!(parse_args_from(os_args(&["--mcp", "--rgb-on"])).is_err());
+        assert!(parse_args_from(os_args(&["--toggle-power", "--rgb-status"])).is_err());
+        assert!(parse_args_from(os_args(&["--next-mode", "--rgb-off"])).is_err());
+
+        // Also check direct apply_rgb_cli_options mutation for --rgb-on after --rgb-off.
+        let mut rcfg = deeprust_core::RgbConfig {
+            enabled: false,
+            mode: deeprust_core::RgbMode::Breathing,
+            ..deeprust_core::RgbConfig::default()
+        };
+        let on_opts = parse_args_from(os_args(&["--rgb-off", "--rgb-on"]))
+            .unwrap()
+            .unwrap();
+        assert!(apply_rgb_cli_options(&mut rcfg, &on_opts));
+        assert!(rcfg.enabled);
+
+        let _ = fs::remove_dir(&dir);
     }
 }

@@ -8,7 +8,7 @@
 #   ./packaging/install.sh --uninstall
 #
 # Env:
-#   DEEPRUST_VERSION=v0.5.0   # download a specific release instead of latest
+#   DEEPRUST_VERSION=v0.6.0   # download a specific release instead of latest
 
 set -euo pipefail
 
@@ -34,7 +34,7 @@ DeepRust Linux installer
   ./packaging/install.sh --uninstall
 
 Env:
-  DEEPRUST_VERSION=v0.5.0           # download a specific release instead of latest
+  DEEPRUST_VERSION=v0.6.0           # download a specific release instead of latest
 EOF
 }
 

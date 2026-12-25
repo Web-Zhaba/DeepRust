@@ -17,10 +17,13 @@ pub enum TrayEvent {
     SetMode(DisplayMode),
     CycleMode,
     ToggleAuto,
+    ToggleRgb,
+    CycleRgbScene,
     SystemSleep,
     SystemWake,
     SessionLock,
     SessionUnlock,
+    SystemShutdown,
     Quit,
 }
 
@@ -34,6 +37,8 @@ pub struct TrayLabels {
     pub mode_psu: &'static str,
     pub toggle_auto: &'static str,
     pub toggle_power: &'static str,
+    pub rgb_toggle: &'static str,
+    pub rgb_next_scene: &'static str,
     pub quit: &'static str,
 }
 
@@ -47,6 +52,8 @@ impl Default for TrayLabels {
             mode_psu: "Mode: PSU",
             toggle_auto: "Toggle AUTO Cycle",
             toggle_power: "Display ON / OFF",
+            rgb_toggle: "RGB ON / OFF",
+            rgb_next_scene: "RGB: Next Scene",
             quit: "Quit",
         }
     }
@@ -74,9 +81,13 @@ mod imp {
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_SET_HOTKEYS: u32 = WM_APP + 2;
     const WM_SHOW_EXISTING: u32 = WM_APP + 3;
+    const WM_SET_TRAY_ICON: u32 = WM_APP + 4;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_TIMER: u32 = 0x0113;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     const WM_CANCELMODE: u32 = 0x001F;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -96,15 +107,23 @@ mod imp {
 
     const HOTKEY_ID_POWER: i32 = 1;
     const HOTKEY_ID_MODE: i32 = 2;
+    const HOTKEY_ID_RGB: i32 = 3;
+    const HOTKEY_ID_RGB_SCENE: i32 = 4;
+    const TIMER_ID_TRAY_RETRY: usize = 1;
+    const TRAY_RETRY_INTERVAL_MS: u32 = 2_000;
+    const TRAY_RETRY_MAX_ATTEMPTS: u32 = 30;
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
     const MOD_NOREPEAT: u32 = 0x4000;
     const HOTKEY_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     const VK_D: u32 = 0x44;
     const VK_M: u32 = 0x4D;
+    const VK_L: u32 = 0x4C;
+    const VK_S: u32 = 0x53;
 
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const SW_HIDE: i32 = 0;
     const SW_SHOWNORMAL: i32 = 1;
 
     const NIM_ADD: u32 = 0x0000_0000;
@@ -125,6 +144,8 @@ mod imp {
     const ID_AUTO: usize = 1005;
     const ID_POWER: usize = 1006;
     const ID_QUIT: usize = 1007;
+    const ID_RGB_TOGGLE: usize = 1008;
+    const ID_RGB_SCENE: usize = 1009;
 
     const WS_OVERLAPPED: u32 = 0;
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
@@ -152,9 +173,14 @@ mod imp {
         mode_psu: "Mode: PSU",
         toggle_auto: "Toggle AUTO Cycle",
         toggle_power: "Display ON / OFF",
+        rgb_toggle: "RGB ON / OFF",
+        rgb_next_scene: "RGB: Next Scene",
         quit: "Quit",
     });
     static TRAY_ALIVE: AtomicBool = AtomicBool::new(false);
+    static TRAY_ICON_WANTED: AtomicBool = AtomicBool::new(true);
+    static TRAY_ICON_ADDED: AtomicBool = AtomicBool::new(false);
+    static TRAY_RETRY_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
@@ -222,6 +248,7 @@ mod imp {
         fn GlobalFree(mem: isize) -> isize;
         fn GlobalLock(mem: isize) -> *mut c_void;
         fn GlobalUnlock(mem: isize) -> i32;
+        fn GlobalSize(mem: isize) -> usize;
     }
 
     #[link(name = "user32")]
@@ -273,10 +300,19 @@ mod imp {
         ) -> i32;
         fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
+        fn SetTimer(
+            hwnd: isize,
+            id_event: usize,
+            elapse_ms: u32,
+            timer_func: *const c_void,
+        ) -> usize;
+        fn KillTimer(hwnd: isize, id_event: usize) -> i32;
         fn OpenClipboard(hwnd: isize) -> i32;
         fn CloseClipboard() -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(format: u32, mem: isize) -> isize;
+        fn GetClipboardData(format: u32) -> isize;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
     }
 
     #[link(name = "wtsapi32")]
@@ -366,6 +402,18 @@ mod imp {
                 GetLastError()
             ));
         }
+        if RegisterHotKey(hwnd, HOTKEY_ID_RGB, HOTKEY_MODS, VK_L) == 0 {
+            logger::log_warn(&format!(
+                "RegisterHotKey(Ctrl+Alt+L) failed (err={})",
+                GetLastError()
+            ));
+        }
+        if RegisterHotKey(hwnd, HOTKEY_ID_RGB_SCENE, HOTKEY_MODS, VK_S) == 0 {
+            logger::log_warn(&format!(
+                "RegisterHotKey(Ctrl+Alt+S) failed (err={})",
+                GetLastError()
+            ));
+        }
     }
 
     unsafe fn build_notify_icon_data(hwnd: isize, hicon: isize) -> NotifyIconDataW {
@@ -383,20 +431,58 @@ mod imp {
         nid
     }
 
-    unsafe fn add_tray_icon(hwnd: isize, hicon: isize) -> NotifyIconDataW {
+    unsafe fn try_add_tray_icon(hwnd: isize, hicon: isize) -> bool {
+        if !TRAY_ICON_WANTED.load(Ordering::Relaxed) {
+            return false;
+        }
+        if TRAY_ICON_ADDED.load(Ordering::Relaxed) {
+            return true;
+        }
         let nid = build_notify_icon_data(hwnd, hicon);
-        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            let prev_attempts = TRAY_RETRY_ATTEMPTS.swap(0, Ordering::Relaxed);
+            TRAY_ICON_ADDED.store(true, Ordering::Relaxed);
+            let _ = KillTimer(hwnd, TIMER_ID_TRAY_RETRY);
+            if prev_attempts > 0 {
+                logger::log_info(&format!(
+                    "tray icon added after {prev_attempts} retry attempt(s)"
+                ));
+            }
+            return true;
+        }
+        let err = GetLastError();
+        TRAY_ICON_ADDED.store(false, Ordering::Relaxed);
+        let attempts = TRAY_RETRY_ATTEMPTS.load(Ordering::Relaxed);
+        if attempts == 0 {
             logger::log_warn(&format!(
-                "Shell_NotifyIconW(NIM_ADD) failed (err={})",
-                GetLastError()
+                "Shell_NotifyIconW(NIM_ADD) failed (err={err}); scheduling retries"
             ));
         }
-        nid
+        if attempts < TRAY_RETRY_MAX_ATTEMPTS {
+            let _ = SetTimer(
+                hwnd,
+                TIMER_ID_TRAY_RETRY,
+                TRAY_RETRY_INTERVAL_MS,
+                ptr::null(),
+            );
+        }
+        false
+    }
+
+    unsafe fn remove_tray_icon(hwnd: isize) {
+        let _ = KillTimer(hwnd, TIMER_ID_TRAY_RETRY);
+        TRAY_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+        if TRAY_ICON_ADDED.swap(false, Ordering::Relaxed) {
+            let nid = build_notify_icon_data(hwnd, 0);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
     }
 
     unsafe fn unregister_hotkeys(hwnd: isize) {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_POWER);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_MODE);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RGB);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RGB_SCENE);
     }
 
     unsafe extern "system" fn tray_wnd_proc(
@@ -423,6 +509,8 @@ mod imp {
                     ID_PSU => send_tray(TrayEvent::SetMode(DisplayMode::Psu)),
                     ID_AUTO => send_tray(TrayEvent::ToggleAuto),
                     ID_POWER => send_tray(TrayEvent::TogglePower),
+                    ID_RGB_TOGGLE => send_tray(TrayEvent::ToggleRgb),
+                    ID_RGB_SCENE => send_tray(TrayEvent::CycleRgbScene),
                     ID_QUIT => send_tray(TrayEvent::Quit),
                     _ => {}
                 }
@@ -436,6 +524,37 @@ mod imp {
                 }
                 0
             }
+            WM_SET_TRAY_ICON => {
+                let wanted = wparam != 0;
+                TRAY_ICON_WANTED.store(wanted, Ordering::Relaxed);
+                if wanted {
+                    TRAY_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+                    let hicon = TRAY_ICON.load(Ordering::Relaxed);
+                    let _ = try_add_tray_icon(hwnd, hicon);
+                } else {
+                    remove_tray_icon(hwnd);
+                }
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_ID_TRAY_RETRY {
+                    if !TRAY_ICON_WANTED.load(Ordering::Relaxed)
+                        || TRAY_ICON_ADDED.load(Ordering::Relaxed)
+                    {
+                        let _ = KillTimer(hwnd, TIMER_ID_TRAY_RETRY);
+                    } else {
+                        let attempt = TRAY_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+                        let hicon = TRAY_ICON.load(Ordering::Relaxed);
+                        if !try_add_tray_icon(hwnd, hicon) && attempt >= TRAY_RETRY_MAX_ATTEMPTS {
+                            let _ = KillTimer(hwnd, TIMER_ID_TRAY_RETRY);
+                            logger::log_warn(
+                                "tray icon retry limit reached; waiting for TaskbarCreated or toggle",
+                            );
+                        }
+                    }
+                }
+                0
+            }
             WM_SHOW_EXISTING => {
                 send_tray(TrayEvent::Show);
                 0
@@ -445,6 +564,10 @@ mod imp {
                     send_tray(TrayEvent::TogglePower);
                 } else if wparam == HOTKEY_ID_MODE as usize {
                     send_tray(TrayEvent::CycleMode);
+                } else if wparam == HOTKEY_ID_RGB as usize {
+                    send_tray(TrayEvent::ToggleRgb);
+                } else if wparam == HOTKEY_ID_RGB_SCENE as usize {
+                    send_tray(TrayEvent::CycleRgbScene);
                 }
                 0
             }
@@ -466,11 +589,19 @@ mod imp {
                 }
                 0
             }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    send_tray(TrayEvent::SystemShutdown);
+                }
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                remove_tray_icon(hwnd);
                 unregister_hotkeys(hwnd);
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
@@ -479,8 +610,12 @@ mod imp {
             _ => {
                 let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
                 if taskbar_created != 0 && msg == taskbar_created {
-                    let hicon = TRAY_ICON.load(Ordering::Relaxed);
-                    let _ = add_tray_icon(hwnd, hicon);
+                    TRAY_ICON_ADDED.store(false, Ordering::Relaxed);
+                    TRAY_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+                    if TRAY_ICON_WANTED.load(Ordering::Relaxed) {
+                        let hicon = TRAY_ICON.load(Ordering::Relaxed);
+                        let _ = try_add_tray_icon(hwnd, hicon);
+                    }
                     return 0;
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -509,6 +644,9 @@ mod imp {
         add(ID_AUTO, labels.toggle_auto);
         add(ID_POWER, labels.toggle_power);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add(ID_RGB_TOGGLE, labels.rgb_toggle);
+        add(ID_RGB_SCENE, labels.rgb_next_scene);
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add(ID_QUIT, labels.quit);
 
         let mut pt = Point { x: 0, y: 0 };
@@ -533,10 +671,17 @@ mod imp {
     }
 
     impl TrayHandle {
-        pub fn start(proxy: EventLoopProxy<TrayEvent>, hotkeys_enabled: bool) -> Option<Self> {
+        pub fn start(
+            proxy: EventLoopProxy<TrayEvent>,
+            hotkeys_enabled: bool,
+            show_tray_icon: bool,
+        ) -> Option<Self> {
             if TRAY_ALIVE.swap(true, Ordering::SeqCst) {
                 return None;
             }
+            TRAY_ICON_WANTED.store(show_tray_icon, Ordering::Relaxed);
+            TRAY_ICON_ADDED.store(false, Ordering::Relaxed);
+            TRAY_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
             if let Ok(mut g) = TRAY_PROXY.lock() {
                 *g = Some(proxy);
             }
@@ -565,10 +710,8 @@ mod imp {
                     }
                 }
                 let taskbar_msg = wide_z("TaskbarCreated");
-                WM_TASKBAR_CREATED.store(
-                    RegisterWindowMessageW(taskbar_msg.as_ptr()),
-                    Ordering::Relaxed,
-                );
+                let taskbar_msg_id = RegisterWindowMessageW(taskbar_msg.as_ptr());
+                WM_TASKBAR_CREATED.store(taskbar_msg_id, Ordering::Relaxed);
                 let title = wide_z("DeepRustTray");
                 // Hidden top-level window (parent 0, WS_OVERLAPPED, not WS_VISIBLE) so Windows
                 // reliably delivers WM_POWERBROADCAST and WM_WTSSESSION_CHANGE.
@@ -606,6 +749,15 @@ mod imp {
                     MSGFLT_ALLOW,
                     ptr::null_mut(),
                 );
+                // Allow Explorer's TaskbarCreated broadcast through UIPI when running elevated.
+                if taskbar_msg_id != 0 {
+                    let _ = ChangeWindowMessageFilterEx(
+                        hwnd,
+                        taskbar_msg_id,
+                        MSGFLT_ALLOW,
+                        ptr::null_mut(),
+                    );
+                }
                 if hotkeys_enabled {
                     register_hotkeys(hwnd);
                 }
@@ -617,7 +769,9 @@ mod imp {
                 }
                 TRAY_ICON.store(hicon, Ordering::Relaxed);
 
-                let nid = add_tray_icon(hwnd, hicon);
+                if TRAY_ICON_WANTED.load(Ordering::Relaxed) {
+                    let _ = try_add_tray_icon(hwnd, hicon);
+                }
                 let _ = tx.send(hwnd);
 
                 let mut msg = mem::zeroed::<Msg>();
@@ -626,7 +780,7 @@ mod imp {
                     DispatchMessageW(&msg);
                 }
 
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                remove_tray_icon(hwnd);
                 TRAY_ICON.store(0, Ordering::Relaxed);
                 if let Ok(mut g) = TRAY_PROXY.lock() {
                     *g = None;
@@ -649,6 +803,14 @@ mod imp {
             if self.hwnd != 0 {
                 unsafe {
                     PostMessageW(self.hwnd, WM_SET_HOTKEYS, usize::from(enabled), 0);
+                }
+            }
+        }
+
+        pub fn set_icon_visible(&self, visible: bool) {
+            if self.hwnd != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd, WM_SET_TRAY_ICON, usize::from(visible), 0);
                 }
             }
         }
@@ -700,6 +862,39 @@ mod imp {
             // Ownership of `hmem` transfers to Windows on success.
             CloseClipboard();
             true
+        }
+    }
+
+    pub fn read_from_clipboard() -> Option<String> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return None;
+            }
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let hmem = GetClipboardData(CF_UNICODETEXT);
+            let out = if hmem != 0 {
+                let locked = GlobalLock(hmem);
+                if !locked.is_null() {
+                    let max_u16 = (GlobalSize(hmem) / 2).min(512);
+                    let p = locked.cast::<u16>();
+                    let mut len = 0usize;
+                    while len < max_u16 && *p.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(p, len);
+                    let s = String::from_utf16_lossy(slice);
+                    GlobalUnlock(hmem);
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CloseClipboard();
+            out
         }
     }
 
@@ -758,30 +953,45 @@ mod imp {
     }
 
     fn acquire_named_instance(name: &str, wait_ms: u32) -> SingleInstance {
+        use std::time::{Duration, Instant};
+
         let wide = wide_z(name);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         unsafe {
-            let handle = CreateMutexW(ptr::null(), 1, wide.as_ptr());
-            let err = GetLastError();
-            if handle == 0 {
-                if err == ERROR_ACCESS_DENIED {
+            loop {
+                let handle = CreateMutexW(ptr::null(), 1, wide.as_ptr());
+                let err = GetLastError();
+                if handle == 0 {
+                    if err == ERROR_ACCESS_DENIED {
+                        let now = Instant::now();
+                        if wait_ms > 0 && now < deadline {
+                            let remain = deadline.saturating_duration_since(now);
+                            thread::sleep(remain.min(Duration::from_millis(50)));
+                            continue;
+                        }
+                        return SingleInstance::AlreadyRunning;
+                    }
+                    logger::log_warn(&format!(
+                        "CreateMutexW({name}) failed (err={err}); continuing without single-instance lock"
+                    ));
+                    return SingleInstance::Acquired(SingleInstanceGuard(0));
+                }
+                if err == ERROR_ALREADY_EXISTS {
+                    let remain_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(u32::MAX as u128) as u32;
+                    if remain_ms > 0 {
+                        let rc = WaitForSingleObject(handle, remain_ms);
+                        if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
+                            return SingleInstance::Acquired(SingleInstanceGuard(handle));
+                        }
+                    }
+                    let _ = CloseHandle(handle);
                     return SingleInstance::AlreadyRunning;
                 }
-                logger::log_warn(&format!(
-                    "CreateMutexW({name}) failed (err={err}); continuing without single-instance lock"
-                ));
-                return SingleInstance::Acquired(SingleInstanceGuard(0));
+                return SingleInstance::Acquired(SingleInstanceGuard(handle));
             }
-            if err == ERROR_ALREADY_EXISTS {
-                if wait_ms > 0 {
-                    let rc = WaitForSingleObject(handle, wait_ms);
-                    if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
-                        return SingleInstance::Acquired(SingleInstanceGuard(handle));
-                    }
-                }
-                let _ = CloseHandle(handle);
-                return SingleInstance::AlreadyRunning;
-            }
-            SingleInstance::Acquired(SingleInstanceGuard(handle))
         }
     }
 
@@ -843,7 +1053,7 @@ mod imp {
         relaunch_elevated("--migrate-pawnio")
     }
 
-    fn powershell_path() -> Option<PathBuf> {
+    pub fn powershell_path() -> Option<PathBuf> {
         let mut buf = [0u16; 260];
         let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
         if len == 0 {
@@ -869,6 +1079,26 @@ mod imp {
         ps.is_file().then_some(ps)
     }
 
+    pub fn run_powershell_elevated(args: &str) -> bool {
+        let Some(ps_exe) = powershell_path() else {
+            return false;
+        };
+        let op = wide_z("runas");
+        let file = wide_z(&ps_exe.to_string_lossy());
+        let params = wide_z(args);
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                ptr::null(),
+                SW_HIDE,
+            )
+        };
+        rc > 32
+    }
+
     /// Launch an elevated PowerShell window to install PawnIO (via `winget`) and/or download
     /// official signed modules (`AMDFamily17.bin`, `IntelMSR.bin`, `LpcIO.bin`) into
     /// `%ProgramFiles%\PawnIO\modules`. Uses a static script with zero interpolated input.
@@ -882,7 +1112,7 @@ mod imp {
             ""
         };
         let script = format!(
-            "try{{$ErrorActionPreference='Stop';$pd=Join-Path $env:ProgramFiles 'PawnIO';$md=Join-Path $pd 'modules';{driver_step}if(!(Test-Path (Join-Path $pd 'PawnIOLib.dll'))){{Write-Host 'PawnIO driver is not installed yet.';Start-Process 'https://pawnio.eu';Read-Host 'Press Enter to close';exit 1}};Write-Host 'Downloading signed PawnIO modules...';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$rel=Invoke-RestMethod -Uri 'https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest' -Headers @{{'User-Agent'='DeepRust'}};$asset=$rel.assets|Where-Object{{$_.name -like '*.zip'}}|Select-Object -First 1;if(!$asset -or $asset.browser_download_url -notmatch '^https://github\\.com/namazso/PawnIO\\.Modules/releases/download/'){{throw 'Unexpected release URL'}};$tmp=Join-Path $env:TEMP 'deeprust-pawnio-modules.zip';try{{Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmp -UseBasicParsing;New-Item -ItemType Directory -Force -Path $md|Out-Null;Add-Type -AssemblyName System.IO.Compression.FileSystem;$zip=[IO.Compression.ZipFile]::OpenRead($tmp);try{{$allow=@('AMDFamily17.bin','IntelMSR.bin','LpcIO.bin');foreach($e in $zip.Entries){{if($allow -contains $e.Name -and $e.Length -gt 0 -and $e.Length -le 1048576){{$dst=Join-Path $md $e.Name;$s=$e.Open();try{{$fs=[IO.File]::Create($dst);try{{$s.CopyTo($fs)}}finally{{$fs.Dispose()}}}}finally{{$s.Dispose()}};Write-Host ('Installed ' + $e.Name)}}}}}}finally{{$zip.Dispose()}}}}finally{{Remove-Item $tmp -Force -ErrorAction SilentlyContinue}};Write-Host 'Done!';Start-Sleep -Seconds 2}}catch{{Write-Host $_ -ForegroundColor Red;Read-Host 'Press Enter to close';exit 1}}"
+            "try{{$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$pd=Join-Path $env:ProgramFiles 'PawnIO';$md=Join-Path $pd 'modules';{driver_step}if(!(Test-Path (Join-Path $pd 'PawnIOLib.dll'))){{Write-Host 'PawnIO driver is not installed yet.';Start-Process 'https://pawnio.eu';Read-Host 'Press Enter to close';exit 1}};Write-Host 'Downloading signed PawnIO modules...';[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;$rel=Invoke-RestMethod -Uri 'https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest' -Headers @{{'User-Agent'='DeepRust'}};$asset=$rel.assets|Where-Object{{$_.name -like '*.zip'}}|Select-Object -First 1;if(!$asset -or $asset.browser_download_url -notmatch '^https://github\\.com/namazso/PawnIO\\.Modules/releases/download/[^/\\\\?#%@]+/[^/\\\\?#%@]+$' -or $asset.browser_download_url -match '\\.\\.'){{throw 'Unexpected release URL'}};$tmp=Join-Path $env:TEMP ('deeprust-pawnio-' + [IO.Path]::GetRandomFileName() + '.zip');try{{Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmp -Headers @{{'User-Agent'='DeepRust'}} -UseBasicParsing;$fi=Get-Item -LiteralPath $tmp;if($fi.Length -le 0 -or $fi.Length -gt 16777216){{throw 'Archive size out of bounds'}};$shaName=$asset.name+'.sha256';$shaAsset=$rel.assets|Where-Object{{$_.name -eq $shaName}}|Select-Object -First 1;if($shaAsset){{if($shaAsset.browser_download_url -notmatch '^https://github\\.com/namazso/PawnIO\\.Modules/releases/download/[^/\\\\?#%@]+/[^/\\\\?#%@]+$' -or $shaAsset.browser_download_url -match '\\.\\.'){{throw 'Unexpected checksum URL'}};$shaTmp=Join-Path $env:TEMP ('deeprust-pawnio-' + [IO.Path]::GetRandomFileName() + '.sha256');try{{Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaTmp -Headers @{{'User-Agent'='DeepRust'}} -UseBasicParsing;$shaTxt=Get-Content -LiteralPath $shaTmp -Raw;if($shaTxt -match '(?m)^\\s*([0-9a-fA-F]{{64}})(?:\\s|$)'){{$exp=$Matches[1].ToLowerInvariant();$act=(Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant();if($act -ne $exp){{throw 'SHA-256 mismatch'}}}}else{{throw 'Invalid SHA-256 file'}}}}finally{{Remove-Item -LiteralPath $shaTmp -Force -ErrorAction SilentlyContinue}}}};New-Item -ItemType Directory -Force -Path $md|Out-Null;Add-Type -AssemblyName System.IO.Compression.FileSystem;$zip=[IO.Compression.ZipFile]::OpenRead($tmp);try{{$allow=@('AMDFamily17.bin','IntelMSR.bin','LpcIO.bin');$seen=@{{}};foreach($e in $zip.Entries){{$segs=$e.FullName -split '[/\\\\]';if($segs -contains '..'){{throw 'Archive entry contains path traversal'}};if($allow -contains $e.Name){{if($seen.ContainsKey($e.Name)){{throw ('Duplicate archive entry: ' + $e.Name)}};$seen[$e.Name]=$true;if($e.Length -le 0 -or $e.Length -gt 1048576){{throw ('Archive entry size out of bounds: ' + $e.Name)}};$dst=Join-Path $md $e.Name;$s=$e.Open();try{{$fs=[IO.File]::Create($dst);try{{$s.CopyTo($fs)}}finally{{$fs.Dispose()}}}}finally{{$s.Dispose()}};Write-Host ('Installed ' + $e.Name)}}}}}}finally{{$zip.Dispose()}}}}finally{{Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue}};Write-Host 'Done!';Start-Sleep -Seconds 2}}catch{{Write-Host $_ -ForegroundColor Red;Read-Host 'Press Enter to close';exit 1}}"
         );
         let args = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{script}\"");
         let op = wide_z("runas");
@@ -1128,7 +1358,7 @@ mod imp {
     use winit::event_loop::EventLoopProxy;
 
     #[cfg(target_os = "linux")]
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     #[cfg(target_os = "linux")]
     use std::os::linux::net::SocketAddrExt;
     #[cfg(target_os = "linux")]
@@ -1136,26 +1366,55 @@ mod imp {
     #[cfg(target_os = "linux")]
     use std::sync::Mutex;
 
+    #[cfg(target_os = "linux")]
+    pub struct TrayHandle {
+        proxy: EventLoopProxy<TrayEvent>,
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub struct TrayHandle;
 
     impl TrayHandle {
-        pub fn start(proxy: EventLoopProxy<TrayEvent>, _hotkeys_enabled: bool) -> Option<Self> {
+        pub fn start(
+            proxy: EventLoopProxy<TrayEvent>,
+            _hotkeys_enabled: bool,
+            show_tray_icon: bool,
+        ) -> Option<Self> {
             #[cfg(target_os = "linux")]
             {
-                if linux_tray::start(proxy) {
-                    Some(Self)
+                if std::env::var_os("DEEPRUST_DISABLE_TRAY").is_some() {
+                    return None;
+                }
+                if !show_tray_icon {
+                    return Some(Self { proxy });
+                }
+                if linux_tray::start(proxy.clone()) {
+                    Some(Self { proxy })
                 } else {
                     None
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = proxy;
+                let _ = (proxy, show_tray_icon);
                 None
             }
         }
 
         pub fn set_hotkeys_enabled(&self, _enabled: bool) {}
+
+        pub fn set_icon_visible(&self, visible: bool) {
+            #[cfg(target_os = "linux")]
+            {
+                if visible {
+                    let _ = linux_tray::start(self.proxy.clone());
+                } else {
+                    linux_tray::shutdown();
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = visible;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1266,6 +1525,9 @@ mod imp {
                     item(self.labels.toggle_auto, TrayEvent::ToggleAuto),
                     item(self.labels.toggle_power, TrayEvent::TogglePower),
                     MenuItem::Separator,
+                    item(self.labels.rgb_toggle, TrayEvent::ToggleRgb),
+                    item(self.labels.rgb_next_scene, TrayEvent::CycleRgbScene),
+                    MenuItem::Separator,
                     item(self.labels.quit, TrayEvent::Quit),
                 ]
             }
@@ -1274,6 +1536,9 @@ mod imp {
         pub fn start(proxy: EventLoopProxy<TrayEvent>) -> bool {
             if std::env::var_os("DEEPRUST_DISABLE_TRAY").is_some() {
                 return false;
+            }
+            if TRAY_HANDLE.lock().ok().is_some_and(|g| g.is_some()) {
+                return true;
             }
             let tray = DeepRustTray {
                 proxy,
@@ -1357,6 +1622,24 @@ mod imp {
             || try_clipboard_cmd("xsel", &["--clipboard", "--input"], text)
     }
 
+    pub fn read_from_clipboard() -> Option<String> {
+        for (cmd, args) in [
+            ("wl-paste", &["-n"][..]),
+            ("xclip", &["-selection", "clipboard", "-o"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            if let Ok(out) = Command::new(cmd).args(args).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn open_path_in_os(path: &Path) -> bool {
         let Ok(mut child) = Command::new("xdg-open")
             .arg(path)
@@ -1377,7 +1660,7 @@ mod imp {
 
     pub enum SingleInstance {
         Acquired(SingleInstanceGuard),
-        #[allow(dead_code)]
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         AlreadyRunning,
     }
 
@@ -1439,6 +1722,7 @@ mod imp {
         #[cfg(target_os = "linux")]
         if let Some(addr) = instance_addr() {
             if let Ok(mut stream) = UnixStream::connect_addr(&addr) {
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
                 let _ = stream.write_all(b"SHOW\n");
             }
         }
@@ -1461,8 +1745,10 @@ mod imp {
                     let Ok(stream) = stream else {
                         continue;
                     };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
                     let mut line = String::new();
-                    if BufReader::new(stream).read_line(&mut line).is_ok() && line.trim() == "SHOW"
+                    if BufReader::new(stream.take(64)).read_line(&mut line).is_ok()
+                        && line.trim() == "SHOW"
                     {
                         let _ = proxy.send_event(TrayEvent::Show);
                     }
@@ -1631,13 +1917,52 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod term {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_termination_signal(_sig: i32) {
+        TERMINATION_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install_termination_handler() {
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            let handler = handle_termination_signal as *const () as usize;
+            let _ = signal(SIGINT, handler);
+            let _ = signal(SIGTERM, handler);
+        }
+    }
+
+    pub fn termination_requested() -> bool {
+        TERMINATION_REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod term {
+    pub fn install_termination_handler() {}
+
+    pub fn termination_requested() -> bool {
+        false
+    }
+}
+
 pub use imp::{
     acquire_single_instance, apply_priority, copy_to_clipboard, is_autostart_enabled,
-    notify_existing_instance, open_path_in_os, refresh_autostart_entry, set_autostart,
-    start_instance_listener, system_prefers_dark, update_tray_labels, SingleInstance,
-    SingleInstanceGuard, TrayHandle,
+    notify_existing_instance, open_path_in_os, read_from_clipboard, refresh_autostart_entry,
+    set_autostart, start_instance_listener, system_prefers_dark, update_tray_labels,
+    SingleInstance, SingleInstanceGuard, TrayHandle,
 };
 #[cfg(target_os = "windows")]
 pub use imp::{
-    install_pawnio_elevated, is_elevated, launch_migrate_pawnio_elevated, relaunch_elevated,
+    install_pawnio_elevated, is_elevated, launch_migrate_pawnio_elevated, powershell_path,
+    relaunch_elevated, run_powershell_elevated,
 };
+pub use term::{install_termination_handler, termination_requested};

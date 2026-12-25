@@ -5,6 +5,7 @@
 
 use crate::i18n::Strings;
 use crate::render::{Canvas, Rect, TextRenderer, VectorIcon};
+use crate::updater::UpdateStatus;
 use crate::{fill_rect, truncate_to_width, Action, ConnectionMode, HitMap, Page, Palette};
 use deeprust_core::config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
 use deeprust_core::fan_control::{
@@ -12,6 +13,10 @@ use deeprust_core::fan_control::{
     FanControllerStatus, FanPreset, PawnIoSetupState,
 };
 use deeprust_core::protocol::convert_temp;
+use deeprust_core::rgb::{
+    format_hex_color, render_led_frame, RgbConfig, RgbMode, RgbSceneId, RgbStatus, RgbTempSource,
+    CHANNEL_ALL, COLOR_PRESETS, DEEPCOOL_BRAND_RGB, MAX_CONFIG_LEDS,
+};
 use deeprust_core::sysinfo::SystemSpecs;
 use deeprust_core::telemetry::TelemetrySnapshot;
 use deeprust_core::{DeviceInfo, ProtocolFamily};
@@ -19,8 +24,8 @@ use deeprust_core::{DeviceInfo, ProtocolFamily};
 // Full window logical geometry (matching docs/DESIGN.md & DeepCool 1.2.18 layout).
 pub const BASE_W: i32 = 1060;
 pub const BASE_H: i32 = 700;
-pub const FULL_MIN_W: f64 = 860.0;
-pub const FULL_MIN_H: f64 = 580.0;
+pub const FULL_MIN_W: f64 = 640.0;
+pub const FULL_MIN_H: f64 = 420.0;
 
 pub const COMPACT_W: i32 = 340;
 pub const COMPACT_H: i32 = 460;
@@ -63,6 +68,18 @@ pub struct ViewContext<'a> {
     pub fan_cfg: &'a FanControlConfig,
     pub fan_states: &'a [FanChannelState],
     pub fan_status: &'a FanControllerStatus,
+    pub rgb_cfg: &'a RgbConfig,
+    pub rgb_status: &'a RgbStatus,
+    pub rgb_phase: f32,
+    pub rgb_edit_secondary: bool,
+    pub rgb_editing_hex: bool,
+    pub rgb_hex_buf: &'a str,
+    pub rgb_selected_stop: usize,
+    pub rgb_saved_mcu_flash: bool,
+    pub rgb_advanced_tab: bool,
+    pub rgb_hue: f32,
+    pub rgb_sat: f32,
+    pub rgb_val: f32,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub pawnio_setup: &'a PawnIoSetupState,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -87,6 +104,7 @@ pub struct ViewContext<'a> {
     pub show_hex: bool,
     pub saved_flash: bool,
     pub copied_flash: bool,
+    pub update_status: &'a UpdateStatus,
     pub tx_summary: &'a str,
     pub log_tail: &'a str,
     pub discovered_fans: &'a [(String, String)],
@@ -3150,7 +3168,7 @@ pub fn render_settings(
         SETTINGS_VP_RECT.w,
         SETTINGS_VP_RECT.h,
     );
-    let total_content_h = 776;
+    let total_content_h = 814;
     scrolls.settings_max = (total_content_h - SETTINGS_VP_RECT.h).max(0) as f32;
     let scroll = ctx.settings_scroll.clamp(0.0, scrolls.settings_max);
     let base_y = SETTINGS_VP_RECT.y + 10 - scroll.round() as i32;
@@ -3181,7 +3199,7 @@ pub fn render_settings(
             sf,
             Some(vp),
         );
-        let auto_lbl = truncate_to_width(text, s.set_autostart_label, sf(380.0), sf(12.5));
+        let auto_lbl = truncate_to_width(text, s.set_autostart_label, sf(302.0), sf(12.5));
         text.draw(
             fb,
             (ctx.ox + si(176)) as f32,
@@ -3196,7 +3214,25 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(640, y1 + 23, 130, 30),
+            r(496, y1 + 23, 152, 30),
+            &format!(
+                "{}: {}",
+                s.sys_tray_icon,
+                if ctx.cfg.show_tray_icon { s.on } else { s.off }
+            ),
+            ctx.cfg.show_tray_icon,
+            Action::ToggleTrayIcon,
+            p,
+            sf,
+            Some(vp),
+        );
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(660, y1 + 23, 152, 30),
             &format!(
                 "{}: {}",
                 s.sys_tray,
@@ -3214,7 +3250,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(782, y1 + 23, 180, 30),
+            r(824, y1 + 23, 164, 30),
             &format!(
                 "{}: {}",
                 s.sys_prio,
@@ -3546,9 +3582,9 @@ pub fn render_settings(
         fill_rect(fb, r(120, y5 + 106, 868, 1), p.card_border);
     }
 
-    // 6. About & Diagnostics (heading + version + ALL 5 buttons fit cleanly above fold!)
+    // 6. About & Diagnostics (heading + version + auto-update + ALL 5 buttons fit cleanly above fold!)
     let y6 = base_y + 412;
-    if vis(y6, 320) {
+    if vis(y6, 390) {
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
@@ -3558,6 +3594,7 @@ pub fn render_settings(
             p.text,
         );
         let ver_str = format!("{} : {}", s.set_version, env!("CARGO_PKG_VERSION"));
+        let ver_w = text.measure(&ver_str, sf(12.0));
         text.draw(
             fb,
             (ctx.ox + si(120)) as f32,
@@ -3566,13 +3603,116 @@ pub fn render_settings(
             sf(12.0),
             p.text_muted,
         );
+        let upd_badge = match ctx.update_status {
+            UpdateStatus::Idle => None,
+            UpdateStatus::Checking => Some((s.upd_checking.to_string(), p.text_dim)),
+            UpdateStatus::UpToDate => Some((s.upd_up_to_date.to_string(), p.green)),
+            UpdateStatus::Downloading { version } => {
+                Some((format!("{} v{version}", s.upd_downloading), p.accent))
+            }
+            UpdateStatus::Ready(st) => {
+                Some((format!("{} — v{}", s.upd_ready, st.version), p.green))
+            }
+            UpdateStatus::AvailableManual { version, .. } => {
+                Some((format!("{} — v{version}", s.upd_available), p.amber))
+            }
+            UpdateStatus::Error(_) => Some((s.upd_error.to_string(), p.amber)),
+        };
+        if let Some((msg, col)) = upd_badge {
+            let disp = truncate_to_width(text, &format!("•  {msg}"), sf(620.0), sf(11.5));
+            text.draw(
+                fb,
+                (ctx.ox + si(120)) as f32 + ver_w + sf(14.0),
+                (ctx.oy + si(y6 + 24)) as f32,
+                &disp,
+                sf(11.5),
+                col,
+            );
+        }
+
+        // Auto-update toggle row + Check / Update & Restart button
+        draw_switch(
+            hits,
+            ctx.hovered,
+            fb,
+            r(120, y6 + 48, 44, 24),
+            ctx.cfg.auto_update,
+            Action::ToggleAutoUpdate,
+            p,
+            sf,
+            Some(vp),
+        );
+        let upd_lbl = truncate_to_width(text, s.set_auto_update_label, sf(580.0), sf(12.5));
+        text.draw(
+            fb,
+            (ctx.ox + si(176)) as f32,
+            (ctx.oy + si(y6 + 51)) as f32,
+            &upd_lbl,
+            sf(12.5),
+            p.text_dim,
+        );
+        match ctx.update_status {
+            UpdateStatus::Ready(st) => {
+                draw_chip_action(
+                    text,
+                    hits,
+                    ctx.hovered,
+                    fb,
+                    r(776, y6 + 45, 212, 30),
+                    &format!("{} (v{})", s.btn_update_now, st.version),
+                    true,
+                    Action::ApplyUpdate,
+                    p,
+                    sf,
+                    Some(vp),
+                );
+            }
+            UpdateStatus::AvailableManual { .. } => {
+                draw_outline_btn(
+                    text,
+                    hits,
+                    ctx.hovered,
+                    fb,
+                    r(776, y6 + 45, 212, 30),
+                    s.btn_open_release,
+                    p.amber,
+                    false,
+                    Action::OpenUpdateUrl,
+                    p,
+                    sf,
+                    Some(vp),
+                );
+            }
+            _ => {
+                let busy_lbl = match ctx.update_status {
+                    UpdateStatus::Checking => s.upd_checking,
+                    UpdateStatus::Downloading { .. } => s.upd_downloading,
+                    _ => s.btn_check_updates,
+                };
+                draw_outline_btn(
+                    text,
+                    hits,
+                    ctx.hovered,
+                    fb,
+                    r(776, y6 + 45, 212, 30),
+                    busy_lbl,
+                    p.card_border,
+                    false,
+                    Action::CheckUpdates,
+                    p,
+                    sf,
+                    Some(vp),
+                );
+            }
+        }
+
         // Screen 7-style outline buttons
         draw_outline_btn(
             text,
             hits,
             ctx.hovered,
             fb,
-            r(120, y6 + 50, 178, 34),
+            r(120, y6 + 88, 178, 34),
             s.set_github,
             p.accent,
             false,
@@ -3586,7 +3726,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(310, y6 + 50, 136, 34),
+            r(310, y6 + 88, 136, 34),
             if ctx.copied_flash {
                 s.btn_copied
             } else {
@@ -3604,7 +3744,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(458, y6 + 50, 136, 34),
+            r(458, y6 + 88, 136, 34),
             s.btn_open_log,
             p.accent,
             false,
@@ -3618,7 +3758,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(606, y6 + 50, 136, 34),
+            r(606, y6 + 88, 136, 34),
             s.btn_packet_hex,
             if ctx.show_hex {
                 p.accent_bright
@@ -3636,7 +3776,7 @@ pub fn render_settings(
             hits,
             ctx.hovered,
             fb,
-            r(754, y6 + 50, 118, 34),
+            r(754, y6 + 88, 118, 34),
             if ctx.demo_mode {
                 s.mode_demo
             } else {
@@ -3683,7 +3823,7 @@ pub fn render_settings(
             (s.row_log_path, ctx.log_path_str.to_string()),
         ];
         for (i, (k, v)) in meta.iter().enumerate() {
-            let my = y6 + 132 + (i as i32) * 20;
+            let my = y6 + 170 + (i as i32) * 20;
             let kd = truncate_to_width(text, k, sf(120.0), sf(11.0));
             text.draw(
                 fb,
@@ -3705,7 +3845,7 @@ pub fn render_settings(
         }
 
         // Recessed TX packet hex & log tail box
-        let box_y = y6 + 240;
+        let box_y = y6 + 278;
         fb.fill_rounded_rect(
             r(120, box_y, 868, 108),
             sf(8.0),
@@ -3825,6 +3965,1680 @@ fn draw_stepper(
     );
 }
 
+// ---------------------------------------------------------------------------
+// Screen 8 — Fan / ARGB Lighting Control
+// ---------------------------------------------------------------------------
+
+// Shared logical RGB geometry (rendering == hit/drag math).
+// Basic tab — Photoshop-style SV square + Hue bar + inline R/G/B + Brightness/Speed.
+pub const RGB_SV_RECT: Rect = Rect::new(450, 174, 212, 196);
+pub const RGB_HUE_RECT: Rect = Rect::new(674, 174, 22, 196);
+
+pub const RGB_COLOR_SLIDER_X0: i32 = 738;
+pub const RGB_COLOR_SLIDER_X1: i32 = 964;
+pub const RGB_SLIDER_R_Y: i32 = 240;
+pub const RGB_SLIDER_G_Y: i32 = 266;
+pub const RGB_SLIDER_B_Y: i32 = 292;
+
+pub const RGB_BR_SLIDER_X0: i32 = 104;
+pub const RGB_BR_SLIDER_X1: i32 = 394;
+pub const RGB_BR_SLIDER_Y: i32 = 578;
+pub const RGB_SP_SLIDER_X0: i32 = 104;
+pub const RGB_SP_SLIDER_X1: i32 = 258;
+pub const RGB_SP_SLIDER_Y: i32 = 626;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RgbSlider {
+    SvSquare,
+    HueBar,
+    Red,
+    Green,
+    Blue,
+    Brightness,
+    Speed,
+}
+
+pub fn rgb_color_editable(eff_mode: RgbMode, edit_secondary: bool) -> bool {
+    if eff_mode == RgbMode::TempReactive {
+        true
+    } else if edit_secondary {
+        eff_mode.uses_secondary_color()
+    } else {
+        eff_mode.uses_primary_color()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_rgb_slider(
+    px: f32,
+    py: f32,
+    ox: i32,
+    oy: i32,
+    scale: f32,
+    advanced_tab: bool,
+    uses_color: bool,
+    uses_brightness: bool,
+    uses_speed: bool,
+) -> Option<RgbSlider> {
+    if advanced_tab {
+        return None;
+    }
+    let s = scale.max(0.1);
+    let lx = (px - ox as f32) / s;
+    let ly = (py - oy as f32) / s;
+
+    if uses_color {
+        // 2D SV square (slight margin for easy edge dragging)
+        if lx >= (RGB_SV_RECT.x - 4) as f32
+            && lx <= (RGB_SV_RECT.x + RGB_SV_RECT.w + 4) as f32
+            && ly >= (RGB_SV_RECT.y - 4) as f32
+            && ly <= (RGB_SV_RECT.y + RGB_SV_RECT.h + 4) as f32
+        {
+            return Some(RgbSlider::SvSquare);
+        }
+        // Vertical Hue bar
+        if lx >= (RGB_HUE_RECT.x - 6) as f32
+            && lx <= (RGB_HUE_RECT.x + RGB_HUE_RECT.w + 6) as f32
+            && ly >= (RGB_HUE_RECT.y - 4) as f32
+            && ly <= (RGB_HUE_RECT.y + RGB_HUE_RECT.h + 4) as f32
+        {
+            return Some(RgbSlider::HueBar);
+        }
+        // Compact RGB sliders inside picker card
+        if lx >= (RGB_COLOR_SLIDER_X0 - 8) as f32 && lx <= (RGB_COLOR_SLIDER_X1 + 8) as f32 {
+            if (ly - RGB_SLIDER_R_Y as f32).abs() <= 11.0 {
+                return Some(RgbSlider::Red);
+            }
+            if (ly - RGB_SLIDER_G_Y as f32).abs() <= 11.0 {
+                return Some(RgbSlider::Green);
+            }
+            if (ly - RGB_SLIDER_B_Y as f32).abs() <= 11.0 {
+                return Some(RgbSlider::Blue);
+            }
+        }
+    }
+    // Left column Brightness & Speed sliders
+    if uses_brightness
+        && lx >= (RGB_BR_SLIDER_X0 - 8) as f32
+        && lx <= (RGB_BR_SLIDER_X1 + 8) as f32
+        && (ly - RGB_BR_SLIDER_Y as f32).abs() <= 14.0
+    {
+        return Some(RgbSlider::Brightness);
+    }
+    if uses_speed
+        && lx >= (RGB_SP_SLIDER_X0 - 8) as f32
+        && lx <= (RGB_SP_SLIDER_X1 + 8) as f32
+        && (ly - RGB_SP_SLIDER_Y as f32).abs() <= 14.0
+    {
+        return Some(RgbSlider::Speed);
+    }
+    None
+}
+
+pub fn screen_x_to_rgb_frac(px: f32, ox: i32, scale: f32, x0: i32, x1: i32) -> f32 {
+    let s = scale.max(0.1);
+    let lx = (px - ox as f32) / s;
+    ((lx - x0 as f32) / (x1 - x0).max(1) as f32).clamp(0.0, 1.0)
+}
+
+pub fn screen_to_sv(px: f32, py: f32, ox: i32, oy: i32, scale: f32) -> (f32, f32) {
+    let s = scale.max(0.1);
+    let lx = (px - ox as f32) / s;
+    let ly = (py - oy as f32) / s;
+    let sat = ((lx - RGB_SV_RECT.x as f32) / RGB_SV_RECT.w.max(1) as f32).clamp(0.0, 1.0);
+    let val = (1.0 - (ly - RGB_SV_RECT.y as f32) / RGB_SV_RECT.h.max(1) as f32).clamp(0.0, 1.0);
+    (sat, val)
+}
+
+pub fn screen_to_hue(py: f32, oy: i32, scale: f32) -> f32 {
+    let s = scale.max(0.1);
+    let ly = (py - oy as f32) / s;
+    let frac = ((ly - RGB_HUE_RECT.y as f32) / RGB_HUE_RECT.h.max(1) as f32).clamp(0.0, 1.0);
+    frac * 359.9
+}
+
+pub fn rgb_mode_label(mode: RgbMode, s: &Strings) -> &'static str {
+    match mode {
+        RgbMode::Static => s.rgb_mode_static,
+        RgbMode::Breathing => s.rgb_mode_breathing,
+        RgbMode::RainbowWave => s.rgb_mode_rainbow,
+        RgbMode::ColorCycle => s.rgb_mode_cycle,
+        RgbMode::Comet => s.rgb_mode_comet,
+        RgbMode::DualGradient => s.rgb_mode_gradient,
+        RgbMode::Pulse => s.rgb_mode_pulse,
+        RgbMode::TempReactive => s.rgb_mode_temp,
+        RgbMode::HwBreathing => s.rgb_mode_hw_breathing,
+        RgbMode::HwFlashing => s.rgb_mode_hw_flashing,
+        RgbMode::HwColorCycle => s.rgb_mode_hw_cycle,
+        RgbMode::HwRainbow => s.rgb_mode_hw_rainbow,
+        RgbMode::HwChaseFade => s.rgb_mode_hw_chase,
+        RgbMode::Off => s.rgb_mode_off,
+    }
+}
+
+pub fn rgb_scene_label(scene: RgbSceneId, s: &Strings) -> &'static str {
+    match scene {
+        RgbSceneId::Work => s.rgb_scene_work,
+        RgbSceneId::Game => s.rgb_scene_game,
+        RgbSceneId::Night => s.rgb_scene_night,
+    }
+}
+
+#[inline]
+fn pack_rgb(c: [u8; 3]) -> u32 {
+    ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32)
+}
+
+/// Fast zero-alloc Photoshop-style 2D Saturation/Value gradient square for `hue` (`0..360`).
+fn draw_sv_square(
+    fb: &mut Canvas<'_>,
+    rect: Rect,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    p: &Palette,
+    sf: &impl Fn(f32) -> f32,
+) {
+    let x0 = rect.x.max(0);
+    let y0 = rect.y.max(0);
+    let x1 = (rect.x + rect.w).min(fb.width as i32);
+    let y1 = (rect.y + rect.h).min(fb.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let pure = deeprust_core::rgb::hsv_to_rgb(hue, 1.0, 1.0);
+    let pr = pure[0] as f32;
+    let pg = pure[1] as f32;
+    let pb = pure[2] as f32;
+    let rw = rect.w.max(1) as f32;
+    let rh = rect.h.max(1) as f32;
+
+    for y in y0..y1 {
+        let v = (1.0 - (y - rect.y) as f32 / rh).clamp(0.0, 1.0);
+        let row = (y as usize) * fb.width;
+        for x in x0..x1 {
+            let s = ((x - rect.x) as f32 / rw).clamp(0.0, 1.0);
+            let r = ((255.0 + (pr - 255.0) * s) * v).round().clamp(0.0, 255.0) as u32;
+            let g = ((255.0 + (pg - 255.0) * s) * v).round().clamp(0.0, 255.0) as u32;
+            let b = ((255.0 + (pb - 255.0) * s) * v).round().clamp(0.0, 255.0) as u32;
+            fb.pixels[row + x as usize] = (r << 16) | (g << 8) | b;
+        }
+    }
+    fb.stroke_rounded_rect(rect, sf(4.0), sf(1.2).max(1.0), p.card_border);
+
+    // Crosshair handle showing current (S, V)
+    let hx = rect.x as f32 + sat.clamp(0.0, 1.0) * rect.w as f32;
+    let hy = rect.y as f32 + (1.0 - val.clamp(0.0, 1.0)) * rect.h as f32;
+    let hr = sf(6.5).max(4.5);
+    fb.stroke_circle(hx, hy, hr + sf(1.2), sf(1.8).max(1.3), 0x161311);
+    fb.stroke_circle(hx, hy, hr, sf(1.8).max(1.3), 0xFBF7F4);
+}
+
+/// Fast zero-alloc vertical rainbow Hue bar (`0..360°`).
+fn draw_hue_bar(fb: &mut Canvas<'_>, rect: Rect, hue: f32, p: &Palette, sf: &impl Fn(f32) -> f32) {
+    let x0 = rect.x.max(0) as usize;
+    let y0 = rect.y.max(0);
+    let x1 = (rect.x + rect.w).min(fb.width as i32).max(0) as usize;
+    let y1 = (rect.y + rect.h).min(fb.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rh = rect.h.max(1) as f32;
+    for y in y0..y1 {
+        let h = ((y - rect.y) as f32 / rh * 359.9).clamp(0.0, 359.9);
+        let col = pack_rgb(deeprust_core::rgb::hsv_to_rgb(h, 1.0, 1.0));
+        let row = (y as usize) * fb.width;
+        fb.pixels[row + x0..row + x1].fill(col);
+    }
+    fb.stroke_rounded_rect(rect, sf(4.0), sf(1.2).max(1.0), p.card_border);
+
+    // Crisp horizontal indicator pill
+    let hy = rect.y as f32 + (hue.rem_euclid(360.0) / 360.0) * rect.h as f32;
+    let ind = Rect::new(
+        rect.x - sf(3.0).round() as i32,
+        (hy - sf(2.5)).round() as i32,
+        rect.w + sf(6.0).round() as i32,
+        sf(5.0).round().max(4.0) as i32,
+    );
+    fb.fill_rounded_rect(ind, sf(2.0), 0xFBF7F4, Some(0x161311));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rgb_slider(
+    fb: &mut Canvas<'_>,
+    ox: i32,
+    oy: i32,
+    si: &impl Fn(i32) -> i32,
+    sf: &impl Fn(f32) -> f32,
+    x0: i32,
+    x1: i32,
+    cy: i32,
+    frac: f32,
+    fill_col: u32,
+    enabled: bool,
+    p: &Palette,
+) {
+    let f = frac.clamp(0.0, 1.0);
+    let tx0 = ox + si(x0);
+    let tx1 = ox + si(x1);
+    let tw = (tx1 - tx0).max(8);
+    let th = si(6).max(4);
+    let ty = oy + si(cy) - th / 2;
+    fb.fill_rounded_rect(
+        Rect::new(tx0, ty, tw, th),
+        th as f32 * 0.5,
+        p.panel_track,
+        None,
+    );
+    let fw = ((tw as f32) * f).round() as i32;
+    if fw > 0 {
+        let col = if enabled { fill_col } else { p.card_border };
+        fb.fill_rounded_rect(
+            Rect::new(tx0, ty, fw.min(tw), th),
+            th as f32 * 0.5,
+            col,
+            None,
+        );
+    }
+    let kx = tx0 as f32 + (tw as f32) * f;
+    let ky = (oy + si(cy)) as f32;
+    let kr = sf(6.5).max(4.2);
+    let knob_col = if enabled { p.on_accent } else { p.text_muted };
+    let border_col = if enabled { fill_col } else { p.card_border };
+    fb.fill_circle(kx, ky, kr, border_col);
+    fb.fill_circle(kx, ky, (kr - sf(1.7)).max(2.0), knob_col);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_rgb(
+    text: &mut TextRenderer,
+    hits: &mut HitMap,
+    fb: &mut Canvas<'_>,
+    ctx: &ViewContext<'_>,
+    p: &Palette,
+    s: &Strings,
+    r: &impl Fn(i32, i32, i32, i32) -> Rect,
+    si: &impl Fn(i32) -> i32,
+    sf: &impl Fn(f32) -> f32,
+) {
+    let cfg = ctx.rgb_cfg;
+    let st = ctx.rgb_status;
+    let eff_mode = cfg.effective_mode();
+    let eff_bright = if st.night_active {
+        cfg.brightness.min(cfg.night_brightness)
+    } else {
+        cfg.brightness
+    };
+
+    // ---- Shared Top Header ----
+    text.draw(
+        fb,
+        (ctx.ox + si(84)) as f32,
+        (ctx.oy + si(68)) as f32,
+        s.rgb_title,
+        sf(19.0),
+        p.text,
+    );
+    let sub_text = if st.connected {
+        if !st.firmware.is_empty() {
+            format!("{}  ·  {}", st.device_name, st.firmware)
+        } else {
+            st.device_name.clone()
+        }
+    } else {
+        s.rgb_no_device.to_string()
+    };
+    let sub_disp = truncate_to_width(text, &sub_text, sf(300.0), sf(11.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(84)) as f32,
+        (ctx.oy + si(96)) as f32,
+        &sub_disp,
+        sf(11.0),
+        if st.connected { p.text_dim } else { p.amber },
+    );
+
+    // Segmented Sub-tab switch: Basic | Advanced
+    let tab_shell = r(392, 74, 240, 34);
+    fb.fill_rounded_rect(tab_shell, sf(8.0), p.panel_bg, Some(p.card_border));
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(396, 78, 114, 26),
+        s.rgb_tab_basic,
+        !ctx.rgb_advanced_tab,
+        Action::RgbSetSubTab(false),
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(514, 78, 114, 26),
+        s.rgb_tab_advanced,
+        ctx.rgb_advanced_tab,
+        Action::RgbSetSubTab(true),
+        p,
+        sf,
+        None,
+    );
+
+    // Status pill (0% CPU MCU / 20 Hz Direct / NIGHT DIM)
+    let is_anim = eff_mode.is_animated() || st.crit_alert_active;
+    let badge_lbl = if st.night_active {
+        s.rgb_night_active
+    } else if is_anim {
+        s.rgb_anim_badge
+    } else {
+        s.rgb_zero_cpu_badge
+    };
+    let badge_col = if st.crit_alert_active {
+        p.red
+    } else if st.night_active {
+        p.accent
+    } else if is_anim {
+        p.amber
+    } else {
+        p.green
+    };
+    let bw_px = (text.measure(badge_lbl, sf(10.0)) + sf(18.0)).round() as i32;
+    let bw_px = bw_px.max(si(82));
+    let bx = (ctx.ox + si(882) - bw_px).max(ctx.ox + si(644));
+    let badge_rect = Rect::new(bx, ctx.oy + si(77), bw_px, si(28));
+    fb.fill_rounded_rect(
+        badge_rect,
+        sf(14.0),
+        mix_rgb(p.card, badge_col, 0.14),
+        Some(mix_rgb(p.card_border, badge_col, 0.45)),
+    );
+    let blw = text.measure(badge_lbl, sf(10.0));
+    text.draw(
+        fb,
+        badge_rect.x as f32 + (badge_rect.w as f32 - blw) * 0.5,
+        badge_rect.y as f32 + (badge_rect.h as f32 - sf(10.0)) * 0.5 - sf(0.5),
+        badge_lbl,
+        sf(10.0),
+        badge_col,
+    );
+
+    // Master Lighting ON/OFF toggle
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(892, 75, 136, 32),
+        if cfg.enabled { s.rgb_on } else { s.rgb_off },
+        cfg.enabled,
+        Action::RgbToggleEnabled,
+        p,
+        sf,
+        None,
+    );
+
+    if ctx.rgb_advanced_tab {
+        render_rgb_advanced(text, hits, fb, ctx, p, s, r, si, sf);
+        return;
+    }
+
+    // =========================================================================
+    // BASIC VIEW — Clean NZXT CAM + Photoshop Color Picker Layout
+    // =========================================================================
+
+    // ---- Left Column Top: Live Fan Ring Preview ----
+    let prev_card = r(84, 128, 330, 292);
+    fb.fill_rounded_rect(prev_card, sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(144)) as f32,
+        s.rgb_preview_label,
+        sf(13.5),
+        p.text,
+    );
+    let mode_lbl = rgb_mode_label(eff_mode, s);
+    let mlw = text.measure(mode_lbl, sf(11.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(394)) as f32 - mlw,
+        (ctx.oy + si(146)) as f32,
+        mode_lbl,
+        sf(11.0),
+        if st.crit_alert_active {
+            p.red
+        } else {
+            p.accent
+        },
+    );
+
+    let bezel = r(104, 174, 290, 226);
+    fb.fill_rounded_rect(bezel, sf(10.0), p.panel_bg, Some(p.panel_border));
+
+    let led_n = cfg.led_count.clamp(1, MAX_CONFIG_LEDS) as usize;
+    let mut led_buf = [[0u8; 3]; MAX_CONFIG_LEDS as usize];
+    let temp_c = match cfg.temp_source {
+        RgbTempSource::Cpu => ctx.snap.cpu_temp_c,
+        RgbTempSource::Gpu => ctx
+            .snap
+            .gpus
+            .get(ctx.selected_gpu_idx)
+            .or_else(|| ctx.snap.gpus.first())
+            .map(|g| g.temp_c)
+            .unwrap_or(ctx.snap.gpu_temp_c),
+    };
+    render_led_frame(
+        cfg,
+        ctx.rgb_phase,
+        temp_c,
+        Some(eff_bright),
+        st.crit_alert_active,
+        &mut led_buf[..led_n],
+    );
+
+    let cx = (ctx.ox + si(249)) as f32;
+    let cy = (ctx.oy + si(287)) as f32;
+    let ring_r = sf(78.0);
+    let ring_t = sf(12.0);
+    let hub_r = sf(34.0);
+
+    fb.draw_arc_ring(
+        cx,
+        cy,
+        ring_r + sf(10.0),
+        sf(1.8),
+        0.0,
+        360.0,
+        p.panel_slot_border,
+    );
+    fb.draw_arc_ring(cx, cy, ring_r, ring_t, 0.0, 360.0, p.panel_slot);
+
+    let seg_sweep = 360.0 / led_n as f32;
+    let gap = if led_n <= 24 { 2.6 } else { 0.8 };
+    for (i, c) in led_buf[..led_n].iter().enumerate() {
+        let start_deg = -90.0 + i as f32 * seg_sweep + gap * 0.5;
+        let sweep = (seg_sweep - gap).max(1.2);
+        let col = if eff_mode == RgbMode::Off {
+            p.panel_track
+        } else {
+            mix_rgb(p.panel_slot, pack_rgb(*c), 0.96)
+        };
+        fb.draw_arc_ring(cx, cy, ring_r, ring_t, start_deg, sweep, col);
+    }
+
+    fb.fill_circle(cx, cy, hub_r, p.panel_slot);
+    fb.stroke_circle(cx, cy, hub_r, sf(1.4).max(1.0), p.panel_border);
+    let disp_temp = convert_temp(temp_c, ctx.cfg.unit).round();
+    let unit_sym = ctx.cfg.unit.symbol();
+    let center_txt = if st.crit_alert_active {
+        format!("{disp_temp:.0}{unit_sym}!")
+    } else if eff_mode == RgbMode::TempReactive && temp_c > 0.0 {
+        format!("{disp_temp:.0}{unit_sym}")
+    } else if eff_mode == RgbMode::Off {
+        s.rgb_mode_off.to_string()
+    } else {
+        format!("{eff_bright}%")
+    };
+    let ctw = text.measure(&center_txt, sf(14.0));
+    text.draw(
+        fb,
+        cx - ctw * 0.5,
+        cy - sf(8.0),
+        &center_txt,
+        sf(14.0),
+        if st.crit_alert_active {
+            p.red
+        } else if eff_mode == RgbMode::Off {
+            p.panel_muted
+        } else {
+            p.panel_text
+        },
+    );
+
+    // ---- Left Column Middle: Quick Scenes ----
+    let sc_card = r(84, 432, 330, 96);
+    fb.fill_rounded_rect(sc_card, sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(448)) as f32,
+        s.rgb_saved,
+        sf(11.0),
+        p.text_muted,
+    );
+    draw_outline_btn(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(304, 444, 90, 24),
+        s.rgb_scene_save,
+        p.text_dim,
+        false,
+        Action::RgbSaveActiveScene,
+        p,
+        sf,
+        None,
+    );
+    let mut sx_sc = 104;
+    for sc_id in RgbSceneId::ALL {
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(sx_sc, 478, 92, 34),
+            rgb_scene_label(sc_id, s),
+            cfg.active_scene == Some(sc_id),
+            Action::RgbApplyScene(sc_id),
+            p,
+            sf,
+            None,
+        );
+        sx_sc += 99;
+    }
+
+    // ---- Left Column Bottom: Brightness, Speed & Direction ----
+    let pm_card = r(84, 540, 330, 116);
+    fb.fill_rounded_rect(pm_card, sf(12.0), p.card, Some(p.card_border));
+
+    let br_on = eff_mode.uses_brightness();
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(554)) as f32,
+        s.rgb_brightness,
+        sf(12.0),
+        if br_on { p.text } else { p.text_muted },
+    );
+    let br_txt = if st.night_active {
+        format!("{eff_bright}% ({}%)", cfg.brightness)
+    } else {
+        format!("{}%", cfg.brightness)
+    };
+    let btw = text.measure(&br_txt, sf(12.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(RGB_BR_SLIDER_X1)) as f32 - btw,
+        (ctx.oy + si(554)) as f32,
+        &br_txt,
+        sf(12.0),
+        if br_on { p.accent } else { p.text_muted },
+    );
+    draw_rgb_slider(
+        fb,
+        ctx.ox,
+        ctx.oy,
+        si,
+        sf,
+        RGB_BR_SLIDER_X0,
+        RGB_BR_SLIDER_X1,
+        RGB_BR_SLIDER_Y,
+        cfg.brightness as f32 / 100.0,
+        p.accent,
+        br_on,
+        p,
+    );
+    hits.push(
+        r(
+            RGB_BR_SLIDER_X0 - 4,
+            RGB_BR_SLIDER_Y - 12,
+            RGB_BR_SLIDER_X1 - RGB_BR_SLIDER_X0 + 8,
+            24,
+        ),
+        Action::RgbHintBrightness,
+    );
+
+    let sp_on = eff_mode.uses_speed();
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(600)) as f32,
+        s.rgb_speed,
+        sf(12.0),
+        if sp_on { p.text } else { p.text_muted },
+    );
+    let sp_txt = if sp_on {
+        format!("{}/10", cfg.speed)
+    } else {
+        "—".to_string()
+    };
+    let stw = text.measure(&sp_txt, sf(12.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(RGB_SP_SLIDER_X1)) as f32 - stw,
+        (ctx.oy + si(600)) as f32,
+        &sp_txt,
+        sf(12.0),
+        if sp_on { p.accent } else { p.text_muted },
+    );
+    draw_rgb_slider(
+        fb,
+        ctx.ox,
+        ctx.oy,
+        si,
+        sf,
+        RGB_SP_SLIDER_X0,
+        RGB_SP_SLIDER_X1,
+        RGB_SP_SLIDER_Y,
+        (cfg.speed.saturating_sub(1)) as f32 / 9.0,
+        p.accent,
+        sp_on,
+        p,
+    );
+    hits.push(
+        r(
+            RGB_SP_SLIDER_X0 - 4,
+            RGB_SP_SLIDER_Y - 12,
+            RGB_SP_SLIDER_X1 - RGB_SP_SLIDER_X0 + 8,
+            24,
+        ),
+        Action::RgbHintSpeed,
+    );
+
+    let dir_on = eff_mode.uses_direction();
+    for (bx, lbl, act, is_active) in [
+        (
+            274,
+            s.rgb_dir_cw,
+            Action::RgbSetReverse(false),
+            !cfg.reverse,
+        ),
+        (336, s.rgb_dir_ccw, Action::RgbSetReverse(true), cfg.reverse),
+    ] {
+        let rect = r(bx, 608, 58, 28);
+        if dir_on {
+            draw_chip_action(
+                text,
+                hits,
+                ctx.hovered,
+                fb,
+                rect,
+                lbl,
+                is_active,
+                act,
+                p,
+                sf,
+                None,
+            );
+        } else {
+            fb.fill_rounded_rect(rect, sf(6.0), p.btn_bg, Some(p.card_border));
+            let fs = sf(11.0);
+            let disp = truncate_to_width(text, lbl, (rect.w as f32 - sf(10.0)).max(6.0), fs);
+            let lw = text.measure(&disp, fs);
+            text.draw(
+                fb,
+                rect.x as f32 + (rect.w as f32 - lw) * 0.5,
+                rect.y as f32 + (rect.h as f32 - fs) * 0.5 - sf(0.5),
+                &disp,
+                fs,
+                p.text_muted,
+            );
+        }
+    }
+
+    // ---- Right Column Top: Photoshop-Style Color Picker Card ----
+    let pick_card = r(430, 128, 598, 292);
+    fb.fill_rounded_rect(pick_card, sf(12.0), p.card, Some(p.card_border));
+
+    let is_temp_mode = eff_mode == RgbMode::TempReactive;
+    let edit_col = if is_temp_mode {
+        cfg.temp_stops[ctx.rgb_selected_stop.min(3)].1
+    } else if ctx.rgb_edit_secondary {
+        cfg.secondary_color
+    } else {
+        cfg.primary_color
+    };
+
+    // Header row inside Color Picker card
+    text.draw(
+        fb,
+        (ctx.ox + si(450)) as f32,
+        (ctx.oy + si(144)) as f32,
+        if is_temp_mode {
+            s.rgb_temp_stops
+        } else {
+            s.rgb_picker_title
+        },
+        sf(13.5),
+        p.text,
+    );
+
+    // DeepCool brand button with calibrated #00D8F5 dot
+    let dc_rect = r(682, 139, 130, 24);
+    let dc_col = pack_rgb(DEEPCOOL_BRAND_RGB);
+    let dc_act = Action::RgbSetPresetColor(DEEPCOOL_BRAND_RGB);
+    let dc_sel = edit_col == DEEPCOOL_BRAND_RGB;
+    let dc_hov = ctx.hovered == Some(dc_act);
+    let dc_fill = if dc_sel {
+        mix_rgb(p.card, dc_col, 0.22)
+    } else if dc_hov {
+        mix_rgb(p.card, dc_col, 0.12)
+    } else {
+        p.btn_bg
+    };
+    fb.fill_rounded_rect(
+        dc_rect,
+        sf(6.0),
+        dc_fill,
+        Some(if dc_sel {
+            dc_col
+        } else {
+            mix_rgb(p.card_border, dc_col, 0.5)
+        }),
+    );
+    fb.fill_rounded_rect(r(688, 144, 14, 14), sf(3.0), dc_col, Some(p.card_border));
+    let dc_disp = truncate_to_width(text, s.rgb_btn_deepcool, sf(98.0), sf(11.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(708)) as f32,
+        (ctx.oy + si(145)) as f32,
+        &dc_disp,
+        sf(11.0),
+        p.text,
+    );
+    hits.push(dc_rect, dc_act);
+
+    // Primary / Secondary color slot toggle
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(820, 139, 90, 24),
+        s.rgb_primary,
+        !ctx.rgb_edit_secondary && !is_temp_mode,
+        Action::RgbSelectColorSlot(false),
+        p,
+        sf,
+        None,
+    );
+    let sec_rect = r(916, 139, 90, 24);
+    if !is_temp_mode && eff_mode.uses_secondary_color() {
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            sec_rect,
+            s.rgb_secondary,
+            ctx.rgb_edit_secondary,
+            Action::RgbSelectColorSlot(true),
+            p,
+            sf,
+            None,
+        );
+    } else {
+        fb.fill_rounded_rect(sec_rect, sf(6.0), p.btn_bg, Some(p.card_border));
+        let fs = sf(11.0);
+        let disp = truncate_to_width(
+            text,
+            s.rgb_secondary,
+            (sec_rect.w as f32 - sf(10.0)).max(6.0),
+            fs,
+        );
+        let lw = text.measure(&disp, fs);
+        text.draw(
+            fb,
+            sec_rect.x as f32 + (sec_rect.w as f32 - lw) * 0.5,
+            sec_rect.y as f32 + (sec_rect.h as f32 - fs) * 0.5 - sf(0.5),
+            &disp,
+            fs,
+            p.text_muted,
+        );
+    }
+
+    // Render 2D SV Square & Vertical Hue Bar (preserving user's dragged Hue even at S=0/V=0!)
+    let (h, sat, val) = (ctx.rgb_hue, ctx.rgb_sat, ctx.rgb_val);
+    draw_sv_square(
+        fb,
+        r(RGB_SV_RECT.x, RGB_SV_RECT.y, RGB_SV_RECT.w, RGB_SV_RECT.h),
+        h,
+        sat,
+        val,
+        p,
+        sf,
+    );
+    draw_hue_bar(
+        fb,
+        r(
+            RGB_HUE_RECT.x,
+            RGB_HUE_RECT.y,
+            RGB_HUE_RECT.w,
+            RGB_HUE_RECT.h,
+        ),
+        h,
+        p,
+        sf,
+    );
+
+    // Right side of Picker: Current swatch + Editable #HEX + Paste + Copy
+    let cur_sw = r(714, 174, 44, 40);
+    fb.fill_rounded_rect(cur_sw, sf(7.0), pack_rgb(edit_col), Some(p.card_border));
+
+    let hex_rect = r(766, 174, 114, 40);
+    let hex_act = Action::RgbStartEditHex;
+    let hex_border = if ctx.rgb_editing_hex {
+        p.accent
+    } else if ctx.hovered == Some(hex_act) {
+        p.text_dim
+    } else {
+        p.card_border
+    };
+    fb.fill_rounded_rect(hex_rect, sf(7.0), p.panel_bg, Some(hex_border));
+    let hex_disp = if ctx.rgb_editing_hex {
+        format!("{}|", ctx.rgb_hex_buf)
+    } else {
+        format_hex_color(edit_col)
+    };
+    text.draw(
+        fb,
+        (ctx.ox + si(778)) as f32,
+        (ctx.oy + si(186)) as f32,
+        &hex_disp,
+        sf(14.0),
+        if ctx.rgb_editing_hex {
+            p.text
+        } else {
+            p.text_dim
+        },
+    );
+    hits.push(hex_rect, hex_act);
+
+    // Paste & Copy HEX buttons
+    draw_outline_btn(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(886, 174, 64, 40),
+        s.rgb_btn_paste,
+        p.accent,
+        false,
+        Action::RgbPasteHex,
+        p,
+        sf,
+        None,
+    );
+    draw_outline_btn(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(954, 174, 54, 40),
+        s.rgb_btn_copy,
+        p.text_dim,
+        false,
+        Action::RgbCopyHex,
+        p,
+        sf,
+        None,
+    );
+
+    // Compact R / G / B sliders
+    let color_enabled = rgb_color_editable(eff_mode, ctx.rgb_edit_secondary);
+    for (lbl, val_u8, cy, bar_col) in [
+        ("R", edit_col[0], RGB_SLIDER_R_Y, 0xD9483B),
+        ("G", edit_col[1], RGB_SLIDER_G_Y, 0x2E9E6E),
+        ("B", edit_col[2], RGB_SLIDER_B_Y, 0x2E7AD9),
+    ] {
+        text.draw(
+            fb,
+            (ctx.ox + si(716)) as f32,
+            (ctx.oy + si(cy - 7)) as f32,
+            lbl,
+            sf(11.5),
+            if color_enabled { p.text } else { p.text_muted },
+        );
+        draw_rgb_slider(
+            fb,
+            ctx.ox,
+            ctx.oy,
+            si,
+            sf,
+            RGB_COLOR_SLIDER_X0,
+            RGB_COLOR_SLIDER_X1,
+            cy,
+            val_u8 as f32 / 255.0,
+            bar_col,
+            color_enabled,
+            p,
+        );
+        text.draw(
+            fb,
+            (ctx.ox + si(976)) as f32,
+            (ctx.oy + si(cy - 7)) as f32,
+            &format!("{val_u8:3}"),
+            sf(11.5),
+            if color_enabled {
+                p.text_dim
+            } else {
+                p.text_muted
+            },
+        );
+    }
+
+    // Quick Presets (all 10 swatches inside right column of picker card)
+    let sw_w = 26;
+    let sw_gap = 3;
+    for (i, (rgb, _)) in COLOR_PRESETS.iter().enumerate() {
+        let sx = 714 + (i as i32) * (sw_w + sw_gap);
+        let srect = r(sx, 316, sw_w, 22);
+        let act = Action::RgbSetPresetColor(*rgb);
+        let is_sel = edit_col == *rgb;
+        fb.fill_rounded_rect(
+            srect,
+            sf(5.0),
+            pack_rgb(*rgb),
+            Some(if is_sel { p.on_accent } else { p.card_border }),
+        );
+        hits.push(srect, act);
+    }
+
+    // Photoshop-style Favorites strip: "+" button + 6 saved slots
+    text.draw(
+        fb,
+        (ctx.ox + si(450)) as f32,
+        (ctx.oy + si(385)) as f32,
+        s.rgb_favorites,
+        sf(11.5),
+        p.text_dim,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(536, 380, 32, 26),
+        "+",
+        false,
+        Action::RgbAddFavorite,
+        p,
+        sf,
+        None,
+    );
+    for (i, &c) in cfg.favorites.iter().enumerate() {
+        let fx = 576 + (i as i32) * 44;
+        let frect = r(fx, 380, 36, 26);
+        let act = Action::RgbApplyFavorite(i);
+        let is_sel = edit_col == c;
+        fb.fill_rounded_rect(
+            frect,
+            sf(6.0),
+            pack_rgb(c),
+            Some(if is_sel { p.accent } else { p.card_border }),
+        );
+        if is_sel {
+            fb.stroke_rounded_rect(
+                Rect::new(frect.x - 2, frect.y - 2, frect.w + 4, frect.h + 4),
+                sf(7.0),
+                sf(1.6),
+                p.accent,
+            );
+        }
+        hits.push(frect, act);
+    }
+    let fav_note = truncate_to_width(text, s.rgb_fav_save_hint, sf(166.0), sf(9.5));
+    let fnw = text.measure(&fav_note, sf(9.5));
+    text.draw(
+        fb,
+        (ctx.ox + si(1008)) as f32 - fnw,
+        (ctx.oy + si(387)) as f32,
+        &fav_note,
+        sf(9.5),
+        p.text_muted,
+    );
+
+    // ---- Right Column Bottom: Lighting Effects (Direct + MCU grouped cleanly!) ----
+    let eff_card = r(430, 432, 598, 224);
+    fb.fill_rounded_rect(eff_card, sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(450)) as f32,
+        (ctx.oy + si(448)) as f32,
+        s.rgb_effects_title,
+        sf(13.5),
+        p.text,
+    );
+
+    const SMART_MODES: [RgbMode; 8] = [
+        RgbMode::Static,
+        RgbMode::Breathing,
+        RgbMode::RainbowWave,
+        RgbMode::ColorCycle,
+        RgbMode::Comet,
+        RgbMode::DualGradient,
+        RgbMode::Pulse,
+        RgbMode::TempReactive,
+    ];
+    for (idx, mode) in SMART_MODES.iter().enumerate() {
+        let col = (idx % 4) as i32;
+        let row = (idx / 4) as i32;
+        let bx = 450 + col * 141;
+        let by = 476 + row * 40;
+        let active = cfg.mode == *mode && cfg.enabled;
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(bx, by, 134, 33),
+            rgb_mode_label(*mode, s),
+            active,
+            Action::RgbSetMode(*mode),
+            p,
+            sf,
+            None,
+        );
+    }
+
+    // Divider + Hardware MCU modes section
+    fill_rect(fb, r(450, 560, 558, 1), p.card_border);
+    let mcu_sec_disp = truncate_to_width(text, s.rgb_mcu_section, sf(558.0), sf(10.5));
+    text.draw(
+        fb,
+        (ctx.ox + si(450)) as f32,
+        (ctx.oy + si(570)) as f32,
+        &mcu_sec_disp,
+        sf(10.5),
+        p.text_muted,
+    );
+
+    const MCU_MODES: [RgbMode; 6] = [
+        RgbMode::HwBreathing,
+        RgbMode::HwFlashing,
+        RgbMode::HwColorCycle,
+        RgbMode::HwRainbow,
+        RgbMode::HwChaseFade,
+        RgbMode::Off,
+    ];
+    for (idx, mode) in MCU_MODES.iter().enumerate() {
+        let bx = 450 + (idx as i32) * 94;
+        let active = cfg.mode == *mode && (cfg.enabled || *mode == RgbMode::Off);
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(bx, 594, 88, 38),
+            rgb_mode_label(*mode, s),
+            active,
+            Action::RgbSetMode(*mode),
+            p,
+            sf,
+            None,
+        );
+    }
+}
+
+// =============================================================================
+// ADVANCED VIEW — All Power-User Controls Clearly Explained
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_rgb_advanced(
+    text: &mut TextRenderer,
+    hits: &mut HitMap,
+    fb: &mut Canvas<'_>,
+    ctx: &ViewContext<'_>,
+    p: &Palette,
+    s: &Strings,
+    r: &impl Fn(i32, i32, i32, i32) -> Rect,
+    si: &impl Fn(i32) -> i32,
+    sf: &impl Fn(f32) -> f32,
+) {
+    let cfg = ctx.rgb_cfg;
+    let st = ctx.rgb_status;
+
+    // ---- Card 1: Header & Controller ----
+    fb.fill_rounded_rect(r(84, 128, 464, 246), sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(146)) as f32,
+        s.rgb_adv_conn_title,
+        sf(14.5),
+        p.text,
+    );
+    let desc1 = truncate_to_width(text, s.rgb_adv_conn_desc, sf(424.0), sf(11.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(172)) as f32,
+        &desc1,
+        sf(11.0),
+        p.text_muted,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(208)) as f32,
+        s.rgb_channel,
+        sf(12.5),
+        p.text_dim,
+    );
+    let mut cx = 236;
+    for (ch_val, ch_lbl) in [
+        (CHANNEL_ALL, s.rgb_channel_all),
+        (0, "0"),
+        (1, "1"),
+        (2, "2"),
+        (3, "3"),
+    ] {
+        let w = if ch_val == CHANNEL_ALL { 54 } else { 36 };
+        draw_chip_action(
+            text,
+            hits,
+            ctx.hovered,
+            fb,
+            r(cx, 202, w, 28),
+            ch_lbl,
+            cfg.target_channel == ch_val,
+            Action::RgbSetChannel(ch_val),
+            p,
+            sf,
+            None,
+        );
+        cx += w + 6;
+    }
+
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(250)) as f32,
+        s.rgb_led_count,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(236, 244, 30, 28),
+        "-",
+        false,
+        Action::RgbAdjustLedCount(-2),
+        p,
+        sf,
+        None,
+    );
+    let cnt_box = r(272, 244, 48, 28);
+    fb.fill_rounded_rect(cnt_box, sf(6.0), p.panel_bg, Some(p.card_border));
+    let cs = format!("{}", cfg.led_count);
+    let cw = text.measure(&cs, sf(12.5));
+    text.draw(
+        fb,
+        cnt_box.x as f32 + (cnt_box.w as f32 - cw) * 0.5,
+        cnt_box.y as f32 + sf(7.0),
+        &cs,
+        sf(12.5),
+        p.text,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(326, 244, 30, 28),
+        "+",
+        false,
+        Action::RgbAdjustLedCount(2),
+        p,
+        sf,
+        None,
+    );
+    let ldesc = truncate_to_width(text, s.rgb_adv_led_desc, sf(424.0), sf(10.5));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(282)) as f32,
+        &ldesc,
+        sf(10.5),
+        p.text_muted,
+    );
+
+    draw_outline_btn(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(104, 314, 120, 32),
+        s.rgb_rescan,
+        p.text_dim,
+        false,
+        Action::RgbRescan,
+        p,
+        sf,
+        None,
+    );
+    draw_outline_btn(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(234, 314, 160, 32),
+        if ctx.rgb_saved_mcu_flash {
+            s.rgb_saved_mcu
+        } else {
+            s.rgb_save_mcu
+        },
+        p.accent,
+        ctx.rgb_saved_mcu_flash,
+        Action::RgbSaveMcu,
+        p,
+        sf,
+        None,
+    );
+    let mdesc = truncate_to_width(text, s.rgb_adv_mcu_desc, sf(424.0), sf(10.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(353)) as f32,
+        &mdesc,
+        sf(10.0),
+        p.text_muted,
+    );
+
+    // ---- Card 2: Thermal Reaction Curve ----
+    fb.fill_rounded_rect(r(564, 128, 464, 246), sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(146)) as f32,
+        s.rgb_adv_temp_title,
+        sf(14.5),
+        p.text,
+    );
+    let tdesc = truncate_to_width(text, s.rgb_adv_temp_desc, sf(424.0), sf(11.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(172)) as f32,
+        &tdesc,
+        sf(11.0),
+        p.text_muted,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(208)) as f32,
+        s.rgb_temp_source,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(724, 202, 70, 28),
+        "CPU",
+        cfg.temp_source == RgbTempSource::Cpu,
+        Action::RgbSetTempSource(RgbTempSource::Cpu),
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(802, 202, 70, 28),
+        "GPU",
+        cfg.temp_source == RgbTempSource::Gpu,
+        Action::RgbSetTempSource(RgbTempSource::Gpu),
+        p,
+        sf,
+        None,
+    );
+
+    let mut tx = 584;
+    for (i, (tc, rgb)) in cfg.temp_stops.iter().enumerate() {
+        let sel = ctx.rgb_selected_stop == i;
+        let pr = r(tx, 246, 98, 32);
+        fb.fill_rounded_rect(
+            pr,
+            sf(7.0),
+            if sel { p.accent_tint } else { p.btn_bg },
+            Some(if sel { p.accent } else { p.card_border }),
+        );
+        fb.fill_rounded_rect(
+            r(tx + 8, 254, 16, 16),
+            sf(4.0),
+            pack_rgb(*rgb),
+            Some(p.card_border),
+        );
+        let disp_tc = convert_temp(*tc as f32, ctx.cfg.unit).round();
+        let tc_lbl = format!("{disp_tc:.0}{}", ctx.cfg.unit.symbol());
+        text.draw(
+            fb,
+            (ctx.ox + si(tx + 32)) as f32,
+            (ctx.oy + si(255)) as f32,
+            &tc_lbl,
+            sf(12.0),
+            p.text,
+        );
+        hits.push(pr, Action::RgbSelectTempStop(i));
+        tx += 108;
+    }
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(584, 288, 32, 26),
+        "-",
+        false,
+        Action::RgbAdjustTempStop(-2),
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(622, 288, 32, 26),
+        "+",
+        false,
+        Action::RgbAdjustTempStop(2),
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(662, 288, 86, 26),
+        s.rgb_btn_reset,
+        false,
+        Action::RgbResetTempStops,
+        p,
+        sf,
+        None,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(332)) as f32,
+        s.rgb_crit_flash,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_switch(
+        hits,
+        ctx.hovered,
+        fb,
+        r(970, 330, 38, 20),
+        cfg.crit_alert_flash,
+        Action::RgbToggleCritFlash,
+        p,
+        sf,
+        None,
+    );
+    let cdesc = truncate_to_width(text, s.rgb_adv_crit_desc, sf(360.0), sf(10.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(353)) as f32,
+        &cdesc,
+        sf(10.0),
+        p.text_muted,
+    );
+
+    // ---- Card 3: Schedule & Power ----
+    fb.fill_rounded_rect(r(84, 390, 464, 266), sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(408)) as f32,
+        s.rgb_adv_sched_title,
+        sf(14.5),
+        p.text,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(442)) as f32,
+        s.rgb_night_mode,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_switch(
+        hits,
+        ctx.hovered,
+        fb,
+        r(260, 440, 38, 20),
+        cfg.night_enabled,
+        Action::RgbToggleNight,
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(312, 437, 68, 26),
+        &format!("{:02}-{:02}", cfg.night_start_hour, cfg.night_end_hour),
+        cfg.night_enabled,
+        Action::RgbCycleNightHours,
+        p,
+        sf,
+        None,
+    );
+    draw_chip_action(
+        text,
+        hits,
+        ctx.hovered,
+        fb,
+        r(386, 437, 58, 26),
+        &format!("{}%", cfg.night_brightness),
+        cfg.night_enabled,
+        Action::RgbCycleNightBright,
+        p,
+        sf,
+        None,
+    );
+    let nd_s = truncate_to_width(text, s.rgb_adv_night_desc, sf(424.0), sf(10.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(466)) as f32,
+        &nd_s,
+        sf(10.0),
+        p.text_muted,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(498)) as f32,
+        s.rgb_sync_accent,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_switch(
+        hits,
+        ctx.hovered,
+        fb,
+        r(490, 496, 38, 20),
+        cfg.sync_accent,
+        Action::RgbToggleSyncAccent,
+        p,
+        sf,
+        None,
+    );
+    let ac_s = truncate_to_width(text, s.rgb_adv_accent_desc, sf(370.0), sf(10.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(520)) as f32,
+        &ac_s,
+        sf(10.0),
+        p.text_muted,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(552)) as f32,
+        s.rgb_off_sleep,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_switch(
+        hits,
+        ctx.hovered,
+        fb,
+        r(490, 550, 38, 20),
+        cfg.off_on_sleep,
+        Action::RgbToggleOffSleep,
+        p,
+        sf,
+        None,
+    );
+    let sl_s = truncate_to_width(text, s.rgb_adv_sleep_desc, sf(370.0), sf(10.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(574)) as f32,
+        &sl_s,
+        sf(10.0),
+        p.text_muted,
+    );
+
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(606)) as f32,
+        s.rgb_off_exit,
+        sf(12.5),
+        p.text_dim,
+    );
+    draw_switch(
+        hits,
+        ctx.hovered,
+        fb,
+        r(490, 604, 38, 20),
+        cfg.off_on_exit,
+        Action::RgbToggleOffExit,
+        p,
+        sf,
+        None,
+    );
+    let ex_s = truncate_to_width(text, s.rgb_adv_exit_desc, sf(370.0), sf(10.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(104)) as f32,
+        (ctx.oy + si(628)) as f32,
+        &ex_s,
+        sf(10.0),
+        p.text_muted,
+    );
+
+    // ---- Card 4: Shortcuts, Automation & Info ----
+    fb.fill_rounded_rect(r(564, 390, 464, 266), sf(12.0), p.card, Some(p.card_border));
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(408)) as f32,
+        s.rgb_adv_keys_title,
+        sf(14.5),
+        p.text,
+    );
+
+    for (y, key_lbl, desc_lbl) in [
+        (444, "Ctrl + Alt + L", s.rgb_adv_key_toggle),
+        (482, "Ctrl + Alt + S", s.rgb_adv_key_scene),
+    ] {
+        let kr = r(584, y, 126, 26);
+        fb.fill_rounded_rect(kr, sf(6.0), p.panel_bg, Some(p.card_border));
+        let kw = text.measure(key_lbl, sf(11.0));
+        text.draw(
+            fb,
+            kr.x as f32 + (kr.w as f32 - kw) * 0.5,
+            kr.y as f32 + sf(6.5),
+            key_lbl,
+            sf(11.0),
+            p.accent,
+        );
+        let d_disp = truncate_to_width(text, desc_lbl, sf(288.0), sf(11.5));
+        text.draw(
+            fb,
+            (ctx.ox + si(722)) as f32,
+            (ctx.oy + si(y + 6)) as f32,
+            &d_disp,
+            sf(11.5),
+            p.text_dim,
+        );
+    }
+
+    fill_rect(fb, r(584, 526, 424, 1), p.card_border);
+    let tr_s = truncate_to_width(text, s.rgb_adv_tray_note, sf(424.0), sf(11.0));
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(542)) as f32,
+        &tr_s,
+        sf(11.0),
+        p.text_dim,
+    );
+    let cl_s = truncate_to_width(text, s.rgb_adv_cli_note, sf(424.0), sf(10.5));
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(572)) as f32,
+        &cl_s,
+        sf(10.5),
+        p.text_muted,
+    );
+
+    // Calibrated DeepCool swatch reference
+    fb.fill_rounded_rect(
+        r(584, 608, 18, 18),
+        sf(4.0),
+        pack_rgb(DEEPCOOL_BRAND_RGB),
+        Some(p.card_border),
+    );
+    let dc_s = truncate_to_width(text, s.rgb_adv_dc_note, sf(398.0), sf(10.5));
+    text.draw(
+        fb,
+        (ctx.ox + si(610)) as f32,
+        (ctx.oy + si(610)) as f32,
+        &dc_s,
+        sf(10.5),
+        p.text_dim,
+    );
+    let ctrl_s = format!(
+        "ARGB headers: {}  ·  {}",
+        st.argb_headers,
+        if st.connected { "OK" } else { "Offline" }
+    );
+    text.draw(
+        fb,
+        (ctx.ox + si(584)) as f32,
+        (ctx.oy + si(634)) as f32,
+        &ctrl_s,
+        sf(10.0),
+        p.text_muted,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3890,6 +5704,128 @@ mod tests {
     }
 
     #[test]
+    fn rgb_mode_labels_and_slider_gating() {
+        let s = i18n::strings(ResolvedLang::En);
+        assert_eq!(
+            rgb_mode_label(RgbMode::HwBreathing, s),
+            s.rgb_mode_hw_breathing
+        );
+        assert_eq!(
+            rgb_mode_label(RgbMode::HwColorCycle, s),
+            s.rgb_mode_hw_cycle
+        );
+        assert_ne!(
+            rgb_mode_label(RgbMode::HwBreathing, s),
+            rgb_mode_label(RgbMode::Breathing, s)
+        );
+        assert_ne!(
+            rgb_mode_label(RgbMode::HwColorCycle, s),
+            rgb_mode_label(RgbMode::ColorCycle, s)
+        );
+
+        let sv_x = (RGB_SV_RECT.x + 20) as f32;
+        let sv_y = (RGB_SV_RECT.y + 20) as f32;
+        let br_x = ((RGB_BR_SLIDER_X0 + RGB_BR_SLIDER_X1) / 2) as f32;
+        let sp_x = ((RGB_SP_SLIDER_X0 + RGB_SP_SLIDER_X1) / 2) as f32;
+
+        // Off disables everything.
+        assert_eq!(
+            hit_test_rgb_slider(sv_x, sv_y, 0, 0, 1.0, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            hit_test_rgb_slider(
+                br_x,
+                RGB_BR_SLIDER_Y as f32,
+                0,
+                0,
+                1.0,
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_rgb_slider(
+                sp_x,
+                RGB_SP_SLIDER_Y as f32,
+                0,
+                0,
+                1.0,
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+
+        // Static allows color + brightness, blocks speed.
+        assert_eq!(
+            hit_test_rgb_slider(
+                sv_x,
+                sv_y,
+                0,
+                0,
+                1.0,
+                false,
+                rgb_color_editable(RgbMode::Static, false),
+                RgbMode::Static.uses_brightness(),
+                RgbMode::Static.uses_speed(),
+            ),
+            Some(RgbSlider::SvSquare)
+        );
+        assert_eq!(
+            hit_test_rgb_slider(
+                br_x,
+                RGB_BR_SLIDER_Y as f32,
+                0,
+                0,
+                1.0,
+                false,
+                rgb_color_editable(RgbMode::Static, false),
+                RgbMode::Static.uses_brightness(),
+                RgbMode::Static.uses_speed(),
+            ),
+            Some(RgbSlider::Brightness)
+        );
+        assert_eq!(
+            hit_test_rgb_slider(
+                sp_x,
+                RGB_SP_SLIDER_Y as f32,
+                0,
+                0,
+                1.0,
+                false,
+                rgb_color_editable(RgbMode::Static, false),
+                RgbMode::Static.uses_brightness(),
+                RgbMode::Static.uses_speed(),
+            ),
+            None
+        );
+        // Secondary color slot is only editable in DualGradient.
+        assert!(!rgb_color_editable(RgbMode::Static, true));
+        assert!(rgb_color_editable(RgbMode::DualGradient, true));
+        // HwRainbow blocks color, brightness, and speed.
+        assert_eq!(
+            hit_test_rgb_slider(
+                br_x,
+                RGB_BR_SLIDER_Y as f32,
+                0,
+                0,
+                1.0,
+                false,
+                rgb_color_editable(RgbMode::HwRainbow, false),
+                RgbMode::HwRainbow.uses_brightness(),
+                RgbMode::HwRainbow.uses_speed(),
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn all_six_screens_render_without_panic_in_dark_and_light() {
         let mut tr = TextRenderer::load_system_font();
         let cfg = Config::default();
@@ -3921,27 +5857,167 @@ mod tests {
         let si = |v: i32| v;
         let sf = |v: f32| v;
 
+        let staged_status = UpdateStatus::Ready(crate::updater::StagedUpdate {
+            version: "9.9.9".to_string(),
+            staged_dir: std::path::PathBuf::from("staged"),
+            gui_bin: std::path::PathBuf::from("staged/deeprust-gui"),
+            gui_sha256: "0".repeat(64),
+            daemon_bin: None,
+            daemon_sha256: None,
+            release_url: "https://github.com/Web-Zhaba/DeepRust/releases/tag/v9.9.9".to_string(),
+        });
+        let manual_status = UpdateStatus::AvailableManual {
+            version: "9.9.9".to_string(),
+            release_url: "https://github.com/Web-Zhaba/DeepRust/releases/tag/v9.9.9".to_string(),
+        };
+        let cfg_f = Config {
+            unit: TempUnit::Fahrenheit,
+            ..Config::default()
+        };
+        let rgb_static = RgbConfig {
+            mode: RgbMode::Static,
+            ..RgbConfig::default()
+        };
+        let rgb_temp = RgbConfig {
+            mode: RgbMode::TempReactive,
+            ..RgbConfig::default()
+        };
+        let rgb_dual = RgbConfig {
+            mode: RgbMode::DualGradient,
+            ..RgbConfig::default()
+        };
+
         for pal in [Palette::DARK, Palette::LIGHT] {
-            for (page, fcfg) in [
-                (Page::Dashboard, &fan_cfg_locked),
-                (Page::Specs, &fan_cfg_locked),
-                (Page::Devices, &fan_cfg_locked),
-                (Page::DeviceDetail, &fan_cfg_locked),
-                (Page::Fans, &fan_cfg_locked),
-                (Page::Fans, &fan_cfg_unlocked),
-                (Page::Settings, &fan_cfg_locked),
+            for (page, fcfg, rgb_cfg, rgb_adv, use_cfg, upd_status) in [
+                (
+                    Page::Dashboard,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Specs,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Devices,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::DeviceDetail,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Fans,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Fans,
+                    &fan_cfg_unlocked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Rgb,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Rgb,
+                    &fan_cfg_locked,
+                    &rgb_temp,
+                    false,
+                    &cfg_f,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Rgb,
+                    &fan_cfg_locked,
+                    &rgb_dual,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Rgb,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    true,
+                    &cfg_f,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Settings,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &UpdateStatus::Idle,
+                ),
+                (
+                    Page::Settings,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &staged_status,
+                ),
+                (
+                    Page::Settings,
+                    &fan_cfg_locked,
+                    &rgb_static,
+                    false,
+                    &cfg,
+                    &manual_status,
+                ),
             ] {
                 let mut pixels = vec![pal.bg; (BASE_W * BASE_H) as usize];
                 let mut fb = Canvas::new(&mut pixels, BASE_W as usize, BASE_H as usize);
                 let mut hits = HitMap::default();
                 let mut scrolls = ScrollBounds::default();
+                let rgb_status = RgbStatus::default();
                 let ctx = ViewContext {
-                    cfg: &cfg,
+                    cfg: use_cfg,
                     cfg_path_str: "config.toml",
                     log_path_str: "deeprust.log",
                     fan_cfg: fcfg,
                     fan_states: &fan_states,
                     fan_status: &fan_status,
+                    rgb_cfg,
+                    rgb_status: &rgb_status,
+                    rgb_phase: 0.25,
+                    rgb_edit_secondary: false,
+                    rgb_editing_hex: false,
+                    rgb_hex_buf: "",
+                    rgb_selected_stop: 0,
+                    rgb_saved_mcu_flash: false,
+                    rgb_advanced_tab: rgb_adv,
+                    rgb_hue: 18.0,
+                    rgb_sat: 0.82,
+                    rgb_val: 0.85,
                     pawnio_setup: &PawnIoSetupState::NotApplicable,
                     pawnio_setup_pending: false,
                     snap: &snap,
@@ -3964,6 +6040,7 @@ mod tests {
                     show_hex: false,
                     saved_flash: false,
                     copied_flash: false,
+                    update_status: upd_status,
                     tx_summary: "TX (42B): 10 68 ...",
                     log_tail: "info: started\n",
                     discovered_fans: &[],
@@ -4022,6 +6099,9 @@ mod tests {
                         &sf,
                         &mut scrolls,
                     ),
+                    Page::Rgb => {
+                        render_rgb(&mut tr, &mut hits, &mut fb, &ctx, &pal, s, &r, &si, &sf)
+                    }
                     Page::Settings => render_settings(
                         &mut tr,
                         &mut hits,
@@ -4034,6 +6114,41 @@ mod tests {
                         &sf,
                         &mut scrolls,
                     ),
+                }
+                if page == Page::Rgb && !rgb_adv {
+                    let eff_mode = rgb_cfg.effective_mode();
+                    assert_eq!(
+                        hits.items
+                            .iter()
+                            .any(|(_, a)| matches!(a, Action::RgbSetReverse(_))),
+                        eff_mode.uses_direction(),
+                        "direction button hit-state mismatch for {eff_mode:?}"
+                    );
+                    assert_eq!(
+                        hits.items
+                            .iter()
+                            .any(|(_, a)| *a == Action::RgbSelectColorSlot(true)),
+                        eff_mode.uses_secondary_color(),
+                        "secondary color slot hit-state mismatch for {eff_mode:?}"
+                    );
+                    assert_eq!(
+                        hits.items
+                            .iter()
+                            .filter(|(_, a)| matches!(a, Action::RgbSetPresetColor(c) if COLOR_PRESETS.iter().any(|(p, _)| p == c)))
+                            .count(),
+                        COLOR_PRESETS.len(),
+                        "expected all 10 color preset swatches"
+                    );
+                }
+                if page == Page::Rgb && rgb_adv {
+                    for ch in [CHANNEL_ALL, 0, 1, 2, 3] {
+                        assert!(
+                            hits.items
+                                .iter()
+                                .any(|(_, a)| *a == Action::RgbSetChannel(ch)),
+                            "missing RGB channel button for {ch}"
+                        );
+                    }
                 }
                 assert!(
                     pixels.iter().any(|&px| px != pal.bg),

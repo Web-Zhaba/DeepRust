@@ -721,6 +721,31 @@ impl McpServer {
                 }
                 self.tool_get_specs()
             }
+            "get_rgb_status" => {
+                if let Err(e) = check_allowed_args(args, &[]) {
+                    return tool_error(&e);
+                }
+                self.tool_get_rgb_status()
+            }
+            "set_rgb_lighting" => {
+                if let Err(e) = check_allowed_args(
+                    args,
+                    &[
+                        "enabled",
+                        "mode",
+                        "primary_color",
+                        "secondary_color",
+                        "brightness",
+                        "speed",
+                        "reverse",
+                        "target_channel",
+                        "scene",
+                    ],
+                ) {
+                    return tool_error(&e);
+                }
+                self.tool_set_rgb_lighting(args)
+            }
             other => tool_error(&format!("unknown tool: {}", sanitize_text(other, false))),
         }
     }
@@ -729,6 +754,220 @@ impl McpServer {
         let devices = list_devices();
         let arr: Vec<JsonValue> = devices.iter().map(device_to_json).collect();
         tool_text(&JsonValue::Array(arr).to_json_string())
+    }
+
+    fn rgb_config_path(&self) -> PathBuf {
+        if self.config_path.file_name().is_some()
+            && self
+                .config_path
+                .parent()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            self.config_path.with_file_name("rgb.toml")
+        } else {
+            deeprust_core::RgbConfig::default_path()
+        }
+    }
+
+    fn tool_get_rgb_status(&self) -> JsonValue {
+        let rcfg = deeprust_core::RgbConfig::load_or_default(&self.rgb_config_path());
+        let ctrl = deeprust_core::RgbController::new(self.demo);
+        let st = ctrl.status();
+        let ch = if rcfg.target_channel == deeprust_core::CHANNEL_ALL {
+            JsonValue::str("all")
+        } else {
+            JsonValue::int(rcfg.target_channel as i64)
+        };
+        let payload = JsonValue::obj(vec![
+            ("connected", JsonValue::Bool(st.connected)),
+            (
+                "device_name",
+                JsonValue::str(sanitize_text(&st.device_name, false)),
+            ),
+            (
+                "firmware",
+                JsonValue::str(sanitize_text(&st.firmware, false)),
+            ),
+            ("enabled", JsonValue::Bool(rcfg.enabled)),
+            ("mode", JsonValue::str(rcfg.mode.as_str())),
+            (
+                "primary_color",
+                JsonValue::str(deeprust_core::rgb::format_hex_color(rcfg.primary_color)),
+            ),
+            (
+                "secondary_color",
+                JsonValue::str(deeprust_core::rgb::format_hex_color(rcfg.secondary_color)),
+            ),
+            ("brightness", JsonValue::int(rcfg.brightness as i64)),
+            ("speed", JsonValue::int(rcfg.speed as i64)),
+            ("reverse", JsonValue::Bool(rcfg.reverse)),
+            ("target_channel", ch),
+            (
+                "scene",
+                JsonValue::str(rcfg.active_scene.map(|s| s.as_str()).unwrap_or("none")),
+            ),
+            ("night_enabled", JsonValue::Bool(rcfg.night_enabled)),
+        ]);
+        tool_text(&payload.to_json_string())
+    }
+
+    fn tool_set_rgb_lighting(&mut self, args: &JsonValue) -> JsonValue {
+        let path = self.rgb_config_path();
+        let mut rcfg = deeprust_core::RgbConfig::load_or_default(&path);
+
+        if let Some(v) = args.get("scene") {
+            let Some(sc_s) = v.as_str() else {
+                return tool_error("invalid 'scene': expected string (work, game, or night)");
+            };
+            let Some(sc) = deeprust_core::RgbSceneId::parse(sc_s) else {
+                return tool_error("invalid scene (expected work, game, or night)");
+            };
+            rcfg.apply_scene(sc);
+        }
+        // Apply `mode` before explicit `enabled` so {"mode":"static","enabled":false} stays off.
+        if let Some(v) = args.get("mode") {
+            let Some(m_s) = v.as_str() else {
+                return tool_error("invalid 'mode': expected string");
+            };
+            let Some(m) = deeprust_core::RgbMode::parse(m_s) else {
+                return tool_error("invalid RGB mode");
+            };
+            rcfg.mode = m;
+            rcfg.enabled = m != deeprust_core::RgbMode::Off;
+            rcfg.active_scene = None;
+        }
+        if let Some(v) = args.get("enabled") {
+            let Some(en) = v.as_bool() else {
+                return tool_error("invalid 'enabled': expected boolean");
+            };
+            rcfg.enabled = en;
+        }
+        if let Some(v) = args.get("primary_color") {
+            let Some(c_s) = v.as_str() else {
+                return tool_error("invalid 'primary_color': expected #RRGGBB string");
+            };
+            let Some(c) = deeprust_core::rgb::parse_hex_color(c_s) else {
+                return tool_error("invalid primary_color (expected #RRGGBB)");
+            };
+            rcfg.primary_color = c;
+            rcfg.active_scene = None;
+        }
+        if let Some(v) = args.get("secondary_color") {
+            let Some(c_s) = v.as_str() else {
+                return tool_error("invalid 'secondary_color': expected #RRGGBB string");
+            };
+            let Some(c) = deeprust_core::rgb::parse_hex_color(c_s) else {
+                return tool_error("invalid secondary_color (expected #RRGGBB)");
+            };
+            rcfg.secondary_color = c;
+            rcfg.active_scene = None;
+        }
+        if let Some(v) = args.get("brightness") {
+            let Some(b) = v.as_i64().filter(|n| (0..=100).contains(n)) else {
+                return tool_error("invalid 'brightness': expected integer 0..=100");
+            };
+            rcfg.brightness = b as u8;
+        }
+        if let Some(v) = args.get("speed") {
+            let Some(sp) = v.as_i64().filter(|n| (1..=10).contains(n)) else {
+                return tool_error("invalid 'speed': expected integer 1..=10");
+            };
+            rcfg.speed = sp as u8;
+        }
+        if let Some(v) = args.get("reverse") {
+            let Some(rev) = v.as_bool() else {
+                return tool_error("invalid 'reverse': expected boolean");
+            };
+            rcfg.reverse = rev;
+        }
+        if let Some(ch_v) = args.get("target_channel") {
+            match ch_v {
+                JsonValue::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.eq_ignore_ascii_case("all") {
+                        rcfg.target_channel = deeprust_core::CHANNEL_ALL;
+                    } else if let Some(n) = match trimmed {
+                        "0" => Some(0),
+                        "1" => Some(1),
+                        "2" => Some(2),
+                        "3" => Some(3),
+                        _ => None,
+                    } {
+                        rcfg.target_channel = n;
+                    } else {
+                        return tool_error(
+                            "invalid 'target_channel': expected \"all\", \"0\"..\"3\", or integer 0..=3",
+                        );
+                    }
+                }
+                JsonValue::Int(n) if (0..=3).contains(n) => {
+                    rcfg.target_channel = *n as u8;
+                }
+                _ => {
+                    return tool_error(
+                        "invalid 'target_channel': expected \"all\", \"0\"..\"3\", or integer 0..=3",
+                    );
+                }
+            }
+        }
+
+        let cfg = Config::load_or_default(&self.config_path);
+        let temp_c = if rcfg.effective_mode() == deeprust_core::RgbMode::TempReactive {
+            let snap = self.sample_for_status();
+            match rcfg.temp_source {
+                deeprust_core::rgb::RgbTempSource::Cpu => snap.cpu_temp_c,
+                deeprust_core::rgb::RgbTempSource::Gpu => snap.gpu_temp_c,
+            }
+        } else {
+            0.0
+        };
+
+        let (connected, controller_error) = if !self.demo {
+            if let Err(e) = rcfg.save(&path) {
+                return tool_error(&format!("failed to save rgb.toml: {e}"));
+            }
+            let mut ctrl = deeprust_core::RgbController::new(false);
+            ctrl.apply_now(&rcfg, temp_c, cfg.crit_temp_c);
+            let st = ctrl.status();
+            (st.connected, sanitize_text(&st.last_error, false))
+        } else {
+            let mut ctrl = deeprust_core::RgbController::new(true);
+            ctrl.apply_now(&rcfg, temp_c, cfg.crit_temp_c);
+            let st = ctrl.status();
+            (st.connected, sanitize_text(&st.last_error, false))
+        };
+
+        let ch = if rcfg.target_channel == deeprust_core::CHANNEL_ALL {
+            JsonValue::str("all")
+        } else {
+            JsonValue::int(rcfg.target_channel as i64)
+        };
+        tool_text(
+            &JsonValue::obj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("mode", JsonValue::str(rcfg.mode.as_str())),
+                ("enabled", JsonValue::Bool(rcfg.enabled)),
+                (
+                    "primary_color",
+                    JsonValue::str(deeprust_core::rgb::format_hex_color(rcfg.primary_color)),
+                ),
+                (
+                    "secondary_color",
+                    JsonValue::str(deeprust_core::rgb::format_hex_color(rcfg.secondary_color)),
+                ),
+                ("brightness", JsonValue::int(rcfg.brightness as i64)),
+                ("speed", JsonValue::int(rcfg.speed as i64)),
+                ("reverse", JsonValue::Bool(rcfg.reverse)),
+                ("target_channel", ch),
+                (
+                    "scene",
+                    JsonValue::str(rcfg.active_scene.map(|s| s.as_str()).unwrap_or("none")),
+                ),
+                ("connected", JsonValue::Bool(connected)),
+                ("controller_error", JsonValue::str(controller_error)),
+            ])
+            .to_json_string(),
+        )
     }
 
     fn tool_get_status(&mut self) -> JsonValue {
@@ -1354,6 +1593,7 @@ fn config_to_json(cfg: &Config) -> JsonValue {
         ),
         ("psu_rated_w", JsonValue::int(cfg.psu_rated_w as i64)),
         ("hide_to_tray", JsonValue::Bool(cfg.hide_to_tray)),
+        ("show_tray_icon", JsonValue::Bool(cfg.show_tray_icon)),
         ("high_priority", JsonValue::Bool(cfg.high_priority)),
         ("theme", JsonValue::str(cfg.theme.as_str())),
         ("warn_temp_c", JsonValue::int(cfg.warn_temp_c as i64)),
@@ -1368,6 +1608,7 @@ fn config_to_json(cfg: &Config) -> JsonValue {
         ("compact_mode", JsonValue::Bool(cfg.compact_mode)),
         ("always_on_top", JsonValue::Bool(cfg.always_on_top)),
         ("language", JsonValue::str(cfg.language.as_str())),
+        ("auto_update", JsonValue::Bool(cfg.auto_update)),
     ])
 }
 
@@ -1500,6 +1741,111 @@ fn tools_list_result() -> JsonValue {
                 ),
             ),
             ("inputSchema", empty_schema()),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::str("get_rgb_status")),
+            (
+                "description",
+                JsonValue::str("Read current PC fan RGB lighting config and connected ASUS Aura controller info."),
+            ),
+            ("inputSchema", empty_schema()),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::str("set_rgb_lighting")),
+            (
+                "description",
+                JsonValue::str("Control PC fan RGB lighting (enabled, mode, color, brightness, speed, direction, channel, scene), save rgb.toml, and apply immediately."),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::str("object")),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            (
+                                "enabled",
+                                JsonValue::obj(vec![("type", JsonValue::str("boolean"))]),
+                            ),
+                            (
+                                "mode",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::str("string")),
+                                    (
+                                        "description",
+                                        JsonValue::str(
+                                            "RGB mode (off, static, breathing, rainbow_wave, color_cycle, comet, dual_gradient, pulse, temp_reactive, hw_breathing, hw_flashing, hw_color_cycle, hw_rainbow, hw_chase_fade).",
+                                        ),
+                                    ),
+                                ]),
+                            ),
+                            (
+                                "primary_color",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::str("string")),
+                                    ("description", JsonValue::str("Primary color in #RRGGBB format.")),
+                                ]),
+                            ),
+                            (
+                                "secondary_color",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::str("string")),
+                                    ("description", JsonValue::str("Secondary color in #RRGGBB format.")),
+                                ]),
+                            ),
+                            (
+                                "brightness",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::str("integer")),
+                                    ("minimum", JsonValue::int(0)),
+                                    ("maximum", JsonValue::int(100)),
+                                ]),
+                            ),
+                            (
+                                "speed",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::str("integer")),
+                                    ("minimum", JsonValue::int(1)),
+                                    ("maximum", JsonValue::int(10)),
+                                ]),
+                            ),
+                            (
+                                "reverse",
+                                JsonValue::obj(vec![("type", JsonValue::str("boolean"))]),
+                            ),
+                            (
+                                "scene",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::str("string")),
+                                    (
+                                        "description",
+                                        JsonValue::str("Scene preset: work, game, or night."),
+                                    ),
+                                ]),
+                            ),
+                            (
+                                "target_channel",
+                                JsonValue::obj(vec![
+                                    (
+                                        "type",
+                                        JsonValue::Array(vec![
+                                            JsonValue::str("string"),
+                                            JsonValue::str("integer"),
+                                        ]),
+                                    ),
+                                    (
+                                        "description",
+                                        JsonValue::str(
+                                            "Target ARGB header: \"all\", \"0\"..\"3\", or integer 0..3.",
+                                        ),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    ("additionalProperties", JsonValue::Bool(false)),
+                ]),
+            ),
         ]),
     ];
     JsonValue::obj(vec![("tools", JsonValue::Array(tools))])
@@ -1645,7 +1991,9 @@ mod tests {
                 "set_mode",
                 "set_power",
                 "get_log",
-                "get_specs"
+                "get_specs",
+                "get_rgb_status",
+                "set_rgb_lighting"
             ]
         );
         for t in tools {
@@ -2215,5 +2563,265 @@ mod tests {
         assert_eq!(r2.get("result"), Some(&JsonValue::obj(vec![])));
 
         let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn rgb_tools_schema_status_updates_ordering_and_validation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("deeprust-mcp-rgb-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let rgb_path = dir.join("rgb.toml");
+
+        let mut server = McpServer::new(cfg_path.clone(), true);
+        assert_eq!(server.rgb_config_path(), rgb_path);
+
+        // Fallback when parent or filename is empty.
+        let bare = McpServer::new(PathBuf::from("config.toml"), true);
+        assert_eq!(
+            bare.rgb_config_path(),
+            deeprust_core::RgbConfig::default_path()
+        );
+        let root = McpServer::new(PathBuf::from("/"), true);
+        assert_eq!(
+            root.rgb_config_path(),
+            deeprust_core::RgbConfig::default_path()
+        );
+
+        // Verify target_channel schema accepts both string and integer.
+        let list = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        );
+        let tools = match list.get("result").and_then(|r| r.get("tools")) {
+            Some(JsonValue::Array(arr)) => arr,
+            other => panic!("expected tools array, got {other:?}"),
+        };
+        let set_rgb = tools
+            .iter()
+            .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("set_rgb_lighting"))
+            .expect("set_rgb_lighting tool schema");
+        let ch_schema = set_rgb
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("target_channel"))
+            .expect("target_channel schema");
+        assert_eq!(
+            ch_schema.get("type"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::str("string"),
+                JsonValue::str("integer"),
+            ]))
+        );
+        assert!(ch_schema
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|d| !d.is_empty()));
+
+        let extract_text = |resp: &JsonValue| -> (String, bool) {
+            let res = resp.get("result").expect("tool result");
+            let is_err = res
+                .get("isError")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let content = match res.get("content") {
+                Some(JsonValue::Array(arr)) => arr,
+                other => panic!("expected content array, got {other:?}"),
+            };
+            let text = content[0]
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .expect("text content")
+                .to_string();
+            (text, is_err)
+        };
+
+        // Seed sibling rgb.toml and verify get_rgb_status reads from it in demo mode.
+        let seeded = deeprust_core::RgbConfig {
+            brightness: 42,
+            speed: 7,
+            target_channel: 3,
+            reverse: true,
+            ..deeprust_core::RgbConfig::default()
+        };
+        seeded.save(&rgb_path).unwrap();
+
+        let status_resp = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_rgb_status","arguments":{}}}"#,
+        );
+        let (status_txt, is_err) = extract_text(&status_resp);
+        assert!(!is_err);
+        let st = parse_json(&status_txt).expect("valid get_rgb_status JSON");
+        assert_eq!(st.get("connected").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            st.get("device_name").and_then(JsonValue::as_str),
+            Some("Demo ARGB Controller")
+        );
+        assert_eq!(
+            st.get("firmware").and_then(JsonValue::as_str),
+            Some("SIM-1.0")
+        );
+        assert_eq!(st.get("enabled").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(st.get("mode").and_then(JsonValue::as_str), Some("static"));
+        assert_eq!(
+            st.get("primary_color").and_then(JsonValue::as_str),
+            Some("#D95826")
+        );
+        assert!(st
+            .get("secondary_color")
+            .and_then(JsonValue::as_str)
+            .is_some());
+        assert_eq!(st.get("brightness").and_then(JsonValue::as_i64), Some(42));
+        assert_eq!(st.get("speed").and_then(JsonValue::as_i64), Some(7));
+        assert_eq!(st.get("reverse").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            st.get("target_channel").and_then(JsonValue::as_i64),
+            Some(3)
+        );
+        assert_eq!(st.get("scene").and_then(JsonValue::as_str), Some("work"));
+        assert_eq!(
+            st.get("night_enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        // Apply scene, mode, colors, brightness, speed, reverse, and target_channel ("all", "1", 2).
+        let apply_all = call_and_parse(
+            &mut server,
+            r##"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_rgb_lighting","arguments":{"scene":"game","mode":"dual_gradient","primary_color":"#112233","secondary_color":"#445566","brightness":65,"speed":8,"reverse":true,"target_channel":"all"}}}"##,
+        );
+        let (txt, is_err) = extract_text(&apply_all);
+        assert!(!is_err, "unexpected error: {txt}");
+        let res = parse_json(&txt).unwrap();
+        assert_eq!(res.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            res.get("mode").and_then(JsonValue::as_str),
+            Some("dual_gradient")
+        );
+        assert_eq!(res.get("enabled").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            res.get("primary_color").and_then(JsonValue::as_str),
+            Some("#112233")
+        );
+        assert_eq!(
+            res.get("secondary_color").and_then(JsonValue::as_str),
+            Some("#445566")
+        );
+        assert_eq!(res.get("brightness").and_then(JsonValue::as_i64), Some(65));
+        assert_eq!(res.get("speed").and_then(JsonValue::as_i64), Some(8));
+        assert_eq!(res.get("reverse").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            res.get("target_channel").and_then(JsonValue::as_str),
+            Some("all")
+        );
+        assert_eq!(res.get("scene").and_then(JsonValue::as_str), Some("none"));
+        assert_eq!(
+            res.get("connected").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            res.get("controller_error").and_then(JsonValue::as_str),
+            Some("")
+        );
+
+        let apply_ch_str = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_rgb_lighting","arguments":{"scene":"night","target_channel":"1"}}}"#,
+        );
+        let (txt, is_err) = extract_text(&apply_ch_str);
+        assert!(!is_err, "unexpected error: {txt}");
+        let res = parse_json(&txt).unwrap();
+        assert_eq!(res.get("scene").and_then(JsonValue::as_str), Some("night"));
+        assert_eq!(
+            res.get("target_channel").and_then(JsonValue::as_i64),
+            Some(1)
+        );
+
+        let apply_ch_int = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"set_rgb_lighting","arguments":{"mode":"temp_reactive","target_channel":2}}}"#,
+        );
+        let (txt, is_err) = extract_text(&apply_ch_int);
+        assert!(!is_err, "unexpected error: {txt}");
+        let res = parse_json(&txt).unwrap();
+        assert_eq!(
+            res.get("mode").and_then(JsonValue::as_str),
+            Some("temp_reactive")
+        );
+        assert_eq!(
+            res.get("target_channel").and_then(JsonValue::as_i64),
+            Some(2)
+        );
+
+        // Demo mode does not overwrite the seeded rgb.toml on disk.
+        assert_eq!(
+            deeprust_core::RgbConfig::load_or_default(&rgb_path).brightness,
+            42
+        );
+
+        // Explicit enabled=false wins over mode="static".
+        let mode_and_off = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"set_rgb_lighting","arguments":{"mode":"static","enabled":false}}}"#,
+        );
+        let (txt, is_err) = extract_text(&mode_and_off);
+        assert!(!is_err, "unexpected error: {txt}");
+        let res = parse_json(&txt).unwrap();
+        assert_eq!(res.get("mode").and_then(JsonValue::as_str), Some("static"));
+        assert_eq!(res.get("enabled").and_then(JsonValue::as_bool), Some(false));
+
+        // Strict rejection of wrong types, out-of-range values, and unknown args.
+        let invalid_cases = [
+            r#"{"brightness":"80"}"#,
+            r#"{"brightness":50.5}"#,
+            r#"{"brightness":101}"#,
+            r#"{"brightness":-1}"#,
+            r#"{"enabled":"true"}"#,
+            r#"{"speed":true}"#,
+            r#"{"speed":0}"#,
+            r#"{"speed":11}"#,
+            r#"{"speed":3.0}"#,
+            r#"{"reverse":"yes"}"#,
+            r#"{"mode":123}"#,
+            r#"{"mode":"sparkle"}"#,
+            r#"{"scene":1}"#,
+            r#"{"scene":"disco"}"#,
+            r#"{"primary_color":255}"#,
+            r#"{"primary_color":"orange"}"#,
+            r#"{"secondary_color":false}"#,
+            r#"{"target_channel":"9"}"#,
+            r#"{"target_channel":"+1"}"#,
+            r#"{"target_channel":4}"#,
+            r#"{"target_channel":-1}"#,
+            r#"{"target_channel":1.0}"#,
+            r#"{"target_channel":true}"#,
+            r#"{"unknown":1}"#,
+        ];
+        for (i, args_json) in invalid_cases.iter().enumerate() {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"set_rgb_lighting","arguments":{args_json}}}}}"#,
+                100 + i
+            );
+            let resp = call_and_parse(&mut server, &req);
+            assert!(
+                extract_text(&resp).1,
+                "expected isError for set_rgb_lighting args {args_json}"
+            );
+        }
+
+        // get_rgb_status rejects unexpected arguments.
+        let bad_status = call_and_parse(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"get_rgb_status","arguments":{"x":1}}}"#,
+        );
+        assert!(extract_text(&bad_status).1);
+
+        let _ = fs::remove_file(&rgb_path);
+        let _ = fs::remove_file(&cfg_path);
+        let _ = fs::remove_dir(&dir);
     }
 }

@@ -204,6 +204,7 @@ pub fn apply_set_command(cfg: &mut Config, args: &str) -> bool {
                 }
             }
             "hide_to_tray" => changed |= set_bool(&mut cfg.hide_to_tray, v),
+            "show_tray_icon" => changed |= set_bool(&mut cfg.show_tray_icon, v),
             "high_priority" => changed |= set_bool(&mut cfg.high_priority, v),
             "warn_temp_c" => {
                 if let Ok(n) = v.parse::<u32>() {
@@ -279,7 +280,7 @@ fn set_bool(target: &mut bool, v: &str) -> bool {
 /// Format config state for a `GET` IPC reply.
 pub fn format_state_reply(cfg: &Config) -> String {
     format!(
-        "OK screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={} warn_temp_c={} crit_temp_c={} blank_on_sleep={} blank_on_lock={} blank_on_exit={} cycle_cpu={} cycle_gpu={} cycle_psu={} hotkeys_enabled={} hide_to_tray={} high_priority={}\n",
+        "OK screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={} warn_temp_c={} crit_temp_c={} blank_on_sleep={} blank_on_lock={} blank_on_exit={} cycle_cpu={} cycle_gpu={} cycle_psu={} hotkeys_enabled={} hide_to_tray={} show_tray_icon={} high_priority={}\n",
         u8::from(cfg.screen_on),
         cfg.mode.as_str(),
         u8::from(cfg.auto_cycle),
@@ -298,6 +299,7 @@ pub fn format_state_reply(cfg: &Config) -> String {
         u8::from(cfg.cycle_psu),
         u8::from(cfg.hotkeys_enabled),
         u8::from(cfg.hide_to_tray),
+        u8::from(cfg.show_tray_icon),
         u8::from(cfg.high_priority),
     )
 }
@@ -453,6 +455,7 @@ mod tests {
         let mut cfg = Config {
             screen_on: true,
             hide_to_tray: false,
+            show_tray_icon: false,
             high_priority: true,
             hotkeys_enabled: true,
             ..Config::default()
@@ -469,10 +472,11 @@ mod tests {
         // Case-insensitive valid booleans apply cleanly.
         assert!(apply_set_command(
             &mut cfg,
-            "screen_on=FALSE hide_to_tray=TRUE"
+            "screen_on=FALSE hide_to_tray=TRUE show_tray_icon=TRUE"
         ));
         assert!(!cfg.screen_on);
         assert!(cfg.hide_to_tray);
+        assert!(cfg.show_tray_icon);
 
         // fan_sensor length cap (>256 decoded bytes ignored).
         let ok_sensor = "a".repeat(MAX_FAN_SENSOR_LEN);
@@ -497,7 +501,7 @@ mod tests {
         assert_eq!(cfg.crit_temp_c, 115);
 
         let rep = format_state_reply(&cfg);
-        assert!(rep.ends_with("hide_to_tray=1 high_priority=1\n"));
-        assert!(rep.contains("hotkeys_enabled=1 hide_to_tray=1 high_priority=1\n"));
+        assert!(rep.ends_with("hide_to_tray=1 show_tray_icon=1 high_priority=1\n"));
+        assert!(rep.contains("hotkeys_enabled=1 hide_to_tray=1 show_tray_icon=1 high_priority=1\n"));
     }
 }

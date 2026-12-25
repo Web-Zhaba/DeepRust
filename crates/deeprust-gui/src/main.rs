@@ -11,6 +11,7 @@
 mod i18n;
 mod platform;
 mod render;
+mod updater;
 mod views;
 
 use deeprust_core::config::{Config, DisplayMode, Language, RotateInterval, TempUnit, Theme};
@@ -25,6 +26,10 @@ use deeprust_core::protocol::{
     active_frame_len, build_close_report, build_init_report, build_update_report_with_alert,
     convert_temp, format_hex,
 };
+use deeprust_core::rgb::{
+    format_hex_color, hsv_to_rgb, parse_hex_color, rgb_to_hsv, RgbConfig, RgbController, RgbMode,
+    RgbSceneId, RgbTempSource, DEFAULT_TEMP_STOPS, FAVORITE_COUNT, MAX_CONFIG_LEDS,
+};
 use deeprust_core::sysinfo::SystemSpecs;
 use deeprust_core::telemetry::{TelemetryCollector, TelemetrySnapshot};
 use deeprust_core::{DeviceInfo, ProtocolFamily};
@@ -36,12 +41,16 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
+use updater::{is_dev_build_path, UpdateManager, GITHUB_RELEASES_URL};
 use views::{
-    clamp_curve_point_ordered, hit_test_curve_point, hit_test_smooth_slider, render_dashboard,
-    render_device_detail, render_devices, render_fans, render_settings, render_specs,
-    screen_to_curve_point, screen_x_to_step, ScrollBounds, ViewContext, BASE_H, BASE_W, COMPACT_H,
-    COMPACT_MIN_H, COMPACT_MIN_W, COMPACT_W, FAN_STRIP_VP_RECT, FOOTER_H, FULL_MIN_H, FULL_MIN_W,
-    GITHUB_URL, HEADER_H, RAIL_W, STORAGE_CARD_RECT,
+    clamp_curve_point_ordered, hit_test_curve_point, hit_test_rgb_slider, hit_test_smooth_slider,
+    render_dashboard, render_device_detail, render_devices, render_fans, render_rgb,
+    render_settings, render_specs, rgb_color_editable, screen_to_curve_point, screen_to_hue,
+    screen_to_sv, screen_x_to_rgb_frac, screen_x_to_step, RgbSlider, ScrollBounds, ViewContext,
+    BASE_H, BASE_W, COMPACT_H, COMPACT_MIN_H, COMPACT_MIN_W, COMPACT_W, FAN_STRIP_VP_RECT,
+    FOOTER_H, FULL_MIN_H, FULL_MIN_W, GITHUB_URL, HEADER_H, RAIL_W, RGB_BR_SLIDER_X0,
+    RGB_BR_SLIDER_X1, RGB_COLOR_SLIDER_X0, RGB_COLOR_SLIDER_X1, RGB_SP_SLIDER_X0, RGB_SP_SLIDER_X1,
+    STORAGE_CARD_RECT,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -184,6 +193,7 @@ pub(crate) enum Page {
     Devices,
     DeviceDetail,
     Fans,
+    Rgb,
     Settings,
 }
 
@@ -195,6 +205,7 @@ impl Page {
             "devices" | "device" | "list" => Some(Self::Devices),
             "device-detail" | "device_detail" | "detail" | "display" => Some(Self::DeviceDetail),
             "fans" | "fan" | "cooling" => Some(Self::Fans),
+            "rgb" | "light" | "lighting" | "led" | "aura" => Some(Self::Rgb),
             "settings" | "setting" | "diag" | "diagnostics" | "logs" => Some(Self::Settings),
             _ => None,
         }
@@ -221,6 +232,7 @@ impl Page {
             Self::Specs => s.nav_specs,
             Self::Devices | Self::DeviceDetail => s.nav_devices,
             Self::Fans => s.nav_fans,
+            Self::Rgb => s.nav_rgb,
             Self::Settings => s.nav_settings,
         }
     }
@@ -255,6 +267,37 @@ pub(crate) enum Action {
     StartRenameFan(usize),
     SyncFanToAll(usize),
     SetFanPreset(FanPreset),
+    // Fan / ARGB Lighting
+    RgbToggleEnabled,
+    RgbRescan,
+    RgbSaveMcu,
+    RgbSetSubTab(bool),
+    RgbSetMode(RgbMode),
+    RgbApplyScene(RgbSceneId),
+    RgbSaveActiveScene,
+    RgbSelectColorSlot(bool),
+    RgbSetPresetColor([u8; 3]),
+    RgbApplyFavorite(usize),
+    RgbAddFavorite,
+    RgbPasteHex,
+    RgbCopyHex,
+    RgbHintBrightness,
+    RgbHintSpeed,
+    RgbSelectTempStop(usize),
+    RgbAdjustTempStop(i8),
+    RgbResetTempStops,
+    RgbStartEditHex,
+    RgbSetReverse(bool),
+    RgbSetChannel(u8),
+    RgbAdjustLedCount(i8),
+    RgbSetTempSource(RgbTempSource),
+    RgbToggleNight,
+    RgbCycleNightHours,
+    RgbCycleNightBright,
+    RgbToggleSyncAccent,
+    RgbToggleCritFlash,
+    RgbToggleOffSleep,
+    RgbToggleOffExit,
     // Settings & Diagnostics
     SetPollMs(u64),
     AdjustWarnTemp(i8),
@@ -265,6 +308,7 @@ pub(crate) enum Action {
     ToggleHotkeys,
     ToggleAutostart,
     ToggleTray,
+    ToggleTrayIcon,
     TogglePriority,
     SetTheme(Theme),
     SetLanguage(Language),
@@ -273,6 +317,10 @@ pub(crate) enum Action {
     CopyLog,
     OpenLog,
     OpenGithub,
+    ToggleAutoUpdate,
+    CheckUpdates,
+    ApplyUpdate,
+    OpenUpdateUrl,
     #[cfg(target_os = "windows")]
     RunAsAdmin,
     #[cfg(target_os = "windows")]
@@ -309,6 +357,42 @@ fn action_hint(action: Action, s: &Strings) -> &'static str {
         Action::StartRenameFan(_) => s.fans_rename_hint,
         Action::SyncFanToAll(_) => s.fans_sync,
         Action::SetFanPreset(_) => s.fans_mode_title,
+        Action::RgbSetChannel(_) => s.rgb_channel_hint,
+        Action::RgbStartEditHex => s.rgb_hex_hint,
+        Action::RgbPasteHex => s.rgb_hint_paste_hex,
+        Action::RgbCopyHex => s.rgb_hint_copy_hex,
+        Action::RgbAddFavorite => s.rgb_hint_fav_add,
+        Action::RgbApplyFavorite(_) => s.rgb_fav_save_hint,
+        Action::RgbSetPresetColor(c) if c == deeprust_core::rgb::DEEPCOOL_BRAND_RGB => {
+            s.rgb_hint_deepcool
+        }
+        Action::RgbSetPresetColor(_) => s.rgb_picker_title,
+        Action::RgbSetSubTab(false) => s.rgb_hint_tab_basic,
+        Action::RgbSetSubTab(true) => s.rgb_hint_tab_adv,
+        Action::RgbToggleEnabled => s.rgb_hint_power,
+        Action::RgbRescan => s.rgb_hint_rescan,
+        Action::RgbSaveMcu => s.rgb_hint_save_mcu,
+        Action::RgbApplyScene(_) => s.rgb_hint_scene,
+        Action::RgbSaveActiveScene => s.rgb_hint_scene_save,
+        Action::RgbSelectColorSlot(false) => s.rgb_hint_slot_primary,
+        Action::RgbSelectColorSlot(true) => s.rgb_hint_slot_secondary,
+        Action::RgbHintBrightness => s.rgb_hint_brightness,
+        Action::RgbHintSpeed => s.rgb_hint_speed,
+        Action::RgbSetReverse(_) => s.rgb_hint_direction,
+        Action::RgbAdjustLedCount(_) => s.rgb_hint_led_count,
+        Action::RgbSetTempSource(_) => s.rgb_hint_temp_src,
+        Action::RgbSelectTempStop(_) => s.rgb_hint_temp_stop,
+        Action::RgbAdjustTempStop(_) => s.rgb_hint_temp_step,
+        Action::RgbResetTempStops => s.rgb_hint_temp_reset,
+        Action::RgbToggleNight => s.rgb_hint_night_toggle,
+        Action::RgbCycleNightHours => s.rgb_hint_night_hours,
+        Action::RgbCycleNightBright => s.rgb_hint_night_bright,
+        Action::RgbToggleSyncAccent => s.rgb_hint_sync_accent,
+        Action::RgbToggleCritFlash => s.rgb_hint_crit_flash,
+        Action::RgbToggleOffSleep => s.rgb_hint_off_sleep,
+        Action::RgbToggleOffExit => s.rgb_hint_off_exit,
+        Action::RgbSetMode(m) if m.is_mcu_mode() => s.rgb_hint_mode_mcu,
+        Action::RgbSetMode(_) => s.rgb_effects_title,
         Action::SetPollMs(_) => s.hint_poll,
         Action::AdjustWarnTemp(_) => s.hint_alert_warn,
         Action::AdjustCritTemp(_) => s.hint_alert_crit,
@@ -318,6 +402,7 @@ fn action_hint(action: Action, s: &Strings) -> &'static str {
         Action::ToggleHotkeys => s.hint_hotkeys,
         Action::ToggleAutostart => s.hint_autostart,
         Action::ToggleTray => s.hint_tray,
+        Action::ToggleTrayIcon => s.hint_tray_icon,
         Action::TogglePriority => s.hint_priority,
         Action::SetLanguage(_) => s.hint_language,
         Action::ToggleDemo => s.hint_demo,
@@ -325,6 +410,10 @@ fn action_hint(action: Action, s: &Strings) -> &'static str {
         Action::CopyLog => s.hint_copy_log,
         Action::OpenLog => s.hint_open_log,
         Action::OpenGithub => s.set_github,
+        Action::ToggleAutoUpdate => s.hint_auto_update,
+        Action::CheckUpdates => s.hint_check_updates,
+        Action::ApplyUpdate => s.hint_update_now,
+        Action::OpenUpdateUrl => s.hint_open_release,
         #[cfg(target_os = "windows")]
         Action::RunAsAdmin => s.hint_run_admin,
         #[cfg(target_os = "windows")]
@@ -341,6 +430,7 @@ enum DragState {
     CurvePoint(usize),
     SliderRampUp,
     SliderRampDown,
+    Rgb(RgbSlider),
 }
 
 #[derive(Default)]
@@ -545,6 +635,7 @@ fn apply_ipc_state_reply(cfg: &mut Config, reply: &str) -> bool {
                 }
             }
             "hide_to_tray" => set_b(&mut cfg.hide_to_tray, v, &mut changed),
+            "show_tray_icon" => set_b(&mut cfg.show_tray_icon, v, &mut changed),
             "high_priority" => set_b(&mut cfg.high_priority, v, &mut changed),
             "warn_temp_c" => {
                 if let Ok(n) = v.parse::<u32>() {
@@ -639,6 +730,8 @@ fn tray_labels_for(lang: ResolvedLang) -> TrayLabels {
         mode_psu: s.tray_mode_psu,
         toggle_auto: s.tray_toggle_auto,
         toggle_power: s.tray_toggle_power,
+        rgb_toggle: s.tray_rgb_toggle,
+        rgb_next_scene: s.tray_rgb_next_scene,
         quit: s.tray_quit,
     }
 }
@@ -732,7 +825,6 @@ struct App {
     tray: Option<TrayHandle>,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     instance_guard: Option<SingleInstanceGuard>,
-    start_minimized: bool,
     window_visible: bool,
     text: TextRenderer,
     cfg: Config,
@@ -742,6 +834,24 @@ struct App {
     fans_session_unlock_override: bool,
     fan_controller: FanController,
     fan_states: Vec<FanChannelState>,
+    rgb_cfg: RgbConfig,
+    rgb_cfg_path: PathBuf,
+    rgb_controller: RgbController,
+    rgb_edit_secondary: bool,
+    rgb_advanced_tab: bool,
+    rgb_hue: f32,
+    rgb_sat: f32,
+    rgb_val: f32,
+    rgb_fav_cursor: usize,
+    rgb_editing_hex: bool,
+    rgb_hex_buf: String,
+    rgb_selected_stop: usize,
+    rgb_saved_mcu_until: Option<Instant>,
+    rgb_toml_sig: Option<(u64, Option<SystemTime>)>,
+    next_rgb_tick: Option<Instant>,
+    last_rgb_ui_redraw: Instant,
+    last_rgb_drag_push: Instant,
+    ctrl_held: bool,
     pawnio_setup: PawnIoSetupState,
     pawnio_setup_pending: bool,
     last_pawnio_check: Instant,
@@ -778,6 +888,8 @@ struct App {
     last_theme_check: Instant,
     saved_until: Option<Instant>,
     copied_until: Option<Instant>,
+    updater: UpdateManager,
+    pending_update_restart: bool,
     log_tail_cache: String,
     log_tail_sig: Option<(u64, Option<SystemTime>)>,
     storage_scroll: f32,
@@ -809,6 +921,46 @@ fn format_tx_summary(packet: &[u8; 64], active_len: usize) -> String {
         format!("TX ({active_len}B, chk=0x{chk:02x}): {hex} ...")
     } else {
         format!("TX ({active_len}B): {hex} ...")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FullLayout {
+    uw: i32,
+    uh: i32,
+    scale: f32,
+    header_h: i32,
+    rail_w: i32,
+    footer_h: i32,
+    ox: i32,
+    oy: i32,
+}
+
+impl FullLayout {
+    fn compute(uw: usize, uh: usize) -> Self {
+        let uw_i = uw as i32;
+        let uh_i = uh as i32;
+        let scale = (uw as f32 / BASE_W as f32)
+            .min(uh as f32 / BASE_H as f32)
+            .max(0.25);
+        let si = |v: i32| (v as f32 * scale).round() as i32;
+        let header_h = si(HEADER_H);
+        let rail_w = si(RAIL_W);
+        let footer_h = si(FOOTER_H);
+        let inner_w = (uw_i - rail_w).max(0);
+        let inner_h = (uh_i - header_h - footer_h).max(0);
+        let ox = (inner_w - si(BASE_W - RAIL_W)) / 2;
+        let oy = (inner_h - si(BASE_H - HEADER_H - FOOTER_H)) / 2;
+        Self {
+            uw: uw_i,
+            uh: uh_i,
+            scale,
+            header_h,
+            rail_w,
+            footer_h,
+            ox,
+            oy,
+        }
     }
 }
 
@@ -865,11 +1017,28 @@ impl App {
         }
         let mut fan_controller = FanController::new(demo_mode);
 
+        let rgb_cfg_path = RgbConfig::default_path();
+        let rgb_cfg = RgbConfig::load_or_default(&rgb_cfg_path);
+        let init_rgb_hsv = rgb_to_hsv(rgb_cfg.primary_color);
+        let mut rgb_controller = RgbController::new(demo_mode);
+
         let mut collector = TelemetryCollector::new(demo_mode);
         let mut snap = collector.sample();
         snap.apply_psu_rating(cfg.psu_rated_w);
         let specs = SystemSpecs::collect(demo_mode);
         let fan_states = fan_controller.update(&fan_cfg, snap.cpu_temp_c, &snap.fans, 0.25);
+        let init_rgb_temp = match rgb_cfg.temp_source {
+            RgbTempSource::Cpu => snap.cpu_temp_c,
+            RgbTempSource::Gpu => snap
+                .gpus
+                .first()
+                .map(|g| g.temp_c)
+                .unwrap_or(snap.gpu_temp_c),
+        };
+        let rgb_toml_sig = std::fs::metadata(&rgb_cfg_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let next_rgb_tick = rgb_controller.update(&rgb_cfg, init_rgb_temp, cfg.crit_temp_c, false);
 
         let initial_mode = initial_cycle_mode(&cfg);
         let now = Instant::now();
@@ -878,7 +1047,7 @@ impl App {
         } else {
             true
         };
-        let window_visible = !start_minimized || tray.is_none();
+        let window_visible = !start_minimized || !cfg.show_tray_icon || tray.is_none();
 
         let mut app = Self {
             window: None,
@@ -886,7 +1055,6 @@ impl App {
             surface: None,
             tray,
             instance_guard,
-            start_minimized,
             window_visible,
             text: TextRenderer::load_system_font(),
             cfg,
@@ -896,6 +1064,24 @@ impl App {
             fans_session_unlock_override: fans_unlocked_override,
             fan_controller,
             fan_states,
+            rgb_cfg,
+            rgb_cfg_path,
+            rgb_controller,
+            rgb_edit_secondary: false,
+            rgb_advanced_tab: false,
+            rgb_hue: init_rgb_hsv.0,
+            rgb_sat: init_rgb_hsv.1,
+            rgb_val: init_rgb_hsv.2,
+            rgb_fav_cursor: 0,
+            rgb_editing_hex: false,
+            rgb_hex_buf: String::new(),
+            rgb_selected_stop: 0,
+            rgb_saved_mcu_until: None,
+            rgb_toml_sig,
+            next_rgb_tick,
+            last_rgb_ui_redraw: now,
+            last_rgb_drag_push: now.checked_sub(Duration::from_millis(50)).unwrap_or(now),
+            ctrl_held: false,
             pawnio_setup: if demo_mode {
                 PawnIoSetupState::NotApplicable
             } else {
@@ -936,6 +1122,8 @@ impl App {
             last_theme_check: now,
             saved_until: None,
             copied_until: None,
+            updater: UpdateManager::new(),
+            pending_update_restart: false,
             log_tail_cache: String::new(),
             log_tail_sig: None,
             storage_scroll: 0.0,
@@ -1081,7 +1269,7 @@ impl App {
     fn notify_daemon_if_active(&mut self) {
         if !self.demo_mode && matches!(self.conn, ConnectionMode::Daemon) {
             let cmd = format!(
-                "SET screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={} hide_to_tray={} high_priority={} warn_temp_c={} crit_temp_c={} blank_on_sleep={} blank_on_lock={} blank_on_exit={} cycle_cpu={} cycle_gpu={} cycle_psu={} hotkeys_enabled={}",
+                "SET screen_on={} mode={} auto_cycle={} unit={} rotate_secs={} poll_ms={} fan_sensor={} psu_rated_w={} hide_to_tray={} show_tray_icon={} high_priority={} warn_temp_c={} crit_temp_c={} blank_on_sleep={} blank_on_lock={} blank_on_exit={} cycle_cpu={} cycle_gpu={} cycle_psu={} hotkeys_enabled={}",
                 u8::from(self.cfg.screen_on),
                 self.cfg.mode.as_str(),
                 u8::from(self.cfg.auto_cycle),
@@ -1091,6 +1279,7 @@ impl App {
                 encode_ipc_value(&self.cfg.fan_sensor),
                 self.cfg.psu_rated_w,
                 u8::from(self.cfg.hide_to_tray),
+                u8::from(self.cfg.show_tray_icon),
                 u8::from(self.cfg.high_priority),
                 self.cfg.warn_temp_c,
                 self.cfg.crit_temp_c,
@@ -1135,6 +1324,7 @@ impl App {
                     platform::apply_priority(self.cfg.high_priority);
                     if let Some(ref tray) = self.tray {
                         tray.set_hotkeys_enabled(self.cfg.hotkeys_enabled);
+                        tray.set_icon_visible(self.cfg.show_tray_icon);
                     }
                     self.snap.apply_psu_rating(self.cfg.psu_rated_w);
                 }
@@ -1266,6 +1456,10 @@ impl App {
         let now = Instant::now();
         self.poll_daemon_if_active(now);
         self.try_reconnect();
+        let _ = self.updater.poll();
+        if self.cfg.auto_update && !self.demo_mode && self.updater.should_auto_check(now) {
+            self.updater.start_check(env!("CARGO_PKG_VERSION"), true);
+        }
 
         if !self.demo_mode
             && !self.fan_controller.status().available
@@ -1304,6 +1498,7 @@ impl App {
             &self.snap.fans,
             dt_secs,
         );
+        self.tick_rgb(false);
 
         let fan_rpm = self.snap.fan_rpm(&self.cfg.fan_sensor);
         let rot = Duration::from_secs(self.cfg.rotate_interval.secs());
@@ -1337,6 +1532,36 @@ impl App {
         if let Some(until) = self.flash_mb_hint_until {
             if now >= until {
                 self.flash_mb_hint_until = None;
+            }
+        }
+        if let Some(until) = self.rgb_saved_mcu_until {
+            if now >= until {
+                self.rgb_saved_mcu_until = None;
+            }
+        }
+        // Hot-reload rgb.toml if changed externally via CLI or MCP.
+        if !self.demo_mode {
+            if let Ok(meta) = std::fs::metadata(&self.rgb_cfg_path) {
+                let sig = Some((meta.len(), meta.modified().ok()));
+                if sig != self.rgb_toml_sig {
+                    self.rgb_toml_sig = sig;
+                    self.rgb_cfg = RgbConfig::load_or_default(&self.rgb_cfg_path);
+                    self.sync_rgb_hsv_from_current();
+                    self.tick_rgb(true);
+                }
+            }
+        }
+        if self.rgb_cfg.sync_accent {
+            let accent_u32 = Palette::for_theme(self.cfg.theme, self.cached_sys_dark).accent;
+            let accent_rgb = [
+                ((accent_u32 >> 16) & 0xFF) as u8,
+                ((accent_u32 >> 8) & 0xFF) as u8,
+                (accent_u32 & 0xFF) as u8,
+            ];
+            if self.rgb_cfg.primary_color != accent_rgb {
+                self.rgb_cfg.primary_color = accent_rgb;
+                self.sync_rgb_hsv_from_current();
+                self.tick_rgb(true);
             }
         }
         if self.active_page == Page::Settings && self.window_visible {
@@ -1375,15 +1600,26 @@ impl App {
                 logger::log_info("tray: toggle auto cycle");
                 self.handle_action(Action::ToggleAutoCycle);
             }
+            TrayEvent::ToggleRgb => {
+                logger::log_info("hotkey/tray: toggle RGB");
+                self.handle_action(Action::RgbToggleEnabled);
+            }
+            TrayEvent::CycleRgbScene => {
+                let next = self.rgb_cfg.active_scene.unwrap_or(RgbSceneId::Work).next();
+                logger::log_info(&format!("hotkey/tray: RGB scene -> {}", next.as_str()));
+                self.handle_action(Action::RgbApplyScene(next));
+            }
             TrayEvent::SystemSleep => {
                 self.suppressed_by_sleep = true;
                 logger::log_info("power event: system sleep");
+                self.tick_rgb(true);
                 self.push_packet();
                 self.request_redraw();
             }
             TrayEvent::SystemWake => {
                 self.suppressed_by_sleep = false;
                 logger::log_info("power event: system wake");
+                self.tick_rgb(true);
                 self.push_packet();
                 self.request_redraw();
             }
@@ -1399,7 +1635,7 @@ impl App {
                 self.push_packet();
                 self.request_redraw();
             }
-            TrayEvent::Quit => self.quit_cleanly(event_loop),
+            TrayEvent::SystemShutdown | TrayEvent::Quit => self.quit_cleanly(event_loop),
         }
     }
 
@@ -1407,9 +1643,34 @@ impl App {
         logger::log_info("gui exiting");
         // Critical safety invariant: always restore motherboard/BIOS fan control before exit!
         self.fan_controller.restore_motherboard_control();
+        if self.rgb_cfg.off_on_exit && !self.demo_mode {
+            self.rgb_controller.turn_off();
+        }
         if self.cfg.blank_on_exit && !self.demo_mode {
             if let ConnectionMode::Direct(ref mut dev) = self.conn {
                 let _ = dev.write_report(&build_close_report(dev.info.protocol));
+            }
+        }
+        if self.pending_update_restart {
+            self.pending_update_restart = false;
+            if let Err(e) = self.updater.apply_staged(true, !self.window_visible) {
+                logger::log_warn(&format!("updater: failed to apply update on restart: {e}"));
+                let url = self
+                    .updater
+                    .available_release_url()
+                    .unwrap_or(GITHUB_RELEASES_URL)
+                    .to_string();
+                let _ = platform::open_path_in_os(Path::new(&url));
+            }
+        } else if self.cfg.auto_update && !self.demo_mode && self.updater.staged_update().is_some()
+        {
+            let is_dev = std::env::current_exe()
+                .map(|p| is_dev_build_path(&p))
+                .unwrap_or(false);
+            if !is_dev {
+                if let Err(e) = self.updater.apply_staged(false, false) {
+                    logger::log_warn(&format!("updater: failed to auto-apply on exit: {e}"));
+                }
             }
         }
         let _ = self.tray.take();
@@ -1671,6 +1932,260 @@ impl App {
                     self.save_fan_config();
                 }
             }
+            Action::RgbToggleEnabled => {
+                self.rgb_cfg.enabled = !self.rgb_cfg.enabled;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbRescan => {
+                self.rgb_controller.rescan();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSaveMcu => {
+                match self.rgb_controller.save_to_mcu(&self.rgb_cfg) {
+                    Ok(()) => {
+                        self.rgb_saved_mcu_until = Some(Instant::now() + Duration::from_secs(2));
+                        logger::log_info("rgb: committed current state to Aura MCU");
+                    }
+                    Err(e) => logger::log_warn(&format!("rgb: save_to_mcu failed: {e}")),
+                }
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSetSubTab(adv) => {
+                self.rgb_advanced_tab = adv;
+                self.drag_state = None;
+                self.sync_rgb_hsv_from_current();
+                self.request_redraw();
+                return;
+            }
+            Action::RgbApplyScene(scene) => {
+                self.rgb_cfg.apply_scene(scene);
+                self.sync_rgb_hsv_from_current();
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSaveActiveScene => {
+                let sc = self.rgb_cfg.active_scene.unwrap_or(RgbSceneId::Work);
+                self.rgb_cfg.save_current_to_scene(sc);
+                self.save_rgb_config();
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSetMode(mode) => {
+                self.rgb_cfg.mode = mode;
+                self.rgb_cfg.enabled = mode != RgbMode::Off;
+                self.rgb_cfg.active_scene = None;
+                if !mode.uses_secondary_color() {
+                    self.rgb_edit_secondary = false;
+                }
+                self.sync_rgb_hsv_from_current();
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSelectColorSlot(secondary) => {
+                self.rgb_edit_secondary = secondary;
+                self.sync_rgb_hsv_from_current();
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSetPresetColor(rgb) => {
+                self.apply_edited_rgb_color(rgb);
+                return;
+            }
+            Action::RgbApplyFavorite(idx) => {
+                if let Some(&c) = self.rgb_cfg.favorites.get(idx) {
+                    self.apply_edited_rgb_color(c);
+                }
+                return;
+            }
+            Action::RgbAddFavorite => {
+                let cur = self.current_edited_rgb_color();
+                if !self.rgb_cfg.favorites.contains(&cur) {
+                    let idx = self.rgb_fav_cursor % FAVORITE_COUNT;
+                    self.rgb_cfg.favorites[idx] = cur;
+                    self.rgb_fav_cursor = (idx + 1) % FAVORITE_COUNT;
+                    self.save_rgb_config();
+                }
+                self.request_redraw();
+                return;
+            }
+            Action::RgbPasteHex => {
+                if let Some(txt) = platform::read_from_clipboard() {
+                    let cleaned = txt.trim();
+                    if let Some(rgb) = parse_hex_color(cleaned) {
+                        self.rgb_editing_hex = false;
+                        self.rgb_hex_buf.clear();
+                        self.apply_edited_rgb_color(rgb);
+                        return;
+                    }
+                }
+                self.request_redraw();
+                return;
+            }
+            Action::RgbCopyHex => {
+                let hex = format_hex_color(self.current_edited_rgb_color());
+                let _ = platform::copy_to_clipboard(&hex);
+                self.copied_until = Some(Instant::now() + Duration::from_secs(2));
+                self.request_redraw();
+                return;
+            }
+            Action::RgbHintBrightness | Action::RgbHintSpeed => {
+                return;
+            }
+            Action::RgbSelectTempStop(idx) => {
+                self.rgb_selected_stop = idx.min(3);
+                self.sync_rgb_hsv_from_current();
+                self.request_redraw();
+                return;
+            }
+            Action::RgbAdjustTempStop(delta) => {
+                let i = self.rgb_selected_stop.min(3);
+                let min_t = if i == 0 {
+                    20
+                } else {
+                    self.rgb_cfg.temp_stops[i - 1].0.saturating_add(2)
+                };
+                let max_t = if i >= 3 {
+                    110
+                } else {
+                    self.rgb_cfg.temp_stops[i + 1].0.saturating_sub(2)
+                };
+                let next_t = (self.rgb_cfg.temp_stops[i].0 as i16 + delta as i16)
+                    .clamp(min_t as i16, max_t as i16) as u8;
+                self.rgb_cfg.temp_stops[i].0 = next_t;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbResetTempStops => {
+                self.rgb_cfg.temp_stops = DEFAULT_TEMP_STOPS;
+                self.sync_rgb_hsv_from_current();
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbStartEditHex => {
+                let cur = self.current_edited_rgb_color();
+                self.rgb_editing_hex = true;
+                self.rgb_hex_buf = format_hex_color(cur);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbToggleNight => {
+                self.rgb_cfg.night_enabled = !self.rgb_cfg.night_enabled;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbCycleNightHours => {
+                const RANGES: [(u8, u8); 4] = [(23, 7), (22, 7), (21, 8), (0, 6)];
+                let cur = (self.rgb_cfg.night_start_hour, self.rgb_cfg.night_end_hour);
+                let next = match RANGES.iter().position(|&p| p == cur) {
+                    Some(i) => RANGES[(i + 1) % RANGES.len()],
+                    None => RANGES[0],
+                };
+                self.rgb_cfg.night_start_hour = next.0;
+                self.rgb_cfg.night_end_hour = next.1;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbCycleNightBright => {
+                const LEVELS: [u8; 5] = [10, 15, 25, 35, 50];
+                let next = match LEVELS
+                    .iter()
+                    .position(|&v| v == self.rgb_cfg.night_brightness)
+                {
+                    Some(i) => LEVELS[(i + 1) % LEVELS.len()],
+                    None => 25,
+                };
+                self.rgb_cfg.night_brightness = next;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbToggleSyncAccent => {
+                self.rgb_cfg.sync_accent = !self.rgb_cfg.sync_accent;
+                if self.rgb_cfg.sync_accent {
+                    let accent_u32 =
+                        Palette::for_theme(self.cfg.theme, self.cached_sys_dark).accent;
+                    self.rgb_cfg.primary_color = [
+                        ((accent_u32 >> 16) & 0xFF) as u8,
+                        ((accent_u32 >> 8) & 0xFF) as u8,
+                        (accent_u32 & 0xFF) as u8,
+                    ];
+                    self.sync_rgb_hsv_from_current();
+                }
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbToggleCritFlash => {
+                self.rgb_cfg.crit_alert_flash = !self.rgb_cfg.crit_alert_flash;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSetReverse(rev) => {
+                self.rgb_cfg.reverse = rev;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbSetChannel(ch) => {
+                self.rgb_cfg.target_channel = ch;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbAdjustLedCount(delta) => {
+                let next = (self.rgb_cfg.led_count as i16 + delta as i16)
+                    .clamp(1, MAX_CONFIG_LEDS as i16) as u8;
+                if next != self.rgb_cfg.led_count {
+                    self.rgb_cfg.led_count = next;
+                    self.save_rgb_config();
+                    self.tick_rgb(true);
+                    self.request_redraw();
+                }
+                return;
+            }
+            Action::RgbSetTempSource(src) => {
+                self.rgb_cfg.temp_source = src;
+                self.save_rgb_config();
+                self.tick_rgb(true);
+                self.request_redraw();
+                return;
+            }
+            Action::RgbToggleOffSleep => {
+                self.rgb_cfg.off_on_sleep = !self.rgb_cfg.off_on_sleep;
+                self.save_rgb_config();
+                self.request_redraw();
+                return;
+            }
+            Action::RgbToggleOffExit => {
+                self.rgb_cfg.off_on_exit = !self.rgb_cfg.off_on_exit;
+                self.save_rgb_config();
+                self.request_redraw();
+                return;
+            }
             Action::SetPollMs(ms) => {
                 self.cfg.poll_ms = ms;
                 self.next_tick = Instant::now() + Duration::from_millis(ms);
@@ -1720,6 +2235,15 @@ impl App {
             }
             Action::ToggleTray => {
                 self.cfg.hide_to_tray = !self.cfg.hide_to_tray;
+                save_cfg = true;
+                sync_hw = true;
+            }
+            Action::ToggleTrayIcon => {
+                self.cfg.show_tray_icon = !self.cfg.show_tray_icon;
+                if let Some(ref tray) = self.tray {
+                    tray.set_icon_visible(self.cfg.show_tray_icon);
+                }
+                logger::log_info(&format!("tray icon visible -> {}", self.cfg.show_tray_icon));
                 save_cfg = true;
                 sync_hw = true;
             }
@@ -1783,6 +2307,8 @@ impl App {
                     self.conn = c;
                     self.last_daemon_poll = Instant::now();
                 }
+                self.rgb_controller = RgbController::new(self.demo_mode);
+                self.tick_rgb(true);
                 logger::log_info(&format!("demo mode -> {}", self.demo_mode));
                 sync_hw = true;
             }
@@ -1821,6 +2347,32 @@ impl App {
             Action::OpenGithub => {
                 let _ = platform::open_path_in_os(Path::new(GITHUB_URL));
             }
+            Action::ToggleAutoUpdate => {
+                self.cfg.auto_update = !self.cfg.auto_update;
+                logger::log_info(&format!("auto update -> {}", self.cfg.auto_update));
+                if self.cfg.auto_update && !self.demo_mode {
+                    self.updater.schedule_soon();
+                }
+                save_cfg = true;
+            }
+            Action::CheckUpdates => {
+                if !self.updater.is_busy() {
+                    self.updater.start_check(env!("CARGO_PKG_VERSION"), true);
+                }
+            }
+            Action::ApplyUpdate => {
+                if self.updater.staged_update().is_some() {
+                    self.pending_update_restart = true;
+                }
+            }
+            Action::OpenUpdateUrl => {
+                let url = self
+                    .updater
+                    .available_release_url()
+                    .unwrap_or(GITHUB_RELEASES_URL)
+                    .to_string();
+                let _ = platform::open_path_in_os(Path::new(&url));
+            }
             #[cfg(target_os = "windows")]
             Action::RunAsAdmin => {
                 let mut args = format_relaunch_args(std::env::args().skip(1));
@@ -1831,6 +2383,7 @@ impl App {
                 if platform::relaunch_elevated(&args) {
                     logger::log_info("relaunched elevated");
                     self.fan_controller.restore_motherboard_control();
+                    self.updater = UpdateManager::new();
                     let _ = self.tray.take();
                     let _ = self.instance_guard.take();
                     std::process::exit(0);
@@ -1894,11 +2447,204 @@ impl App {
         self.request_redraw();
     }
 
+    fn rgb_temp_c(&self) -> f32 {
+        match self.rgb_cfg.temp_source {
+            RgbTempSource::Cpu => self.snap.cpu_temp_c,
+            RgbTempSource::Gpu => self
+                .snap
+                .gpus
+                .get(self.selected_gpu_idx)
+                .or_else(|| self.snap.gpus.first())
+                .map(|g| g.temp_c)
+                .unwrap_or(self.snap.gpu_temp_c),
+        }
+    }
+
+    fn current_edited_rgb_color(&self) -> [u8; 3] {
+        if self.rgb_cfg.effective_mode() == RgbMode::TempReactive {
+            self.rgb_cfg.temp_stops[self.rgb_selected_stop.min(3)].1
+        } else if self.rgb_edit_secondary {
+            self.rgb_cfg.secondary_color
+        } else {
+            self.rgb_cfg.primary_color
+        }
+    }
+
+    fn sync_rgb_hsv_from_current(&mut self) {
+        let cur = self.current_edited_rgb_color();
+        let (h, s, v) = rgb_to_hsv(cur);
+        // Preserve previous Hue when saturation or value hits 0 (grayscale) so picker doesn't jump to red!
+        if s > 0.01 && v > 0.01 {
+            self.rgb_hue = h;
+        }
+        self.rgb_sat = s;
+        self.rgb_val = v;
+    }
+
+    fn apply_edited_rgb_color(&mut self, rgb: [u8; 3]) {
+        if self.rgb_cfg.effective_mode() == RgbMode::TempReactive {
+            self.rgb_cfg.temp_stops[self.rgb_selected_stop.min(3)].1 = rgb;
+        } else if self.rgb_edit_secondary {
+            self.rgb_cfg.secondary_color = rgb;
+            self.rgb_cfg.active_scene = None;
+        } else {
+            self.rgb_cfg.primary_color = rgb;
+            self.rgb_cfg.sync_accent = false;
+            self.rgb_cfg.active_scene = None;
+        }
+        self.sync_rgb_hsv_from_current();
+        self.save_rgb_config();
+        self.tick_rgb(true);
+        self.request_redraw();
+    }
+
+    fn commit_rgb_hex_edit(&mut self) {
+        if let Some(rgb) = parse_hex_color(&self.rgb_hex_buf) {
+            self.apply_edited_rgb_color(rgb);
+        }
+        self.rgb_editing_hex = false;
+        self.rgb_hex_buf.clear();
+    }
+
+    fn tick_rgb(&mut self, force: bool) {
+        let temp_c = self.rgb_temp_c();
+        if force {
+            self.rgb_controller.invalidate_cache();
+        }
+        self.next_rgb_tick = self.rgb_controller.update(
+            &self.rgb_cfg,
+            temp_c,
+            self.cfg.crit_temp_c,
+            self.suppressed_by_sleep,
+        );
+    }
+
+    fn save_rgb_config(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        if let Err(e) = self.rgb_cfg.save(&self.rgb_cfg_path) {
+            logger::log_warn(&format!(
+                "failed to save RGB config {}: {e}",
+                self.rgb_cfg_path.display()
+            ));
+        } else {
+            self.rgb_toml_sig = std::fs::metadata(&self.rgb_cfg_path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()));
+        }
+    }
+
     fn apply_drag(&mut self, px: f32, py: f32) {
         let Some(drag) = self.drag_state else {
             return;
         };
         let (ox, oy, scale) = self.last_xform;
+        if let DragState::Rgb(slider) = drag {
+            let mut changed = false;
+            match slider {
+                RgbSlider::SvSquare => {
+                    let (s, v) = screen_to_sv(px, py, ox, oy, scale);
+                    self.rgb_sat = s;
+                    self.rgb_val = v;
+                    let rgb = hsv_to_rgb(self.rgb_hue, s, v);
+                    let slot = if self.rgb_cfg.effective_mode() == RgbMode::TempReactive {
+                        &mut self.rgb_cfg.temp_stops[self.rgb_selected_stop.min(3)].1
+                    } else if self.rgb_edit_secondary {
+                        self.rgb_cfg.active_scene = None;
+                        &mut self.rgb_cfg.secondary_color
+                    } else {
+                        self.rgb_cfg.sync_accent = false;
+                        self.rgb_cfg.active_scene = None;
+                        &mut self.rgb_cfg.primary_color
+                    };
+                    if *slot != rgb {
+                        *slot = rgb;
+                        changed = true;
+                    }
+                }
+                RgbSlider::HueBar => {
+                    let h = screen_to_hue(py, oy, scale);
+                    self.rgb_hue = h;
+                    let rgb = hsv_to_rgb(h, self.rgb_sat.max(0.02), self.rgb_val.max(0.05));
+                    let slot = if self.rgb_cfg.effective_mode() == RgbMode::TempReactive {
+                        &mut self.rgb_cfg.temp_stops[self.rgb_selected_stop.min(3)].1
+                    } else if self.rgb_edit_secondary {
+                        self.rgb_cfg.active_scene = None;
+                        &mut self.rgb_cfg.secondary_color
+                    } else {
+                        self.rgb_cfg.sync_accent = false;
+                        self.rgb_cfg.active_scene = None;
+                        &mut self.rgb_cfg.primary_color
+                    };
+                    if *slot != rgb {
+                        *slot = rgb;
+                        changed = true;
+                    }
+                }
+                RgbSlider::Red | RgbSlider::Green | RgbSlider::Blue => {
+                    let frac = screen_x_to_rgb_frac(
+                        px,
+                        ox,
+                        scale,
+                        RGB_COLOR_SLIDER_X0,
+                        RGB_COLOR_SLIDER_X1,
+                    );
+                    let v = (frac * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let idx = match slider {
+                        RgbSlider::Red => 0,
+                        RgbSlider::Green => 1,
+                        _ => 2,
+                    };
+                    let mut new_rgb = self.current_edited_rgb_color();
+                    if new_rgb[idx] != v {
+                        new_rgb[idx] = v;
+                        if self.rgb_cfg.effective_mode() == RgbMode::TempReactive {
+                            self.rgb_cfg.temp_stops[self.rgb_selected_stop.min(3)].1 = new_rgb;
+                        } else if self.rgb_edit_secondary {
+                            self.rgb_cfg.secondary_color = new_rgb;
+                            self.rgb_cfg.active_scene = None;
+                        } else {
+                            self.rgb_cfg.primary_color = new_rgb;
+                            self.rgb_cfg.sync_accent = false;
+                            self.rgb_cfg.active_scene = None;
+                        }
+                        self.sync_rgb_hsv_from_current();
+                        changed = true;
+                    }
+                }
+                RgbSlider::Brightness => {
+                    let frac =
+                        screen_x_to_rgb_frac(px, ox, scale, RGB_BR_SLIDER_X0, RGB_BR_SLIDER_X1);
+                    let v = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if self.rgb_cfg.brightness != v {
+                        self.rgb_cfg.brightness = v;
+                        changed = true;
+                    }
+                }
+                RgbSlider::Speed => {
+                    let frac =
+                        screen_x_to_rgb_frac(px, ox, scale, RGB_SP_SLIDER_X0, RGB_SP_SLIDER_X1);
+                    let v = (1.0 + frac * 9.0).round().clamp(1.0, 10.0) as u8;
+                    if self.rgb_cfg.speed != v {
+                        self.rgb_cfg.speed = v;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.drag_dirty = true;
+                let now = Instant::now();
+                if now.saturating_duration_since(self.last_rgb_drag_push)
+                    >= Duration::from_millis(50)
+                {
+                    self.last_rgb_drag_push = now;
+                    self.tick_rgb(true);
+                }
+                self.request_redraw();
+            }
+            return;
+        }
         let Some(ch) = self.fan_cfg.channels.get_mut(self.selected_fan_idx) else {
             return;
         };
@@ -1932,6 +2678,7 @@ impl App {
                     changed = true;
                 }
             }
+            DragState::Rgb(_) => {}
         }
         if changed {
             self.drag_dirty = true;
@@ -1977,19 +2724,6 @@ impl App {
             let uw = w.get() as usize;
             let uh = h.get() as usize;
             if uw.checked_mul(uh).is_some_and(|n| buffer.len() >= n) {
-                let scale = (uw as f32 / logical_w as f32)
-                    .min(uh as f32 / logical_h as f32)
-                    .max(0.5);
-                let si = |v: i32| (v as f32 * scale).round() as i32;
-                let sf = |v: f32| v * scale;
-
-                let ox = ((uw as i32) - si(logical_w)) / 2;
-                let oy = ((uh as i32) - si(logical_h)) / 2;
-                self.last_xform = (ox, oy, scale);
-                let r = |x: i32, y: i32, rw: i32, rh: i32| {
-                    Rect::new(ox + si(x), oy + si(y), si(rw), si(rh))
-                };
-
                 let sys_dark = if self.cfg.theme == Theme::System {
                     if self.last_theme_check.elapsed() >= Duration::from_secs(2) {
                         self.cached_sys_dark = platform::system_prefers_dark();
@@ -2005,6 +2739,17 @@ impl App {
                 self.hits.clear();
 
                 if compact {
+                    let scale = (uw as f32 / logical_w as f32)
+                        .min(uh as f32 / logical_h as f32)
+                        .max(0.25);
+                    let si = |v: i32| (v as f32 * scale).round() as i32;
+                    let sf = |v: f32| v * scale;
+                    let ox = ((uw as i32) - si(logical_w)) / 2;
+                    let oy = ((uh as i32) - si(logical_h)) / 2;
+                    self.last_xform = (ox, oy, scale);
+                    let r = |x: i32, y: i32, rw: i32, rh: i32| {
+                        Rect::new(ox + si(x), oy + si(y), si(rw), si(rh))
+                    };
                     self.render_compact(
                         &mut fb,
                         ox,
@@ -2019,11 +2764,16 @@ impl App {
                         sf,
                     );
                 } else {
+                    let layout = FullLayout::compute(uw, uh);
+                    let si = |v: i32| (v as f32 * layout.scale).round() as i32;
+                    let sf = |v: f32| v * layout.scale;
+                    self.last_xform = (layout.ox, layout.oy, layout.scale);
+                    let r = |x: i32, y: i32, rw: i32, rh: i32| {
+                        Rect::new(layout.ox + si(x), layout.oy + si(y), si(rw), si(rh))
+                    };
                     self.render_full(
                         &mut fb,
-                        ox,
-                        oy,
-                        scale,
+                        layout,
                         resolved_lang,
                         &p,
                         s_tbl,
@@ -2156,9 +2906,7 @@ impl App {
     fn render_full(
         &mut self,
         fb: &mut Canvas<'_>,
-        ox: i32,
-        oy: i32,
-        scale: f32,
+        layout: FullLayout,
         resolved_lang: ResolvedLang,
         p: &Palette,
         s: &Strings,
@@ -2167,6 +2915,18 @@ impl App {
         si: impl Fn(i32) -> i32,
         sf: impl Fn(f32) -> f32,
     ) {
+        let FullLayout {
+            uw,
+            uh,
+            scale,
+            header_h,
+            rail_w,
+            footer_h,
+            ox,
+            oy,
+        } = layout;
+        let foot_y = uh - footer_h;
+
         // ---- Active Content Screen (rendered before fixed chrome) ----
         let cfg_path_str = self.cfg_path.display().to_string();
         let log_path_str = logger::log_path().display().to_string();
@@ -2184,6 +2944,18 @@ impl App {
             fan_cfg: &self.fan_cfg,
             fan_states: &self.fan_states,
             fan_status: self.fan_controller.status(),
+            rgb_cfg: &self.rgb_cfg,
+            rgb_status: self.rgb_controller.status(),
+            rgb_phase: self.rgb_controller.phase(),
+            rgb_edit_secondary: self.rgb_edit_secondary,
+            rgb_editing_hex: self.rgb_editing_hex,
+            rgb_hex_buf: &self.rgb_hex_buf,
+            rgb_selected_stop: self.rgb_selected_stop,
+            rgb_saved_mcu_flash: self.rgb_saved_mcu_until.is_some(),
+            rgb_advanced_tab: self.rgb_advanced_tab,
+            rgb_hue: self.rgb_hue,
+            rgb_sat: self.rgb_sat,
+            rgb_val: self.rgb_val,
             pawnio_setup: &self.pawnio_setup,
             pawnio_setup_pending: self.pawnio_setup_pending,
             snap: &self.snap,
@@ -2206,6 +2978,7 @@ impl App {
             show_hex: self.show_hex,
             saved_flash: self.saved_until.is_some(),
             copied_flash: self.copied_until.is_some(),
+            update_status: self.updater.status(),
             tx_summary: &tx_summary,
             log_tail: &self.log_tail_cache,
             discovered_fans: &discovered_fans,
@@ -2262,6 +3035,7 @@ impl App {
                 &sf,
                 &mut scrolls,
             ),
+            Page::Rgb => render_rgb(&mut self.text, &mut self.hits, fb, &ctx, p, s, &r, &si, &sf),
             Page::Settings => render_settings(
                 &mut self.text,
                 &mut self.hits,
@@ -2277,21 +3051,60 @@ impl App {
         }
         self.scroll_bounds = scrolls;
 
-        // ---- Top Header Bar (52px) ----
-        fill_rect(fb, r(0, 0, BASE_W, HEADER_H), p.card);
-        fill_rect(fb, r(0, HEADER_H - 1, BASE_W, 1), p.card_border);
+        // Clear any scroll overflow outside the centered logical content region so
+        // arbitrary tiling aspect ratios stay crisp without edge bleed.
+        if oy > 0 {
+            fill_rect(fb, Rect::new(rail_w, header_h, uw - rail_w, oy), p.bg);
+        }
+        let content_bot = oy + si(BASE_H - FOOTER_H);
+        if content_bot < foot_y {
+            fill_rect(
+                fb,
+                Rect::new(rail_w, content_bot, uw - rail_w, foot_y - content_bot),
+                p.bg,
+            );
+        }
+        if ox > 0 {
+            fill_rect(
+                fb,
+                Rect::new(rail_w, header_h, ox, (foot_y - header_h).max(0)),
+                p.bg,
+            );
+        }
+        let content_right = ox + si(BASE_W);
+        if content_right < uw {
+            fill_rect(
+                fb,
+                Rect::new(
+                    content_right,
+                    header_h,
+                    uw - content_right,
+                    (foot_y - header_h).max(0),
+                ),
+                p.bg,
+            );
+        }
 
-        fb.draw_rgba_scaled(r(16, 12, 28, 28), ICON_RGBA_64, 64, 64);
+        // ---- Top Header Bar (full-bleed width, pinned to y=0) ----
+        fill_rect(fb, Rect::new(0, 0, uw, header_h), p.card);
+        fill_rect(fb, Rect::new(0, header_h - 1, uw, 1), p.card_border);
+
+        fb.draw_rgba_scaled(
+            Rect::new(si(16), si(12), si(28), si(28)),
+            ICON_RGBA_64,
+            64,
+            64,
+        );
         self.text.draw(
             fb,
-            (ox + si(52)) as f32,
-            (oy + si(16)) as f32,
+            si(52) as f32,
+            si(16) as f32,
             s.app_title,
             sf(19.0),
             p.text,
         );
 
-        // Live connection / demo status dot pill
+        // Live connection / demo status dot pill (anchored to right edge)
         let (badge_txt, badge_dot) = match &self.conn {
             ConnectionMode::Daemon if !self.demo_mode => (s.badge_daemon_live.to_string(), p.green),
             ConnectionMode::Direct(d) if !self.demo_mode => {
@@ -2319,7 +3132,7 @@ impl App {
             }
             _ => (s.badge_demo.to_string(), p.amber),
         };
-        let badge_rect = r(572, 11, 192, 30);
+        let badge_rect = Rect::new(uw - si(BASE_W - 572), si(11), si(192), si(30));
         let badge_hov = self.hovered == Some(Action::CycleDevice);
         fb.fill_rounded_rect(
             badge_rect,
@@ -2355,7 +3168,7 @@ impl App {
             &mut self.hits,
             self.hovered,
             fb,
-            r(772, 11, 102, 30),
+            Rect::new(uw - si(BASE_W - 772), si(11), si(102), si(30)),
             theme_lbl,
             false,
             Action::CycleTheme,
@@ -2370,7 +3183,7 @@ impl App {
             &mut self.hits,
             self.hovered,
             fb,
-            r(882, 11, 82, 30),
+            Rect::new(uw - si(BASE_W - 882), si(11), si(82), si(30)),
             s.btn_compact,
             false,
             Action::ToggleCompact,
@@ -2383,7 +3196,7 @@ impl App {
             &mut self.hits,
             self.hovered,
             fb,
-            r(972, 11, 72, 30),
+            Rect::new(uw - si(BASE_W - 972), si(11), si(72), si(30)),
             if self.cfg.always_on_top {
                 s.btn_pinned
             } else {
@@ -2396,35 +3209,50 @@ impl App {
             None,
         );
 
-        // ---- Left Icon Navigation Rail (60px) ----
-        fill_rect(fb, r(0, HEADER_H, RAIL_W, BASE_H - HEADER_H), p.card);
+        // ---- Left Icon Navigation Rail (full-bleed height, pinned to x=0) ----
+        fill_rect(fb, Rect::new(0, header_h, rail_w, uh - header_h), p.card);
         fill_rect(
             fb,
-            r(RAIL_W - 1, HEADER_H, 1, BASE_H - HEADER_H),
+            Rect::new(rail_w - 1, header_h, 1, uh - header_h),
             p.card_border,
         );
 
-        let nav_items: [(Page, VectorIcon, i32); 5] = [
-            (Page::Dashboard, VectorIcon::NavDashboard, 64),
-            (Page::Specs, VectorIcon::NavSpecs, 120),
-            (Page::Devices, VectorIcon::NavDevices, 176),
-            (Page::Fans, VectorIcon::NavFans, 232),
-            (Page::Settings, VectorIcon::NavSettings, 636),
+        let nav_items: [(Page, VectorIcon, i32); 6] = [
+            (Page::Dashboard, VectorIcon::NavDashboard, header_h + si(12)),
+            (Page::Specs, VectorIcon::NavSpecs, header_h + si(68)),
+            (Page::Devices, VectorIcon::NavDevices, header_h + si(124)),
+            (Page::Fans, VectorIcon::NavFans, header_h + si(180)),
+            (Page::Rgb, VectorIcon::NavRgb, header_h + si(236)),
+            (Page::Settings, VectorIcon::NavSettings, uh - si(64)),
         ];
-        fill_rect(fb, r(14, 622, 32, 1), p.card_border);
+        fill_rect(fb, Rect::new(si(14), uh - si(78), si(32), 1), p.card_border);
 
         let active_group = self.active_page.rail_group();
         let mut hovered_rail_tip: Option<(&'static str, i32)> = None;
         for (page, icon, ny) in nav_items {
-            let hit = r(0, ny, RAIL_W - 1, 48);
+            let hit = Rect::new(0, ny, (rail_w - 1).max(0), si(48));
             let act = Action::SelectPage(page);
             let is_active = active_group == page;
             let is_hov = self.hovered == Some(act);
             if is_active {
-                fill_rect(fb, r(0, ny + 10, 3, 28), p.accent);
-                fb.fill_rounded_rect(r(10, ny + 4, 40, 40), sf(8.0), p.accent_tint, None);
+                fill_rect(
+                    fb,
+                    Rect::new(0, ny + si(10), si(3).max(2), si(28)),
+                    p.accent,
+                );
+                fb.fill_rounded_rect(
+                    Rect::new(si(10), ny + si(4), si(40), si(40)),
+                    sf(8.0),
+                    p.accent_tint,
+                    None,
+                );
             } else if is_hov {
-                fb.fill_rounded_rect(r(10, ny + 4, 40, 40), sf(8.0), p.btn_hover, None);
+                fb.fill_rounded_rect(
+                    Rect::new(si(10), ny + si(4), si(40), si(40)),
+                    sf(8.0),
+                    p.btn_hover,
+                    None,
+                );
             }
             let ic_col = if is_active {
                 p.accent
@@ -2434,24 +3262,33 @@ impl App {
                 p.text_dim
             };
             let ic_acc = if is_active { p.accent } else { ic_col };
-            fb.draw_icon(icon, r(18, ny + 12, 24, 24), ic_col, ic_acc);
+            fb.draw_icon(
+                icon,
+                Rect::new(si(18), ny + si(12), si(24), si(24)),
+                ic_col,
+                ic_acc,
+            );
             self.hits.push(hit, act);
             if is_hov {
-                hovered_rail_tip = Some((page.tooltip(s), ny + 10));
+                hovered_rail_tip = Some((page.tooltip(s), ny + si(10)));
             }
         }
 
-        // ---- Slim Bottom Footer Status Strip (26px) ----
-        let foot_y = BASE_H - FOOTER_H;
-        fill_rect(fb, r(RAIL_W, foot_y, BASE_W - RAIL_W, FOOTER_H), p.card);
-        fill_rect(fb, r(RAIL_W, foot_y, BASE_W - RAIL_W, 1), p.card_border);
+        // ---- Slim Bottom Footer Status Strip (full-bleed width, pinned to bottom) ----
+        fill_rect(fb, Rect::new(rail_w, foot_y, uw - rail_w, footer_h), p.card);
+        fill_rect(fb, Rect::new(rail_w, foot_y, uw - rail_w, 1), p.card_border);
+
+        let footer_text_x = (rail_w + si(16)) as f32;
+        let footer_text_y = (foot_y + si(7)) as f32;
+        let footer_text_max = (uw - rail_w - si(40)).max(0) as f32;
+        let footer_cta_max = (uw - rail_w - si(190)).max(0) as f32;
 
         if self.show_hex {
-            let line = truncate_to_width(&mut self.text, &tx_summary, sf(960.0), sf(10.5));
+            let line = truncate_to_width(&mut self.text, &tx_summary, footer_text_max, sf(10.5));
             self.text.draw(
                 fb,
-                (ox + si(RAIL_W + 16)) as f32,
-                (oy + si(foot_y + 7)) as f32,
+                footer_text_x,
+                footer_text_y,
                 &line,
                 sf(10.5),
                 if p.is_dark { p.accent_bright } else { p.accent },
@@ -2459,104 +3296,148 @@ impl App {
         } else if self.saved_until.is_some() {
             self.text.draw(
                 fb,
-                (ox + si(RAIL_W + 16)) as f32,
-                (oy + si(foot_y + 7)) as f32,
+                footer_text_x,
+                footer_text_y,
                 s.detail_auto_saved,
                 sf(10.5),
                 p.green,
             );
-        } else if let Some(act) = self.hovered {
-            let hint = truncate_to_width(&mut self.text, action_hint(act, s), sf(960.0), sf(10.5));
-            self.text.draw(
-                fb,
-                (ox + si(RAIL_W + 16)) as f32,
-                (oy + si(foot_y + 7)) as f32,
-                &hint,
-                sf(10.5),
-                p.text_dim,
-            );
-        } else if self.snap.needs_admin && !self.demo_mode {
-            #[cfg(target_os = "windows")]
-            let warn_max = sf(810.0);
-            #[cfg(not(target_os = "windows"))]
-            let warn_max = sf(960.0);
-            let warn = truncate_to_width(&mut self.text, s.warn_admin, warn_max, sf(10.5));
-            self.text.draw(
-                fb,
-                (ox + si(RAIL_W + 16)) as f32,
-                (oy + si(foot_y + 7)) as f32,
-                &warn,
-                sf(10.5),
-                p.amber,
-            );
-            #[cfg(target_os = "windows")]
-            {
-                let ab = r(916, foot_y + 3, 128, 20);
-                let ah = self.hovered == Some(Action::RunAsAdmin);
-                fb.fill_rounded_rect(ab, sf(5.0), if ah { p.amber_hover } else { p.amber }, None);
-                let al = truncate_to_width(&mut self.text, s.btn_run_admin, sf(114.0), sf(10.0));
-                let aw = self.text.measure(&al, sf(10.0));
+        } else {
+            let staged_ver = self.updater.staged_update().map(|st| st.version.clone());
+            let show_admin_cta = cfg!(target_os = "windows")
+                && staged_ver.is_none()
+                && self.snap.needs_admin
+                && !self.demo_mode;
+            let left_max = if staged_ver.is_some() || show_admin_cta {
+                footer_cta_max
+            } else {
+                footer_text_max
+            };
+
+            if let Some(act) = self.hovered {
+                let hint =
+                    truncate_to_width(&mut self.text, action_hint(act, s), left_max, sf(10.5));
                 self.text.draw(
                     fb,
-                    ab.x as f32 + (ab.w as f32 - aw) * 0.5,
-                    (ab.y + si(4)) as f32,
-                    &al,
-                    sf(10.0),
-                    p.on_amber,
+                    footer_text_x,
+                    footer_text_y,
+                    &hint,
+                    sf(10.5),
+                    p.text_dim,
                 );
-                self.hits.push(ab, Action::RunAsAdmin);
+            } else if let Some(ref ver) = staged_ver {
+                let msg = format!("{}  •  v{ver}", s.upd_ready);
+                let msg_disp = truncate_to_width(&mut self.text, &msg, left_max, sf(10.5));
+                self.text.draw(
+                    fb,
+                    footer_text_x,
+                    footer_text_y,
+                    &msg_disp,
+                    sf(10.5),
+                    p.green,
+                );
+            } else if self.snap.needs_admin && !self.demo_mode {
+                let warn = truncate_to_width(&mut self.text, s.warn_admin, left_max, sf(10.5));
+                self.text
+                    .draw(fb, footer_text_x, footer_text_y, &warn, sf(10.5), p.amber);
+            } else {
+                let status = match &self.conn {
+                    ConnectionMode::Daemon => {
+                        format!(
+                            "{}  •  v{}  •  {}",
+                            s.status_connected_ipc,
+                            env!("CARGO_PKG_VERSION"),
+                            self.snap.source_note
+                        )
+                    }
+                    ConnectionMode::Direct(d) => {
+                        format!(
+                            "{} ({:04x}:{:04x})  •  v{}  •  {}",
+                            d.info.display_name(),
+                            d.info.vid,
+                            d.info.pid,
+                            env!("CARGO_PKG_VERSION"),
+                            self.snap.source_note
+                        )
+                    }
+                    ConnectionMode::None(_) if self.demo_mode => {
+                        format!(
+                            "{}  •  v{}  •  {}",
+                            s.status_demo_active,
+                            env!("CARGO_PKG_VERSION"),
+                            cfg_path_str
+                        )
+                    }
+                    ConnectionMode::None(reason) => {
+                        format!(
+                            "{}: {reason}  •  v{}",
+                            s.status_hid_note,
+                            env!("CARGO_PKG_VERSION")
+                        )
+                    }
+                };
+                let st_disp = truncate_to_width(&mut self.text, &status, footer_text_max, sf(10.2));
+                self.text.draw(
+                    fb,
+                    footer_text_x,
+                    footer_text_y,
+                    &st_disp,
+                    sf(10.2),
+                    p.text_muted,
+                );
             }
-        } else {
-            let status = match &self.conn {
-                ConnectionMode::Daemon => {
-                    format!(
-                        "{}  •  v{}  •  {}",
-                        s.status_connected_ipc,
-                        env!("CARGO_PKG_VERSION"),
-                        self.snap.source_note
-                    )
+
+            if staged_ver.is_some() {
+                let ub = Rect::new(uw - si(BASE_W - 916), foot_y + si(3), si(128), si(20));
+                let upd_hov = self.hovered == Some(Action::ApplyUpdate);
+                fb.fill_rounded_rect(
+                    ub,
+                    sf(5.0),
+                    if upd_hov { p.accent_bright } else { p.accent },
+                    None,
+                );
+                let ul = truncate_to_width(&mut self.text, s.btn_update_now, sf(114.0), sf(10.0));
+                let upd_w = self.text.measure(&ul, sf(10.0));
+                self.text.draw(
+                    fb,
+                    ub.x as f32 + (ub.w as f32 - upd_w) * 0.5,
+                    (ub.y + si(4)) as f32,
+                    &ul,
+                    sf(10.0),
+                    p.on_accent,
+                );
+                self.hits.push(ub, Action::ApplyUpdate);
+            } else if show_admin_cta {
+                #[cfg(target_os = "windows")]
+                {
+                    let ab = Rect::new(uw - si(BASE_W - 916), foot_y + si(3), si(128), si(20));
+                    let ah = self.hovered == Some(Action::RunAsAdmin);
+                    fb.fill_rounded_rect(
+                        ab,
+                        sf(5.0),
+                        if ah { p.amber_hover } else { p.amber },
+                        None,
+                    );
+                    let al =
+                        truncate_to_width(&mut self.text, s.btn_run_admin, sf(114.0), sf(10.0));
+                    let aw = self.text.measure(&al, sf(10.0));
+                    self.text.draw(
+                        fb,
+                        ab.x as f32 + (ab.w as f32 - aw) * 0.5,
+                        (ab.y + si(4)) as f32,
+                        &al,
+                        sf(10.0),
+                        p.on_amber,
+                    );
+                    self.hits.push(ab, Action::RunAsAdmin);
                 }
-                ConnectionMode::Direct(d) => {
-                    format!(
-                        "{} ({:04x}:{:04x})  •  v{}  •  {}",
-                        d.info.display_name(),
-                        d.info.vid,
-                        d.info.pid,
-                        env!("CARGO_PKG_VERSION"),
-                        self.snap.source_note
-                    )
-                }
-                ConnectionMode::None(_) if self.demo_mode => {
-                    format!(
-                        "{}  •  v{}  •  {}",
-                        s.status_demo_active,
-                        env!("CARGO_PKG_VERSION"),
-                        cfg_path_str
-                    )
-                }
-                ConnectionMode::None(reason) => {
-                    format!(
-                        "{}: {reason}  •  v{}",
-                        s.status_hid_note,
-                        env!("CARGO_PKG_VERSION")
-                    )
-                }
-            };
-            let st_disp = truncate_to_width(&mut self.text, &status, sf(960.0), sf(10.2));
-            self.text.draw(
-                fb,
-                (ox + si(RAIL_W + 16)) as f32,
-                (oy + si(foot_y + 7)) as f32,
-                &st_disp,
-                sf(10.2),
-                p.text_muted,
-            );
+            }
         }
 
         // Floating tooltip next to hovered nav icon (drawn last on top of everything)
         if let Some((tip, ty)) = hovered_rail_tip {
             let tw = self.text.measure(tip, sf(11.5)) + sf(18.0);
-            let tr = Rect::new(ox + si(RAIL_W + 6), oy + si(ty), tw.round() as i32, si(26));
+            let tr = Rect::new(rail_w + si(6), ty, tw.round() as i32, si(26));
             fb.fill_rounded_rect(tr, sf(5.0), p.panel_bg, Some(p.card_border));
             self.text.draw(
                 fb,
@@ -2991,7 +3872,7 @@ impl ApplicationHandler<TrayEvent> for App {
         let attrs = Window::default_attributes()
             .with_title("DeepRust — Digital Display Suite")
             .with_window_icon(icon)
-            .with_visible(!self.start_minimized || self.tray.is_none())
+            .with_visible(self.window_visible)
             .with_inner_size(LogicalSize::new(init_w, init_h))
             .with_min_inner_size(LogicalSize::new(min_w, min_h));
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
@@ -3019,7 +3900,7 @@ impl ApplicationHandler<TrayEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                if self.cfg.hide_to_tray && self.tray.is_some() {
+                if self.cfg.hide_to_tray && self.cfg.show_tray_icon && self.tray.is_some() {
                     self.hide_window();
                 } else {
                     self.quit_cleanly(event_loop);
@@ -3070,11 +3951,50 @@ impl ApplicationHandler<TrayEvent> for App {
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if !self.cfg.compact_mode && self.active_page == Page::Rgb {
+                    let px = self.cursor.0 as i32;
+                    let py = self.cursor.1 as i32;
+                    if let Some(Action::RgbApplyFavorite(idx)) = self.hits.find(px, py) {
+                        if idx < self.rgb_cfg.favorites.len() {
+                            self.rgb_cfg.favorites[idx] = self.current_edited_rgb_color();
+                            self.save_rgb_config();
+                            self.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
                 let px = self.cursor.0 as f32;
                 let py = self.cursor.1 as f32;
+                if !self.cfg.compact_mode && self.active_page == Page::Rgb {
+                    let (ox, oy, scale) = self.last_xform;
+                    let eff_mode = self.rgb_cfg.effective_mode();
+                    let uses_color = rgb_color_editable(eff_mode, self.rgb_edit_secondary);
+                    if let Some(sl) = hit_test_rgb_slider(
+                        px,
+                        py,
+                        ox,
+                        oy,
+                        scale,
+                        self.rgb_advanced_tab,
+                        uses_color,
+                        eff_mode.uses_brightness(),
+                        eff_mode.uses_speed(),
+                    ) {
+                        self.rgb_editing_hex = false;
+                        self.drag_state = Some(DragState::Rgb(sl));
+                        self.drag_dirty = false;
+                        self.apply_drag(px, py);
+                        return;
+                    }
+                }
                 if !self.cfg.compact_mode
                     && self.active_page == Page::Fans
                     && !self.fan_cfg.motherboard_control
@@ -3118,17 +4038,29 @@ impl ApplicationHandler<TrayEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                if self.drag_state.take().is_some() {
+                if let Some(drag) = self.drag_state.take() {
                     if std::mem::take(&mut self.drag_dirty) {
-                        self.save_fan_config();
+                        if matches!(drag, DragState::Rgb(_)) {
+                            self.last_rgb_drag_push = Instant::now();
+                            self.tick_rgb(true);
+                            self.save_rgb_config();
+                        } else {
+                            self.save_fan_config();
+                        }
                     }
                     self.request_redraw();
                 }
             }
             WindowEvent::Focused(false) => {
-                if self.drag_state.take().is_some() {
+                if let Some(drag) = self.drag_state.take() {
                     if std::mem::take(&mut self.drag_dirty) {
-                        self.save_fan_config();
+                        if matches!(drag, DragState::Rgb(_)) {
+                            self.last_rgb_drag_push = Instant::now();
+                            self.tick_rgb(true);
+                            self.save_rgb_config();
+                        } else {
+                            self.save_fan_config();
+                        }
                     }
                     self.request_redraw();
                 }
@@ -3191,8 +4123,78 @@ impl ApplicationHandler<TrayEvent> for App {
                     _ => {}
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.ctrl_held = mods.state().control_key();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if self.editing_fan.is_none() || event.state != ElementState::Pressed {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                if self.rgb_editing_hex {
+                    // Support Ctrl+V (paste) and Ctrl+C (copy) directly inside the #HEX input!
+                    if self.ctrl_held {
+                        match &event.logical_key {
+                            Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                                if let Some(txt) = platform::read_from_clipboard() {
+                                    let cleaned = txt.trim();
+                                    if let Some(rgb) = parse_hex_color(cleaned) {
+                                        self.rgb_editing_hex = false;
+                                        self.rgb_hex_buf.clear();
+                                        self.apply_edited_rgb_color(rgb);
+                                    } else {
+                                        let filtered: String = cleaned
+                                            .chars()
+                                            .filter(|ch| ch.is_ascii_hexdigit() || *ch == '#')
+                                            .take(7)
+                                            .map(|ch| ch.to_ascii_uppercase())
+                                            .collect();
+                                        if !filtered.is_empty() {
+                                            self.rgb_hex_buf = filtered;
+                                        }
+                                        self.request_redraw();
+                                    }
+                                }
+                                return;
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                                let _ = platform::copy_to_clipboard(&format_hex_color(
+                                    self.current_edited_rgb_color(),
+                                ));
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match event.logical_key {
+                        Key::Named(NamedKey::Enter) => {
+                            self.commit_rgb_hex_edit();
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            self.rgb_editing_hex = false;
+                            self.rgb_hex_buf.clear();
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.rgb_hex_buf.pop();
+                            self.request_redraw();
+                        }
+                        _ => {
+                            if let Some(txt) = event.text {
+                                for ch in txt.chars() {
+                                    if (ch.is_ascii_hexdigit() || ch == '#')
+                                        && self.rgb_hex_buf.len() < 7
+                                    {
+                                        self.rgb_hex_buf.push(ch.to_ascii_uppercase());
+                                    }
+                                }
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
+                if self.editing_fan.is_none() {
                     return;
                 }
                 match event.logical_key {
@@ -3228,15 +4230,54 @@ impl ApplicationHandler<TrayEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if platform::termination_requested() {
+            self.quit_cleanly(event_loop);
+            return;
+        }
+        if self.pending_update_restart {
+            self.quit_cleanly(event_loop);
+            return;
+        }
         let now = Instant::now();
         if now >= self.next_tick {
             self.tick();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
+        if let Some(rgb_due) = self.next_rgb_tick {
+            if now >= rgb_due {
+                self.tick_rgb(false);
+                if self.active_page == Page::Rgb
+                    && self.window_visible
+                    && !self.cfg.compact_mode
+                    && now.saturating_duration_since(self.last_rgb_ui_redraw)
+                        >= Duration::from_millis(100)
+                {
+                    self.last_rgb_ui_redraw = now;
+                    self.request_redraw();
+                }
+            }
+        }
+        let wait_until = match self.next_rgb_tick {
+            Some(rgb_due) => self.next_tick.min(rgb_due),
+            None => self.next_tick,
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_old_updater_backup() {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old = exe.into_os_string();
+        old.push(".old");
+        let old_path = PathBuf::from(old);
+        if old_path.is_file() {
+            let _ = std::fs::remove_file(&old_path);
+        }
     }
 }
 
 fn main() {
+    platform::install_termination_handler();
     #[cfg(target_os = "windows")]
     if std::env::args().skip(1).any(|a| a == "--migrate-pawnio") {
         match deeprust_core::fan_control::migrate_legacy_pawnio_modules() {
@@ -3269,6 +4310,10 @@ fn main() {
         }
     };
     platform::refresh_autostart_entry();
+    #[cfg(target_os = "windows")]
+    if !cli.force_demo {
+        cleanup_old_updater_backup();
+    }
     let cfg_path = Config::default_path();
     let mut cfg = Config::load_or_default(&cfg_path);
     // Session overrides only — never auto-saved unless the user interacts with a setting.
@@ -3284,9 +4329,11 @@ fn main() {
     let initial_page = cli.page.unwrap_or(Page::Dashboard);
 
     logger::log_info(&format!(
-        "deeprust-gui v{} starting (demo={}, compact={}, page={:?}, fans_unlocked={}, theme={}, lang={}, hotkeys={})",
+        "deeprust-gui v{} starting (demo={}, minimized={}, tray_icon={}, compact={}, page={:?}, fans_unlocked={}, theme={}, lang={}, hotkeys={})",
         env!("CARGO_PKG_VERSION"),
         cli.force_demo,
+        cli.start_minimized,
+        cfg.show_tray_icon,
         cfg.compact_mode,
         initial_page,
         cli.fans_unlocked,
@@ -3299,7 +4346,11 @@ fn main() {
         .build()
         .expect("event loop");
     platform::start_instance_listener(event_loop.create_proxy());
-    let tray = TrayHandle::start(event_loop.create_proxy(), cfg.hotkeys_enabled);
+    let tray = TrayHandle::start(
+        event_loop.create_proxy(),
+        cfg.hotkeys_enabled,
+        cfg.show_tray_icon,
+    );
     let mut app = App::new(
         cfg,
         cfg_path,
@@ -3441,7 +4492,7 @@ mod tests {
         assert_eq!(decode_ipc_value(&enc), raw);
 
         let mut cfg = Config::default();
-        let reply = "OK screen_on=0 mode=gpu auto_cycle=0 unit=f rotate_secs=7 poll_ms=500 fan_sensor=nct%2Ffan%201%25 psu_rated_w=850 warn_temp_c=300 crit_temp_c=80 hide_to_tray=0 high_priority=1";
+        let reply = "OK screen_on=0 mode=gpu auto_cycle=0 unit=f rotate_secs=7 poll_ms=500 fan_sensor=nct%2Ffan%201%25 psu_rated_w=850 warn_temp_c=300 crit_temp_c=80 hide_to_tray=0 show_tray_icon=0 high_priority=1";
         assert!(apply_ipc_state_reply(&mut cfg, reply));
         assert!(!cfg.screen_on);
         assert_eq!(cfg.mode, DisplayMode::Gpu);
@@ -3454,6 +4505,7 @@ mod tests {
         assert_eq!(cfg.warn_temp_c, 110);
         assert_eq!(cfg.crit_temp_c, 110);
         assert!(!cfg.hide_to_tray);
+        assert!(!cfg.show_tray_icon);
         assert!(cfg.high_priority);
     }
 
@@ -3495,5 +4547,34 @@ mod tests {
         );
         assert_eq!(out, "--theme dark --page \"fans mode\"");
         assert_eq!(quote_win32_arg(r#"a\b"c\"#), r#""a\b\"c\\""#);
+    }
+
+    #[test]
+    fn full_layout_anchors_chrome_and_centers_content_for_tiling() {
+        // Exact base size -> zero offsets, scale 1.0
+        let base = FullLayout::compute(BASE_W as usize, BASE_H as usize);
+        assert!((base.scale - 1.0).abs() < 1e-4);
+        assert_eq!(base.ox, 0);
+        assert_eq!(base.oy, 0);
+        assert_eq!(base.header_h, HEADER_H);
+        assert_eq!(base.rail_w, RAIL_W);
+        assert_eq!(base.footer_h, FOOTER_H);
+
+        // Wide 16:9 tile (1920x1080) -> scaled by height, positive horizontal offset
+        let wide = FullLayout::compute(1920, 1080);
+        assert!((wide.scale - (1080.0 / BASE_H as f32)).abs() < 1e-4);
+        assert!(wide.ox > 0);
+        assert_eq!(wide.oy, 0);
+
+        // Tall half-screen tile (960x1080) -> scaled by width, positive vertical offset
+        let tall = FullLayout::compute(960, 1080);
+        assert!((tall.scale - (960.0 / BASE_W as f32)).abs() < 1e-4);
+        assert_eq!(tall.ox, 0);
+        assert!(tall.oy > 0);
+
+        // Small forced tile below 0.5x still scales down smoothly without clipping
+        let tiny = FullLayout::compute(424, 280);
+        assert!((tiny.scale - 0.4).abs() < 1e-4);
+        assert!(tiny.ox >= 0 && tiny.oy >= 0);
     }
 }

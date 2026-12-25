@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#quick-start)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.5.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.2 MB native binary suite and full 6-screen control panel.
+Ultra-lightweight, open-source **Rust driver and software-rendered GUI suite (`v0.6.0`)** for **DeepCool Digital** displays (smart cases, air coolers, and AIO liquid coolers) on **Windows** and **native Linux** — replacing the ~750 MB official DeepCool Electron suite with a ~1.2 MB native binary suite and full 7-screen control panel (including ASUS Aura ARGB lighting).
 
 > **Linux one-command install:** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
@@ -30,14 +30,21 @@ DeepRust reaches **100%** only when **all three** of the following criteria are 
 Overall:                 [██████████████░░░░░░]  68%  (avg of 3 criteria: 5% / 100% / 100%)
 
 Device Verification      [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 devices confirmed on hardware)
-Full App Parity (v0.5.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, Settings)
+Full App Parity (v0.6.0) [████████████████████] 100%  (Monitoring, Specs, Devices, Fan Control, RGB, Settings)
 Linux Hardware Testing   [████████████████████] 100%  (verified on real hardware; CH270-DIGITAL, hwmon fans, SMBIOS RAM)
-Windows Suite (v0.5.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
+Windows Suite (v0.6.0)   [███████████████████░]  95%  (verified on hardware; CH270-DIGITAL)
 ```
 
 > **Note:** Previous releases excluded monitoring graphs and fan control from the parity bar. Starting with `v0.3.0`, the progress bar measures the **full 100% criterion** across all three release gates (20-device hardware verification, full DeepCool 1.2.18 suite parity, and native Linux real-hardware testing). See [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md) for the clean-room audit against DeepCool 1.2.18.
 
-## What's New in v0.5.0
+## What's New in v0.6.0
+
+- **Fan / ARGB Lighting Control (ASUS Aura USB controllers)** — new 7th screen in `deeprust-gui` with live LED ring preview, Basic (2D SV/Hue color picker, #HEX copy/paste, presets, favorites, Work/Game/Night scenes, 14 software + hardware MCU modes) and Advanced (channel `all`/`0..3`, LED count, temperature-reactive curve, night dim schedule, accent sync, critical flash, sleep/exit off) tabs, plus Windows global hotkeys (`Ctrl+Alt+L` / `Ctrl+Alt+S`), tray actions, `deeprustd --rgb-*` CLI flags, `get_rgb_status` / `set_rgb_lighting` MCP tools, and Linux udev rules (`0b05:*`) in `packaging/70-deeprust.rules`.
+- **Built-in SHA-256 verified auto-updater** — `deeprust-gui` checks GitHub Releases in the background, verifies archive and extracted binary SHA-256 digests using a zero-dependency pure-Rust implementation, and applies updates safely with `.old` backup/rollback on Windows (including UAC elevation for read-only install folders) and atomic replacement on Linux.
+- **Native Linux tray & single-instance guard** — StatusNotifierItem tray integration (`ksni`) with hidden `--minimized` autostart, single-instance window activation via abstract Unix socket, and a **Tray Icon** toggle on Windows and Linux.
+- **Security & reliability hardening** — overlapped Windows Aura HID I/O with timeouts, strict CPU PawnIO module detection, `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` clean shutdown handling, broken stdout pipe handling in `deeprustd`, and expanded unit test coverage (140+ tests).
+
+### Earlier (`v0.5.0`)
 
 - **Native Linux release, verified on real hardware** — confirmed on physical hardware (CH270-DIGITAL, CPU/GPU/PSU telemetry, SMBIOS memory modules, `pci.ids` GPU names, and motherboard fan control via `hwmon` on an ASUS `nct6799` board). One-command Linux install:
 
@@ -101,9 +108,9 @@ On Windows, the official DeepCool 1.2.18 Electron app plus its background servic
 
 | Component | Architecture | Dependencies |
 |---|---|---|
-| `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, fan curve engine (`fans.toml`/PWM), sysinfo (SMBIOS/DMI), IPC, rolling logger, telemetry, HID | **0 crates** |
-| `deeprustd` | Headless CLI + background daemon + Linux Unix socket IPC + stdio MCP server (7 tools) | `deeprust-core` only |
-| `deeprust-gui` | 6-screen suite (Monitoring, Specs, Devices, Detail, Fan Control, Settings & Diagnostics), mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` |
+| `deeprust-core` | Protocol encoders (`0x68` & classic), device table, config, fan curve engine (`fans.toml`/PWM), ASUS Aura RGB (`rgb.toml`), sysinfo (SMBIOS/DMI), IPC, rolling logger, telemetry, HID | **0 crates** |
+| `deeprustd` | Headless CLI (display + RGB) + background daemon + Linux Unix socket IPC + stdio MCP server (9 tools) | `deeprust-core` only |
+| `deeprust-gui` | 7-screen suite (Monitoring, Specs, Devices, Detail, Fan Control, RGB Lighting, Settings & Diagnostics), auto-updater, mini-widget, EN/RU/ZH i18n, hotkeys, sleep/lock blanking, system tray | `winit`, `softbuffer`, `fontdue` (+ `ksni` on Linux) |
 
 ### Measured Resource Usage (Windows x86_64 — v0.4.1)
 

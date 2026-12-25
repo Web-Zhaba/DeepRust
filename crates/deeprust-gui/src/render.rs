@@ -38,6 +38,7 @@ pub enum VectorIcon {
     NavSpecs,
     NavDevices,
     NavFans,
+    NavRgb,
     NavSettings,
     // Hardware & metric icons
     CpuChip,
@@ -1156,6 +1157,25 @@ impl<'a> Canvas<'a> {
                         (s * 0.15).round().max(2.0) as i32,
                     );
                     self.fill_rounded_rect(knob, s * 0.04, col, None);
+                }
+            }
+            VectorIcon::NavRgb => {
+                // LED ring with 4 subtle emitter rays and accent core.
+                self.stroke_circle(px(0.5), py(0.5), s * 0.27, t, color);
+                self.fill_circle(px(0.5), py(0.5), s * 0.095, accent);
+                for ang in [0.0f32, 90.0, 180.0, 270.0] {
+                    self.draw_radial_tick(px(0.5), py(0.5), s * 0.37, s * 0.10, ang, t_thin, color);
+                }
+                for ang in [45.0f32, 135.0, 225.0, 315.0] {
+                    self.draw_radial_tick(
+                        px(0.5),
+                        py(0.5),
+                        s * 0.35,
+                        s * 0.08,
+                        ang,
+                        t_thin,
+                        accent,
+                    );
                 }
             }
             VectorIcon::NavSettings => {

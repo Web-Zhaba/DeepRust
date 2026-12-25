@@ -10,7 +10,7 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.5.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 6 屏控制面板替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.6.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 7 屏控制面板（含 ASUS Aura ARGB 灯光控制）替代约 750 MB 的官方 DeepCool Electron 套件。
 
 > **Linux 一键安装：** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
@@ -30,14 +30,21 @@
 总体进度:                [██████████████░░░░░░]  68%  (三项标准均值: 5% / 100% / 100%)
 
 设备硬件验证             [█░░░░░░░░░░░░░░░░░░░]   5%  (1 / 20 款设备已实机确认)
-完整功能对等 (v0.5.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、设置)
+完整功能对等 (v0.6.0)    [████████████████████] 100%  (监控、配置、设备、风扇控制、RGB、设置)
 Linux 实机测试           [████████████████████] 100%  (已在实体硬件确认；CH270-DIGITAL、hwmon、SMBIOS)
-Windows 套件 (v0.5.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
+Windows 套件 (v0.6.0)    [███████████████████░]  95%  (已实机验证；CH270-DIGITAL)
 ```
 
 > **说明：** 早期版本的进度条排除了监控图表与风扇控制。自 `v0.3.0` 起，进度条按**完整 100% 标准**如实评估上述三项发布门槛（20 款设备实机验证、DeepCool 1.2.18 全功能对等、原生 Linux 实机测试）。关于 DeepCool 1.2.18 的净室（clean-room）审计，请参阅 [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)。
 
-## v0.5.0 更新亮点
+## v0.6.0 更新亮点
+
+- **风扇 / ARGB 灯光控制（ASUS Aura USB 控制器）** —— `deeprust-gui` 新增第 7 屏灯光页面，内置实时 LED 光环预览、基础页（2D SV/色相取色器、#HEX 复制/粘贴、预设色、收藏夹、工作/游戏/夜间场景、14 种软件与硬件 MCU 模式）与高级页（通道 `all`/`0..3`、灯珠数量、温度曲线、夜间降亮计划、主题色同步、高温闪烁、休眠/退出关闭），同时支持 Windows 全局快捷键（`Ctrl+Alt+L` / `Ctrl+Alt+S`）、托盘菜单、`deeprustd --rgb-*` CLI、MCP 工具 `get_rgb_status` / `set_rgb_lighting` 以及 `packaging/70-deeprust.rules` 中的 Linux udev 规则（`0b05:*`）。
+- **内置 SHA-256 校验自动更新** —— `deeprust-gui` 在后台检查 GitHub Releases，使用零外部依赖的纯 Rust 实现校验压缩包和提取后可执行文件的 SHA-256，并在 Windows 上通过 `.old` 备份/回滚（只读目录支持 UAC 提权）、Linux 上通过原子替换安全完成更新。
+- **原生 Linux 托盘与单实例守护** —— 集成 StatusNotifierItem 系统托盘（`ksni`）、`--minimized` 隐藏自启、基于抽象 Unix socket 的单实例窗口激活，以及 Windows/Linux 托盘图标显示开关。
+- **安全与稳定性加固** —— Windows Aura HID 改用带超时的 overlapped I/O、PawnIO CPU 模块校验、处理 `WM_QUERYENDSESSION`/`SIGINT`/`SIGTERM` 优雅退出、`deeprustd` 管道断开容错，并将单元测试扩展至 140+ 项。
+
+### 早期版本（`v0.5.0`）
 
 - **原生 Linux 正式版（实机验证）** —— 已在实体硬件上确认（CH270-DIGITAL、CPU/GPU/PSU 遥测、SMBIOS 内存模块、`pci.ids` GPU 名称，以及在 ASUS `nct6799` 主板上通过 `hwmon` 控制风扇）。Linux 一键安装：
 
@@ -91,9 +98,9 @@ Windows 套件 (v0.5.0)    [█████████████████�
 
 | 组件 | 架构职责 | 外部依赖 |
 |---|---|---|
-| `deeprust-core` | 协议编码器（`0x68` 与 classic）、设备表、配置、风扇曲线引擎（`fans.toml`/PWM）、sysinfo（SMBIOS/DMI）、IPC、滚动日志、遥测、HID | **0 crate** |
-| `deeprustd` | 无头 CLI + 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（7 工具） | 仅 `deeprust-core` |
-| `deeprust-gui` | 6 屏套件（监控、配置、设备、详情、风扇控制、设置与诊断）、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue` |
+| `deeprust-core` | 协议编码器（`0x68` 与 classic）、设备表、配置、风扇曲线引擎（`fans.toml`/PWM）、ASUS Aura RGB（`rgb.toml`）、sysinfo（SMBIOS/DMI）、IPC、滚动日志、遥测、HID | **0 crate** |
+| `deeprustd` | 无头 CLI（数显 + RGB）+ 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（9 工具） | 仅 `deeprust-core` |
+| `deeprust-gui` | 7 屏套件（监控、配置、设备、详情、风扇控制、RGB 灯光、设置与诊断）、自动更新、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue`（Linux 含 `ksni`） |
 
 ### 实测资源占用（Windows x86_64 — v0.4.1）
 

@@ -259,15 +259,17 @@ pub fn format_diagnostic_report_with_log(
     );
     let _ = writeln!(
         out,
-        "fan_sensor=\"{}\" device_serial=\"{}\" hide_to_tray={} high_priority={} compact_mode={} always_on_top={} theme={} language={}",
+        "fan_sensor=\"{}\" device_serial=\"{}\" hide_to_tray={} show_tray_icon={} high_priority={} compact_mode={} always_on_top={} theme={} language={} auto_update={}",
         sanitize_log_field(&cfg.fan_sensor),
         sanitize_log_field(&cfg.device_serial),
         cfg.hide_to_tray,
+        cfg.show_tray_icon,
         cfg.high_priority,
         cfg.compact_mode,
         cfg.always_on_top,
         cfg.theme.as_str(),
-        cfg.language.as_str()
+        cfg.language.as_str(),
+        cfg.auto_update
     );
 
     let _ = writeln!(out, "\n[Devices ({})]", devices.len());

@@ -199,6 +199,7 @@ pub struct Config {
     pub device_serial: String,
     pub psu_rated_w: u16,
     pub hide_to_tray: bool,
+    pub show_tray_icon: bool,
     pub high_priority: bool,
     pub theme: Theme,
     pub warn_temp_c: u8,
@@ -212,6 +213,7 @@ pub struct Config {
     pub compact_mode: bool,
     pub always_on_top: bool,
     pub language: Language,
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -228,6 +230,7 @@ impl Default for Config {
             device_serial: String::new(),
             psu_rated_w: 0,
             hide_to_tray: cfg!(any(target_os = "windows", target_os = "linux")),
+            show_tray_icon: cfg!(any(target_os = "windows", target_os = "linux")),
             high_priority: false,
             theme: Theme::System,
             warn_temp_c: 75,
@@ -241,6 +244,7 @@ impl Default for Config {
             compact_mode: false,
             always_on_top: false,
             language: Language::System,
+            auto_update: true,
         }
     }
 }
@@ -328,6 +332,7 @@ impl Config {
                     }
                 }
                 "hide_to_tray" => cfg.hide_to_tray = parse_bool(val, cfg.hide_to_tray),
+                "show_tray_icon" => cfg.show_tray_icon = parse_bool(val, cfg.show_tray_icon),
                 "high_priority" => cfg.high_priority = parse_bool(val, cfg.high_priority),
                 "theme" => {
                     if let Some(t) = Theme::parse(val) {
@@ -370,6 +375,7 @@ impl Config {
                         cfg.language = lang;
                     }
                 }
+                "auto_update" => cfg.auto_update = parse_bool(val, cfg.auto_update),
                 _ => {}
             }
         }
@@ -402,6 +408,7 @@ impl Config {
              device_serial = \"{}\"\n\
              psu_rated_w = {}\n\
              hide_to_tray = {}\n\
+             show_tray_icon = {}\n\
              high_priority = {}\n\
              theme = \"{}\"\n\
              warn_temp_c = {}\n\
@@ -414,7 +421,8 @@ impl Config {
              hotkeys_enabled = {}\n\
              compact_mode = {}\n\
              always_on_top = {}\n\
-             language = \"{}\"\n",
+             language = \"{}\"\n\
+             auto_update = {}\n",
             self.screen_on,
             self.mode.as_str(),
             self.auto_cycle,
@@ -426,6 +434,7 @@ impl Config {
             escape_toml(&self.device_serial),
             self.psu_rated_w,
             self.hide_to_tray,
+            self.show_tray_icon,
             self.high_priority,
             self.theme.as_str(),
             warn,
@@ -439,6 +448,7 @@ impl Config {
             self.compact_mode,
             self.always_on_top,
             self.language.as_str(),
+            self.auto_update,
         )
     }
 
@@ -684,6 +694,7 @@ mod tests {
             device_serial: "1F88F14005A6".to_string(),
             psu_rated_w: 750,
             hide_to_tray: true,
+            show_tray_icon: false,
             high_priority: cfg!(target_os = "windows"),
             theme: Theme::Light,
             warn_temp_c: 70,
@@ -697,6 +708,7 @@ mod tests {
             compact_mode: true,
             always_on_top: true,
             language: Language::Ru,
+            auto_update: false,
         };
         let text = orig.to_toml();
         let parsed = Config::parse_toml(&text);
@@ -719,6 +731,11 @@ mod tests {
         assert!(!cfg.compact_mode);
         assert!(!cfg.always_on_top);
         assert_eq!(cfg.language, Language::System);
+        assert!(cfg.auto_update);
+        assert_eq!(
+            cfg.show_tray_icon,
+            cfg!(any(target_os = "windows", target_os = "linux"))
+        );
     }
 
     #[cfg(not(target_os = "windows"))]

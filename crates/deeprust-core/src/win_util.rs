@@ -243,9 +243,32 @@ fn is_valid_legacy_module(path: &Path) -> bool {
         && meta.len() <= MAX_PAWNIO_MODULE_BYTES
 }
 
-pub fn detect_pawnio_setup_in(
+fn host_cpu_pawnio_module() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let res = core::arch::x86_64::__cpuid(0);
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&res.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&res.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&res.ecx.to_le_bytes());
+        if &vendor == b"AuthenticAMD" {
+            Some("AMDFamily17.bin")
+        } else if &vendor == b"GenuineIntel" {
+            Some("IntelMSR.bin")
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
+
+pub fn detect_pawnio_setup_for_cpu_in(
     pawnio_dir: &Path,
     legacy_dirs: &[PathBuf],
+    required_cpu_module: Option<&str>,
 ) -> crate::fan_control::PawnIoSetupState {
     use crate::fan_control::PawnIoSetupState;
 
@@ -254,9 +277,13 @@ pub fn detect_pawnio_setup_in(
     }
     let mod_dir = pawnio_dir.join("modules");
     let has_module = |name: &str| mod_dir.join(name).is_file() || pawnio_dir.join(name).is_file();
-    if has_module("LpcIO.bin") {
+    let has_lpc = has_module("LpcIO.bin");
+    let has_cpu = required_cpu_module.is_none_or(has_module);
+    if has_lpc && has_cpu {
         return PawnIoSetupState::Ready;
     }
+    let missing_lpc = !has_lpc;
+    let missing_cpu = required_cpu_module.filter(|m| !has_module(m));
     for dir in legacy_dirs {
         let Ok(dmeta) = std::fs::symlink_metadata(dir) else {
             continue;
@@ -270,7 +297,9 @@ pub fn detect_pawnio_setup_in(
                 files.push(name.to_string());
             }
         }
-        if files.iter().any(|f| f == "LpcIO.bin") {
+        let provides_lpc = missing_lpc && files.iter().any(|f| f == "LpcIO.bin");
+        let provides_cpu = missing_cpu.is_some_and(|m| files.iter().any(|f| f == m));
+        if provides_lpc || provides_cpu {
             return PawnIoSetupState::LegacyModulesFound {
                 from: dir.clone(),
                 files,
@@ -280,11 +309,23 @@ pub fn detect_pawnio_setup_in(
     PawnIoSetupState::ModulesMissing
 }
 
+#[cfg(test)]
+pub fn detect_pawnio_setup_in(
+    pawnio_dir: &Path,
+    legacy_dirs: &[PathBuf],
+) -> crate::fan_control::PawnIoSetupState {
+    detect_pawnio_setup_for_cpu_in(pawnio_dir, legacy_dirs, None)
+}
+
 pub fn detect_pawnio_setup() -> crate::fan_control::PawnIoSetupState {
     let Some(pf) = program_files_dir() else {
         return crate::fan_control::PawnIoSetupState::DllMissing;
     };
-    detect_pawnio_setup_in(&pf.join("PawnIO"), &legacy_pawnio_dirs())
+    detect_pawnio_setup_for_cpu_in(
+        &pf.join("PawnIO"),
+        &legacy_pawnio_dirs(),
+        host_cpu_pawnio_module(),
+    )
 }
 
 pub fn migrate_legacy_pawnio_modules_in(
@@ -992,6 +1033,64 @@ mod pawnio_setup_tests {
         assert!(!pf_pawnio.join("modules").join("COPYING").exists());
         assert_eq!(
             detect_pawnio_setup_in(&pf_pawnio, std::slice::from_ref(&legacy)),
+            PawnIoSetupState::Ready
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_requires_host_cpu_module_when_specified() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "deeprust_pawnio_cpu_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let pf_pawnio = root.join("pf_pawnio");
+        let mod_dir = pf_pawnio.join("modules");
+        let legacy = root.join("legacy");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+
+        std::fs::write(pf_pawnio.join("PawnIOLib.dll"), b"dll").unwrap();
+        std::fs::write(mod_dir.join("LpcIO.bin"), b"lpc").unwrap();
+
+        // Missing CPU module and not present in legacy dir -> ModulesMissing.
+        assert_eq!(
+            detect_pawnio_setup_for_cpu_in(
+                &pf_pawnio,
+                std::slice::from_ref(&legacy),
+                Some("IntelMSR.bin"),
+            ),
+            PawnIoSetupState::ModulesMissing
+        );
+
+        // Present in legacy dir -> LegacyModulesFound with only missing allowlisted modules.
+        std::fs::write(legacy.join("IntelMSR.bin"), b"msr").unwrap();
+        match detect_pawnio_setup_for_cpu_in(
+            &pf_pawnio,
+            std::slice::from_ref(&legacy),
+            Some("IntelMSR.bin"),
+        ) {
+            PawnIoSetupState::LegacyModulesFound { from, files } => {
+                assert_eq!(from, legacy);
+                assert_eq!(files, vec!["IntelMSR.bin".to_string()]);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+
+        // Installed in modules dir -> Ready.
+        std::fs::write(mod_dir.join("IntelMSR.bin"), b"msr").unwrap();
+        assert_eq!(
+            detect_pawnio_setup_for_cpu_in(
+                &pf_pawnio,
+                std::slice::from_ref(&legacy),
+                Some("IntelMSR.bin"),
+            ),
             PawnIoSetupState::Ready
         );
 
