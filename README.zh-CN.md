@@ -10,7 +10,7 @@
 [![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-00b894?style=flat-square)](#快速开始)
 [![Rust](https://img.shields.io/badge/written%20in-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 
-超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.6.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.2 MB 的原生二进制套件和完整的 7 屏控制面板（含 ASUS Aura ARGB 灯光控制）替代约 750 MB 的官方 DeepCool Electron 套件。
+超轻量、开源的 **Rust 驱动程序与纯软件渲染 GUI 套件（`v0.6.0`）**，支持 **Windows** 与 **原生 Linux** 上的 **DeepCool Digital（九州风神数显）** 设备（智能数显机箱、风冷散热器及一体式水冷）—— 以约 1.3 MB 的原生二进制套件和完整的 7 屏控制面板（含 ASUS Aura ARGB 灯光与内置自动更新）替代约 750 MB 的官方 DeepCool Electron 套件。
 
 > **Linux 一键安装：** `curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/install.sh | bash`
 
@@ -102,17 +102,17 @@ Windows 套件 (v0.6.0)    [█████████████████�
 | `deeprustd` | 无头 CLI（数显 + RGB）+ 后台守护进程 + Linux Unix socket IPC + stdio MCP 服务器（9 工具） | 仅 `deeprust-core` |
 | `deeprust-gui` | 7 屏套件（监控、配置、设备、详情、风扇控制、RGB 灯光、设置与诊断）、自动更新、迷你小组件、EN/RU/ZH 多语言、快捷键、休眠/锁屏熄屏、系统托盘 | `winit`、`softbuffer`、`fontdue`（Linux 含 `ksni`） |
 
-### 实测资源占用（Windows x86_64 — v0.4.1）
+### 实测资源占用（Windows x86_64）
 
-以下数据测自 **`v0.4.1`** Release 构建（`target/release/`）：**344 KB**（`deeprustd.exe`，352,256 B）和 **842 KB**（`deeprust-gui.exe`，862,208 B）为**磁盘可执行文件大小**（**合计 1.16 MB**，zip 约 621 KB）；Windows 运行时内存包含系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
+**`v0.6.0`** Release 构建体积（`target/release/`）：**381 KB**（`deeprustd.exe`，390,144 B）和 **992 KB**（`deeprust-gui.exe`，1,015,808 B），**磁盘合计 1.34 MB**。下表运行时内存测自 `v0.4.1`（同为零 GPU 架构），包含 Windows 系统 DLL（`pdh.dll`、GPU/HID 库），GUI 还包含 `softbuffer` 帧缓冲与 `fontdue` 字体缓存。
 
-| 模式 | 文件大小 | Working Set（内存） | Private Bytes | CPU（启动） |
+| 模式 | 文件大小（`v0.6.0`） | Working Set（内存） | Private Bytes | CPU（启动） |
 |---|---:|---:|---:|---:|
-| `deeprustd.exe --demo --dry-run` | 344 KB | 8.3 MB | 1.5 MB | 0.016 s |
-| `deeprustd.exe --dry-run` *（实时遥测）* | 344 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
-| `deeprust-gui.exe --demo --minimized` *（EN）* | 842 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
-| `deeprust-gui.exe --demo` *（EN，监控面板）* | 842 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
-| `deeprust-gui.exe --minimized` *（实时，EN）* | 842 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
+| `deeprustd.exe --demo --dry-run` | 381 KB | 8.3 MB | 1.5 MB | 0.016 s |
+| `deeprustd.exe --dry-run` *（实时遥测）* | 381 KB | **16.9 MB** | **3.7 MB** | 0.062 s |
+| `deeprust-gui.exe --demo --minimized` *（EN）* | 992 KB | **31.8 MB** | **18.5 MB** | 0.062 s |
+| `deeprust-gui.exe --demo` *（EN，监控面板）* | 992 KB | **39.2 MB** | **24.9 MB** | 0.094 s |
+| `deeprust-gui.exe --minimized` *（实时，EN）* | 992 KB | **31.8 MB** | **18.3 MB** | 0.078 s |
 
 > 相比 Windows 上约 750 MB 的官方 DeepCool Electron 套件及其后台服务，守护进程 `deeprustd` 占用 **~3.7 MB private / ~16.9 MB working set**，`deeprust-gui` 仅占用 **~18.3–24.9 MB private / ~31.8–39.2 MB working set**（**轻量约 19–44 倍！**）。系统中文字体（`msyh.ttc`）按需懒加载，仅在启用简体中文（`ZH`）时载入。
 
@@ -153,6 +153,14 @@ Windows 套件 (v0.6.0)    [█████████████████�
 
 相关文档：[docs/PROTOCOL.md](docs/PROTOCOL.md)（通信协议） · [docs/DESIGN.md](docs/DESIGN.md)（配色与排版规范） · [docs/AUDIT_DEEPCOOL.md](docs/AUDIT_DEEPCOOL.md)（净室功能审计） · [docs/MCP.md](docs/MCP.md)（MCP 服务器与 Linux 快捷键）。
 
+### 主板兼容性（数显、风扇控制与 RGB）
+
+| 功能 | Windows | Linux |
+|---|---|---|
+| **DeepCool Digital 数显与遥测** | **任意主板**（标准 USB HID `0x3633:*`） | **任意主板**（`/dev/hidraw*`、`hwmon`、`RAPL`、`drm`） |
+| **智能风扇控制（PWM 曲线）** | **任意搭载 Nuvoton `NCT677x`/`NCT679x` Super I/O 芯片的主板**（通过 PawnIO `LpcIO.bin`，常见于 ASUS、MSI、ASRock；ITE 芯片主板仍可通过 HWiNFO64 读取转速） | **任意带内核 `hwmon` PWM 驱动的主板**（`nct6775`、`it87`、`f71882fg`、`w83627ehf` —— 覆盖绝大多数 ASUS、MSI、Gigabyte、ASRock 主板） |
+| **ARGB / 风扇 RGB 灯光** | **目前仅支持 ASUS Aura USB 控制器**（`VID 0x0B05`，8 个已知 PID；无需管理员权限） | **目前仅支持 ASUS Aura USB 控制器**（`VID 0x0B05`，udev 规则已内置于 `70-deeprust.rules`） |
+
 ## 预编译发布包
 
 前往 [GitHub Releases](https://github.com/Web-Zhaba/DeepRust/releases) 下载开箱即用的 **Windows (`x86_64`)** 与 **Linux (`x86_64`)** 压缩包及 SHA-256 校验文件。
@@ -178,7 +186,7 @@ Windows 套件 (v0.6.0)    [█████████████████�
   - **PawnIO**（可选，未内置于 DeepRust；**需要管理员权限**）：若已安装 [PawnIO](https://pawnio.eu)（`%ProgramFiles%\PawnIO\PawnIOLib.dll`），可将 [`namazso/PawnIO.Modules`](https://github.com/namazso/PawnIO.Modules/releases) 提供的官方签名模块 —— `AMDFamily17.bin`（Ryzen 17h–1Ah `Tctl/Tdie` + RAPL PPT）、`IntelMSR.bin`（Intel DTS + RAPL）和/或 `LpcIO.bin`（Nuvoton NCT677x/679x 主板风扇转速）—— 放入 `%ProgramFiles%\PawnIO\modules\` 或 `%ProgramFiles%\PawnIO\`。
   - 当 PawnIO 需要提权时，`deeprust-gui` 会显示一键 **Run as Admin** 按钮（触发标准 Windows UAC 提示）。
   - **HWiNFO64 共享内存**（可选）：在 HWiNFO64 中启用 *Shared Memory Support*，即可读取 CPU 温度/功耗、主板/机箱风扇转速及数字电源传感器（`Global\HWiNFO_SENS_SM2`）。
-- **系统托盘、全局快捷键、休眠/锁屏与开机自启**：`deeprust-gui` 内置原生 Win32 系统托盘图标（`Shell_NotifyIconW`，支持 `--minimized`）、关闭至托盘、全局快捷键（`Ctrl+Alt+D` 开关屏、`Ctrl+Alt+M` 切模式）、休眠与锁屏自动熄屏（`WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE`）、一键自启（提权时使用 `schtasks /RL HIGHEST`，否则写入 `HKCU\Run`）及 `ABOVE_NORMAL` 进程优先级模式。
+- **系统托盘、全局快捷键、休眠/锁屏、自动更新与开机自启**：`deeprust-gui` 内置原生 Win32 系统托盘图标（`Shell_NotifyIconW`，支持 `--minimized` 与托盘图标开关）、关闭至托盘、全局快捷键（`Ctrl+Alt+D` 开关屏、`Ctrl+Alt+M` 切模式、`Ctrl+Alt+L` RGB 开关、`Ctrl+Alt+S` 切换 RGB 场景）、休眠与锁屏自动熄屏（`WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE`）、一键自启（提权时使用 `schtasks /RL HIGHEST`，否则写入 `HKCU\Run`）、内置基于 GitHub Releases 与 SHA-256 校验的自动更新，以及 `ABOVE_NORMAL` 进程优先级模式。
 
 ### Linux
 
@@ -197,7 +205,7 @@ curl -fsSL https://raw.githubusercontent.com/Web-Zhaba/DeepRust/main/packaging/i
 ./install.sh
 ```
 
-安装脚本会自动完成全部步骤：udev 规则（非 root 访问 `/dev/hidraw*`、开放 RAPL CPU 功耗读取，并允许写入主板 hwmon PWM）、用于读取 SMBIOS/DMI 内存规格表的 tmpfiles 规则、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
+安装脚本会自动完成全部步骤：udev 规则（非 root 访问 DeepCool 数显与 ASUS Aura `0b05:*` RGB 设备的 `/dev/hidraw*`、开放 RAPL CPU 功耗读取，并允许写入主板 hwmon PWM）、用于读取 SMBIOS/DMI 内存规格表的 tmpfiles 规则、将可执行文件安装到 `~/.local/bin`、桌面快捷方式与图标、`deeprustd.service` 用户服务，并启动守护进程。卸载：`./packaging/install.sh --uninstall`。
 
 #### 2. 启动 GUI
 
@@ -224,7 +232,11 @@ deeprustd --mode auto --cycle-modes cpu,gpu    # 仅在 CPU -> GPU 间自动轮�
 deeprustd --mode psu --psu-watts 750           # PSU 模式并指定额定功率以计算负载 %
 deeprustd --toggle-power                       # 通过 Linux 守护进程 IPC 切换屏幕电源
 deeprustd --next-mode                          # 通过 IPC 切换 CPU -> GPU -> PSU -> AUTO
-deeprustd --mcp                                # 启动 stdio JSON-RPC MCP 服务器（docs/MCP.md）
+deeprustd --mcp                                # 启动 stdio JSON-RPC MCP 服务器（9 工具，docs/MCP.md）
+deeprustd --rgb-status                         # 查看 RGB 配置与 ASUS Aura 控制器状态
+deeprustd --rgb-scene game --rgb-brightness 85 # 应用 RGB 场景与亮度
+deeprustd --rgb-mode static --rgb-color #00D8F5 --rgb-save-mcu # 设置颜色并写入 MCU
+deeprustd --rgb-off                            # 关闭风扇 RGB 灯光
 deeprustd --demo --dry-run --once --packet-hex # 预览报文而不写入 HID
 deeprustd --off                                # 熄屏并退出
 ```
@@ -232,9 +244,10 @@ deeprustd --off                                # 熄屏并退出
 ### `deeprust-gui`
 
 ```bash
-deeprust-gui                                   # 启动 6 屏 GUI 套件（自动检测主题与语言）
+deeprust-gui                                   # 启动 7 屏 GUI 套件（自动检测主题与语言）
 deeprust-gui --demo --compact                  # 启动紧凑悬浮迷你小组件（合成数据）
 deeprust-gui --theme light --lang zh           # 当前会话临时覆盖为浅色主题 + 简体中文
+deeprust-gui --page rgb                        # 直接打开“灯光 (RGB)”界面
 deeprust-gui --tab diag                        # 直接打开“设置与诊断”界面
 deeprust-gui --minimized                       # 启动时隐藏到系统托盘（Windows 与 Linux；无托盘时回退为可见窗口）
 ```
@@ -243,6 +256,7 @@ deeprust-gui --minimized                       # 启动时隐藏到系统托盘�
 
 - **配置文件**：`~/.config/deeprust/config.toml`（Linux）或 `%APPDATA%\DeepRust\config.toml`（Windows）。
 - **风扇配置文件**：`~/.config/deeprust/fans.toml`（Linux）或 `%APPDATA%\DeepRust\fans.toml`（Windows）。
+- **RGB 灯光配置文件**：`~/.config/deeprust/rgb.toml`（Linux）或 `%APPDATA%\DeepRust\rgb.toml`（Windows），通过 CLI 或 MCP 修改时 `deeprust-gui` 会自动热重载。
 - **滚动日志文件**：`~/.config/deeprust/deeprust.log`（Linux）或 `%APPDATA%\DeepRust\deeprust.log`（Windows），约 512 KB 自动轮转至 `deeprust.log.1`。
 
 ```toml
@@ -259,6 +273,7 @@ blank_on_lock = false
 device_serial = ""
 psu_rated_w = 0
 hide_to_tray = true
+show_tray_icon = true
 high_priority = false
 theme = "system"        # "system"、"dark" 或 "light"
 language = "system"     # "system"、"en"、"ru" 或 "zh"
@@ -267,9 +282,10 @@ crit_temp_c = 88        # 45..=115 °C，且 >= warn_temp_c（预览 + ak-classi
 cycle_cpu = true        # AUTO 轮播包含 CPU（亦支持简写: cycle_modes = "cpu,gpu"）
 cycle_gpu = true        # AUTO 轮播包含 GPU
 cycle_psu = true        # AUTO 轮播包含 PSU
-hotkeys_enabled = false  # Windows 全局快捷键: Ctrl+Alt+D / Ctrl+Alt+M
+hotkeys_enabled = false  # Windows 全局快捷键: Ctrl+Alt+D / M / L / S
 compact_mode = false    # 紧凑迷你小组件窗口
 always_on_top = false   # 窗口置顶
+auto_update = true      # 后台自动检查 GitHub Releases（SHA-256 校验）
 ```
 
 `fans.toml`（智能风扇控制，默认安全回退至主板 BIOS 控制）：
@@ -286,12 +302,27 @@ fan0_ramp_down = 2                      # 0（最平滑）..= 4（即时响应�
 fan0_synced = false
 ```
 
+`rgb.toml`（ASUS Aura USB 风扇/机箱 ARGB 灯光）：
+
+```toml
+enabled = true
+mode = "static"                         # static, breathing, rainbow_wave, dual_gradient, temp_reactive, hw_rainbow, ...
+primary_color = "#D95826"
+secondary_color = "#00D8F5"
+brightness = 80                         # 0..=100
+speed = 5                               # 1..=10
+target_channel = "all"                  # "all" 或 0..=3
+night_enabled = false                   # 可选夜间定时降亮
+off_on_sleep = true
+off_on_exit = false
+```
+
 - **自动轮播（`auto_cycle = true`）**：默认开启，按 `CPU (GHz) → CPU (RPM，仅 > 0 时) → GPU → PSU` 顺序轮播已启用的模式。若无风扇转速传感器（`fan_rpm == 0`），CPU 模式会保持显示频率（`0x02`）而非交替显示 `0 RPM`。可通过 `cycle_cpu` / `cycle_gpu` / `cycle_psu`（或简写 `cycle_modes = "cpu,gpu"` / `--cycle-modes`）自定义轮播集合。
 - **诊断与问题反馈**：在 `deeprust-gui` 中打开 **设置与诊断** 并点击 **Copy Log** 或 **Open Log**，或运行 `deeprustd --dump-log`，即可导出版本号、系统信息、配置、USB VID/PID/序列号/协议、遥测后端、最近一次 TX 报文 hex 以及 `deeprust.log` 末尾日志。
 
 ## MCP 服务器（可选）
 
-DeepRust 内置零依赖的 stdio JSON-RPC 2.0 **MCP 服务器**（`deeprustd --mcp`），提供 **7 个工具**：`list_devices`、`get_status`、`get_config`、`set_mode`、`set_power`、`get_log` 和 `get_specs`，便于 AI 助手和自动化脚本安全查询遥测、硬件配置或控制数显屏。客户端配置示例与 Linux 快捷键配置请见 [docs/MCP.md](docs/MCP.md)。
+DeepRust 内置零依赖的 stdio JSON-RPC 2.0 **MCP 服务器**（`deeprustd --mcp`），提供 **9 个工具**：`list_devices`、`get_status`、`get_config`、`set_mode`、`set_power`、`get_log`、`get_specs`、`get_rgb_status` 和 `set_rgb_lighting`，便于 AI 助手和自动化脚本安全查询遥测、硬件配置或控制数显屏与 RGB 灯光。客户端配置示例与 Linux 快捷键配置请见 [docs/MCP.md](docs/MCP.md)。
 
 ## 参与贡献
 
